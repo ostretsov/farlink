@@ -44,7 +44,7 @@ jobs:
         run: |
           # The runner's apt mirror sometimes fails to resolve for a while: retry.
           for i in 1 2 3; do
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y mingw-w64 libxkbcommon-dev libwayland-dev && exit 0
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y mingw-w64 nasm libxkbcommon-dev libwayland-dev && exit 0
             echo "apt failed (attempt $i), retrying in 60 s"; sleep 60
           done
           exit 1
@@ -85,6 +85,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-linux-ubuntu22  # not the 24.04 cache: its build scripts need a newer glibc
+      - name: Install nasm  # OpenH264's x86 assembly (video codec): several times faster
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y nasm
       - run: make linux
       - uses: actions/upload-artifact@v4
         with:
@@ -131,11 +133,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-windows
-      - name: Install mingw-w64
+      - name: Install mingw-w64 (C/C++) and nasm (OpenH264 assembly)
         run: |
           # The runner's apt mirror sometimes fails to resolve for a while: retry.
           for i in 1 2 3; do
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y mingw-w64 && exit 0
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y mingw-w64 nasm && exit 0
             echo "apt failed (attempt $i), retrying in 60 s"; sleep 60
           done
           exit 1

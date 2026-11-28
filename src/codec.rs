@@ -11,7 +11,7 @@
 use crate::palette::Palette;
 use crate::proto::{FLAG_LAST, TileFormat, TileHeader};
 use crate::quality::{Codec, ColorDepth, Quality};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 pub const TILE: u32 = 64;
 /// Longest merged strip of changed tiles.
@@ -299,6 +299,11 @@ fn encode_part(
     palette: Option<&Palette>,
 ) -> Result<Encoded> {
     let mut q = q.clamped();
+    if q.codec == Codec::Video {
+        // Parts of a video stream sent as pictures (sharpening once still,
+        // or a monitor too large for video): as Auto would.
+        q.codec = Codec::Auto;
+    }
     let mut tile = f.crop(r);
     if q.color == ColorDepth::Optimized {
         if let Some(p) = palette.filter(|_| q.codec != Codec::Jpeg) {
@@ -342,7 +347,7 @@ fn encode_part(
         }
         Codec::Jpeg => jpeg_part(&tile, false),
         Codec::Png => lossless(tile),
-        Codec::Auto => {
+        Codec::Auto | Codec::Video => {
             // Text, windows and icons rarely use more than 256 colours in one
             // strip: send them lossless (palette PNG is small and fast). Decided
             // on the real colours: after greyscale everything would qualify,
@@ -589,6 +594,7 @@ pub fn decode_tile(format: TileFormat, data: &[u8]) -> Result<Frame> {
     let fmt = match format {
         TileFormat::Jpeg => image::ImageFormat::Jpeg,
         TileFormat::Png => image::ImageFormat::Png,
+        TileFormat::H264 => bail!("video frames need the monitor's decoder"),
     };
     let img = image::load_from_memory_with_format(data, fmt)
         .context("decode tile")?
@@ -614,6 +620,11 @@ pub struct MonitorEncoder {
     /// The screen's own colours, for [`ColorDepth::Optimized`] (the host
     /// learns them, see `palette.rs`). Without one such pictures go in full colour.
     pub palette: Option<std::sync::Arc<Palette>>,
+    /// The H.264 stream for [`Codec::Video`] (made on first use).
+    video: Option<crate::video::VideoEncoder>,
+    /// Video can't be made for this monitor (too large...): pictures instead,
+    /// until the size or the settings change.
+    video_refused: Option<(u32, u32, Quality)>,
 }
 
 impl MonitorEncoder {
@@ -626,6 +637,9 @@ impl MonitorEncoder {
     pub fn reset(&mut self) {
         self.prev = None;
         self.rough.clear();
+        if let Some(v) = &mut self.video {
+            v.reset(); // a keyframe: the viewer may have lost the stream
+        }
     }
 
     /// Messages for this picture (empty if nothing changed). The last message
@@ -647,6 +661,15 @@ impl MonitorEncoder {
                 .is_none_or(|p| p.width != frame.width || p.height != frame.height)
         {
             self.rough = vec![false; tiles];
+        }
+        if q.codec == Codec::Video
+            && !rects.is_empty()
+            && let Some(msg) = self.video_message(&frame, &rects, q, monitor, seq)
+        {
+            // Moving parts are soft (video): sharpen them once they stop.
+            self.mark(&frame, &rects, true);
+            self.prev = Some(frame);
+            return Ok(vec![msg]);
         }
         let out = self.messages(&frame, &rects, q, monitor, seq)?;
         self.prev = Some(frame);
@@ -685,13 +708,81 @@ impl MonitorEncoder {
             rects.extend(run);
         }
         let sharp = Quality {
-            codec: Codec::Jpeg,
+            // After video: text lossless, photos as sharp JPEG (as Auto).
+            codec: if q.codec == Codec::Video { Codec::Auto } else { Codec::Jpeg },
             jpeg_quality: REFINE_JPEG,
             ..q.clamped()
         };
         let out = self.messages(&frame, &rects, &sharp, monitor, seq);
         self.prev = Some(frame);
         out
+    }
+
+    /// One H.264 message for the whole picture (`None`: send pictures).
+    fn video_message(
+        &mut self,
+        frame: &Frame,
+        rects: &[Rect],
+        q: &Quality,
+        monitor: u8,
+        seq: u32,
+    ) -> Option<Vec<u8>> {
+        let (w, h) = (frame.width, frame.height);
+        let q = q.clamped();
+        if self.video_refused == Some((w, h, q)) {
+            return None;
+        }
+        if self.video.as_ref().is_none_or(|v| !v.suits(w, h, &q)) {
+            self.video = None;
+            match crate::video::VideoEncoder::new(w, h, &q) {
+                Ok(v) => self.video = Some(v),
+                Err(e) => {
+                    log::warn!("no video for this screen, sending pictures: {e:#}");
+                    self.video_refused = Some((w, h, q));
+                    return None;
+                }
+            }
+        }
+        let v = self.video.as_mut()?;
+        if self.prev.is_none() {
+            v.reset(); // everything is new to the viewer
+        }
+        let data = match v.encode(frame, rects) {
+            Ok(Some(d)) => d,
+            Ok(None) => return None,
+            Err(e) => {
+                log::warn!("video: {e:#}");
+                self.video = None;
+                return None;
+            }
+        };
+        let header = TileHeader {
+            monitor,
+            format: TileFormat::H264,
+            flags: FLAG_LAST,
+            frame_w: w as u16,
+            frame_h: h as u16,
+            x: 0,
+            y: 0,
+            w: w as u16,
+            h: h as u16,
+            seq,
+        };
+        Some(header.encode(&data))
+    }
+
+    /// Note whether the 64×64 tiles under `rects` are rough.
+    fn mark(&mut self, frame: &Frame, rects: &[Rect], rough: bool) {
+        let cols = frame.width.div_ceil(TILE) as usize;
+        for r in rects {
+            for ty in r.y / TILE..(r.y + r.h).div_ceil(TILE) {
+                for tx in r.x / TILE..(r.x + r.w).div_ceil(TILE) {
+                    if let Some(t) = self.rough.get_mut(ty as usize * cols + tx as usize) {
+                        *t = rough;
+                    }
+                }
+            }
+        }
     }
 
     fn messages(
@@ -702,7 +793,6 @@ impl MonitorEncoder {
         monitor: u8,
         seq: u32,
     ) -> Result<Vec<Vec<u8>>> {
-        let cols = frame.width.div_ceil(TILE) as usize;
         let n = rects.len();
         let mut out = Vec::with_capacity(n);
         for (i, (r, e)) in rects
@@ -717,13 +807,7 @@ impl MonitorEncoder {
             .enumerate()
         {
             let e = e?;
-            for ty in r.y / TILE..(r.y + r.h).div_ceil(TILE) {
-                for tx in r.x / TILE..(r.x + r.w).div_ceil(TILE) {
-                    if let Some(t) = self.rough.get_mut(ty as usize * cols + tx as usize) {
-                        *t = e.rough;
-                    }
-                }
-            }
+            self.mark(frame, std::slice::from_ref(r), e.rough);
             let header = TileHeader {
                 monitor,
                 format: e.format,
@@ -786,6 +870,50 @@ impl Canvas {
                 w: tile.width.min(fw - x),
                 h: tile.height.min(fh - y),
             });
+        }
+        self.generation += 1;
+    }
+
+    /// Copy the `changed` parts of a decoded video frame (padded to whole
+    /// blocks, so possibly larger than the monitor) into the picture.
+    pub fn apply_video(&mut self, h: &TileHeader, video: &Frame, changed: &[Rect]) {
+        let (fw, fh) = (h.frame_w as u32, h.frame_h as u32);
+        if self
+            .frame
+            .as_ref()
+            .is_none_or(|f| f.width != fw || f.height != fh)
+        {
+            self.frame = Some(Frame::filled(fw, fh, [16, 18, 24, 255]));
+            self.dirty.clear();
+            self.dirty.push(Rect {
+                x: 0,
+                y: 0,
+                w: fw,
+                h: fh,
+            });
+        }
+        let f = self.frame.as_mut().unwrap();
+        let (vw, vh) = (video.width.min(fw), video.height.min(fh));
+        for r in changed {
+            if r.x >= vw || r.y >= vh {
+                continue;
+            }
+            let r = Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w.min(vw - r.x),
+                h: r.h.min(vh - r.y),
+            };
+            if r.w == 0 || r.h == 0 {
+                continue;
+            }
+            for y in r.y..r.y + r.h {
+                let src = ((y * video.width + r.x) * 4) as usize;
+                let dst = ((y * fw + r.x) * 4) as usize;
+                let n = (r.w * 4) as usize;
+                f.rgba[dst..dst + n].copy_from_slice(&video.rgba[src..src + n]);
+            }
+            self.dirty.push(r);
         }
         self.generation += 1;
     }

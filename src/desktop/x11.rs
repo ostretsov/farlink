@@ -442,3 +442,66 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod bench_video {
+    use super::*;
+    use crate::codec::{Frame, MonitorEncoder};
+    use crate::quality::{Codec, Quality};
+
+    /// Video vs pictures on this machine's real screen, scrolled up 12 px per
+    /// picture (like scrolling a page): bytes and milliseconds per picture.
+    /// `cargo test --release -- --ignored x11_video_bench --nocapture`
+    #[test]
+    #[ignore]
+    fn x11_video_bench() {
+        let mut d = X11Desktop::open().expect("X11 display");
+        let m = d.monitors().unwrap()[0].clone();
+        let shot = d.capture(&m).unwrap();
+        let (w, h) = (shot.width.min(1920), shot.height.min(1080));
+        let base = shot.crop(crate::codec::Rect { x: 0, y: 0, w, h });
+        let scrolled = |k: u32| {
+            let mut f = Frame::new(w, h);
+            for y in 0..h {
+                let sy = (y + k * 12) % h;
+                let row = (w * 4) as usize;
+                f.rgba[y as usize * row..(y as usize + 1) * row]
+                    .copy_from_slice(&base.rgba[sy as usize * row..(sy as usize + 1) * row]);
+            }
+            f
+        };
+        for codec in [Codec::Auto, Codec::Jpeg, Codec::Video] {
+            let q = Quality { codec, ..Quality::default() };
+            let mut enc = MonitorEncoder::default();
+            let first: usize = enc.encode(scrolled(0), &q, 0, 1).unwrap().iter().map(|m| m.len()).sum();
+            let t = std::time::Instant::now();
+            let n = 30;
+            let mut bytes = 0;
+            for k in 1..=n {
+                bytes += enc.encode(scrolled(k), &q, 0, k + 1).unwrap().iter().map(|m| m.len()).sum::<usize>();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            // The viewer's side: decode the same pictures again.
+            let mut pictures = crate::net::Pictures::default();
+            let mut enc2 = MonitorEncoder::default();
+            let msgs: Vec<_> = (0..=n).flat_map(|k| enc2.encode(scrolled(k), &q, 0, k + 1).unwrap()).collect();
+            let t = std::time::Instant::now();
+            for m in msgs {
+                let m = tokio_tungstenite::tungstenite::Message::Binary(m.into());
+                assert!(!matches!(pictures.decode(&m), Some(crate::net::Picture::Broken { .. }) | None));
+            }
+            let decode_ms = t.elapsed().as_secs_f64() * 1000.0 / (n + 1) as f64;
+            let sharp: usize = enc.refine(&q, 0, 99).unwrap().iter().map(|m| m.len()).sum();
+            println!(
+                "{w}x{h} {:<16} first {:>5} KB | scrolling: {:>5} KB/picture, {:>5.1} ms/picture, {:>5.1} Mbit/s at 30/s, decode {:>4.1} ms | sharpen when still {:>5} KB",
+                codec.label(),
+                first / 1024,
+                bytes / n as usize / 1024,
+                ms,
+                (bytes as f64 / n as f64) * 8.0 * 30.0 / 1e6,
+                decode_ms,
+                sharp / 1024
+            );
+        }
+    }
+}

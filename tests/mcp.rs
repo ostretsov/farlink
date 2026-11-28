@@ -421,6 +421,7 @@ async fn mouse_and_keys_arrive_where_the_screenshot_said() {
         version: farlink::VERSION.into(),
         monitors: farlink::desktop::TestPattern::dual().monitors,
         view_only: false,
+        video: false,
     };
     host.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
         .await

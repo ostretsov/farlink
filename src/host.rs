@@ -609,6 +609,7 @@ pub fn run_screen(
         version: crate::VERSION.into(),
         monitors: monitors.clone(),
         view_only,
+        video: true,
     }) {
         return;
     }

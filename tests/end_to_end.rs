@@ -138,6 +138,7 @@ async fn accept_session(s: &TestServer, agent: &mut Ws, id: &str, secret: &str) 
             version: "x".into(),
             monitors: farlink::desktop::TestPattern::dual().monitors,
             view_only,
+            video: false,
         },
     )
     .await;

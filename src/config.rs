@@ -141,6 +141,23 @@ pub struct ViewerConfig {
     /// File browser, per remote computer (by machine id): the same.
     #[serde(default)]
     pub files_remote: std::collections::BTreeMap<String, FilesSide>,
+    /// Compression last chosen per remote computer (by machine id): pictures
+    /// (Auto / JPEG / PNG) or video. Its next connection starts with it; the
+    /// other picture settings are shared ([`ViewerConfig::quality`]).
+    #[serde(default)]
+    pub codec_remote: std::collections::BTreeMap<String, crate::quality::Codec>,
+}
+
+impl ViewerConfig {
+    /// Picture settings to open `machine` with: the shared ones, with that
+    /// computer's own compression if one was chosen for it.
+    pub fn quality_for(&self, machine: Option<&str>) -> Quality {
+        let mut q = self.quality;
+        if let Some(c) = machine.and_then(|m| self.codec_remote.get(m)) {
+            q.codec = *c;
+        }
+        q
+    }
 }
 
 /// What the file browser remembers about one side.
@@ -198,6 +215,7 @@ impl Default for ViewerConfig {
             hide_controls: false,
             files_local: Default::default(),
             files_remote: Default::default(),
+            codec_remote: Default::default(),
         }
     }
 }
@@ -308,6 +326,22 @@ pub const SERVER_CONFIG_PATH: &str = "/etc/farlink-server/config.json";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compression_is_remembered_per_computer() {
+        use crate::quality::Codec;
+        let mut v = ViewerConfig::default();
+        v.quality.codec = Codec::Png;
+        v.codec_remote.insert("m1".into(), Codec::Video);
+        assert_eq!(v.quality_for(Some("m1")).codec, Codec::Video);
+        assert_eq!(v.quality_for(Some("m2")).codec, Codec::Png, "never chosen: the last choice");
+        assert_eq!(v.quality_for(None).codec, Codec::Png);
+        assert_eq!(v.quality_for(Some("m1")).scale_pct, v.quality.scale_pct);
+        let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back, v);
+        let old: ViewerConfig = serde_json::from_str(r#"{"server_url":"x"}"#).unwrap();
+        assert!(old.codec_remote.is_empty());
+    }
+
     use super::*;
 
     #[cfg(unix)]

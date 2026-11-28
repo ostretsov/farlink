@@ -72,6 +72,11 @@ The computer appears in your list within seconds. It updates itself in the backg
   exactly the same places (remembered per computer and per monitor).
 * **Picture quality**: Fast / Balanced / Sharp, or set picture size, pictures per second, compression
   and colours (full, 16-bit, 256 colours, grey) yourself. Changes apply immediately.
+  Compression is either **pictures** (Auto / JPEG / PNG parts of the screen) or **Video (H.264)**:
+  about a tenth of the data while things move (scrolling, video, dragging windows), and whatever
+  stops moving is sent again lossless, so still text stays sharp. The choice is remembered per
+  computer. Video needs the desktop app and a helper of this version or newer (the browser viewer
+  always uses pictures).
 * **Temporary links**: in the web admin or the app choose *Temporary link*, decide *only watch* or
   *watch and control* and how long it works. The person opens the link in a browser or pastes it into the
   app. **Withdraw** ends their access and any open session immediately.

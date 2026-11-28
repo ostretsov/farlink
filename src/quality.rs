@@ -62,15 +62,29 @@ pub enum Codec {
     Jpeg,
     /// Lossless with the chosen colour depth. Crisp text.
     Png,
+    /// H.264 video of the whole monitor (`crate::video`): far smaller while
+    /// things move (scrolling, video, dragging), parts sent again lossless
+    /// once they stop. Only helpers that say so in their hello
+    /// ([`Quality::for_helper`]); browsers never ask for it.
+    Video,
 }
 
 impl Codec {
-    pub const ALL: [Codec; 3] = [Codec::Auto, Codec::Jpeg, Codec::Png];
+    pub const ALL: [Codec; 4] = [Codec::Auto, Codec::Jpeg, Codec::Png, Codec::Video];
     pub fn label(self) -> &'static str {
         match self {
             Codec::Auto => "Auto",
             Codec::Jpeg => "Smooth (JPEG)",
             Codec::Png => "Lossless (PNG)",
+            Codec::Video => "Video (H.264)",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Codec::Auto => "Text and windows lossless, photos and video as JPEG, sharpened once they stop moving",
+            Codec::Jpeg => "Everything as JPEG: small, slightly soft",
+            Codec::Png => "Everything lossless: sharpest, needs a fast link",
+            Codec::Video => "H.264 video while things move (scrolling, video, dragging windows): much less data; sharpened lossless once still",
         }
     }
 }
@@ -226,6 +240,18 @@ impl Quality {
         }
     }
 
+    /// What to send to a helper: one without video (`video` = its hello said
+    /// it can) gets Auto instead, since older helpers can't read the setting.
+    pub fn for_helper(self, video: bool) -> Quality {
+        Quality {
+            codec: match self.codec {
+                Codec::Video if !video => Codec::Auto,
+                c => c,
+            },
+            ..self
+        }
+    }
+
     /// Keep every value in its allowed range (values come from the network).
     pub fn clamped(mut self) -> Quality {
         self.scale_pct = self.scale_pct.clamp(25, 100);
@@ -253,6 +279,7 @@ impl Quality {
             Codec::Auto => "Auto".to_string(),
             Codec::Jpeg => format!("JPEG {}", q.jpeg_quality),
             Codec::Png => "PNG".to_string(),
+            Codec::Video => format!("H.264 {}", q.jpeg_quality),
         };
         let color = match q.color {
             ColorDepth::Optimized => "optimised",

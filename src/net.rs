@@ -4,7 +4,7 @@ use crate::codec::Canvas;
 use crate::codec::Frame;
 use crate::proto::{
     FileChunk, FsEntry, InputEvent, MonitorInfo, PREVIEW_MAX, Preview, PreviewShot, SessionMsg,
-    TileHeader,
+    TileFormat, TileHeader,
 };
 use crate::quality::Quality;
 use crate::server::Overview;
@@ -319,6 +319,8 @@ pub struct SessionShared {
     pub view_only: bool,
     /// A view-only temporary link: the mode can't be switched to control.
     pub view_locked: bool,
+    /// The helper can send video (`Codec::Video`; its hello said so).
+    pub helper_video: bool,
     pub canvases: HashMap<u8, Canvas>,
     pub notice: Option<String>,
     pub fps: f32,
@@ -703,6 +705,7 @@ impl SessionShared {
             monitors: Vec::new(),
             view_only,
             view_locked: false,
+            helper_video: false,
             canvases: HashMap::new(),
             notice: None,
             fps: 0.0,
@@ -719,17 +722,18 @@ impl SessionShared {
     }
 
     /// Apply one incoming message. Returns a reply to send (ack / refresh).
+    /// (Video frames need [`Pictures`] and are ignored here.)
     pub fn apply(&mut self, msg: &Message, quality: &Quality) -> Vec<SessionMsg> {
         self.apply_decoded(msg, None, quality)
     }
 
     /// Like [`apply`](Self::apply), with the picture part already decoded by
-    /// [`decode_picture`] (done before taking the lock, so the UI never waits
-    /// for decoding).
+    /// [`Pictures::decode`] (done before taking the lock, so the UI never
+    /// waits for decoding).
     pub fn apply_decoded(
         &mut self,
         msg: &Message,
-        decoded: Option<crate::codec::Frame>,
+        decoded: Option<Picture>,
         quality: &Quality,
     ) -> Vec<SessionMsg> {
         let mut replies = Vec::new();
@@ -740,14 +744,18 @@ impl SessionShared {
                     os,
                     monitors,
                     view_only,
+                    video,
                     ..
                 }) => {
                     self.hostname = hostname;
                     self.os = os;
                     self.monitors = monitors;
                     self.view_only |= view_only;
+                    self.helper_video = video;
                     self.state = ConnState::Live;
-                    replies.push(SessionMsg::Quality { quality: *quality });
+                    replies.push(SessionMsg::Quality {
+                        quality: quality.for_helper(video),
+                    });
                     // Draw the pointer here: it then moves without waiting for the network.
                     replies.push(SessionMsg::PointerMode { local: true });
                 }
@@ -826,15 +834,28 @@ impl SessionShared {
                 if let Some((c, data)) = FileChunk::decode(b) {
                     self.file_chunk(c, data);
                 } else if let Some((h, data)) = TileHeader::decode(b) {
-                    match decoded
-                        .map(Ok)
-                        .unwrap_or_else(|| crate::codec::decode_tile(h.format, data))
-                    {
-                        Ok(tile) => self
+                    let decoded = match decoded {
+                        Some(p) => Ok(p),
+                        None if h.format == TileFormat::H264 => Err(anyhow::anyhow!("no decoder")),
+                        None => crate::codec::decode_tile(h.format, data).map(Picture::Tile),
+                    };
+                    match decoded {
+                        Ok(Picture::Tile(tile)) => self
                             .canvases
                             .entry(h.monitor)
                             .or_default()
                             .apply_tile(&h, &tile),
+                        Ok(Picture::Video { frame, changed }) => self
+                            .canvases
+                            .entry(h.monitor)
+                            .or_default()
+                            .apply_video(&h, &frame, &changed),
+                        // A new stream (keyframe) comes with a refresh.
+                        Ok(Picture::Broken { refresh }) => {
+                            if refresh {
+                                replies.push(SessionMsg::Refresh);
+                            }
+                        }
                         Err(e) => log::debug!("bad tile: {e}"),
                     }
                     if h.is_last() {
@@ -883,9 +904,14 @@ impl SessionShared {
 }
 
 /// Decode `msg` (timed, outside the lock) and apply it.
-fn receive(shared: &Mutex<SessionShared>, msg: &Message, quality: &Quality) -> Vec<SessionMsg> {
+fn receive(
+    shared: &Mutex<SessionShared>,
+    pictures: &mut Pictures,
+    msg: &Message,
+    quality: &Quality,
+) -> Vec<SessionMsg> {
     let t = Instant::now();
-    let decoded = decode_picture(msg);
+    let decoded = pictures.decode(msg);
     let took = t.elapsed();
     let mut sh = shared.lock().unwrap();
     if decoded.is_some() {
@@ -1067,14 +1093,66 @@ pub fn ack_for(msg: &Message) -> Option<SessionMsg> {
     h.is_last().then_some(SessionMsg::Ack { seq: h.seq })
 }
 
-/// Decode the picture in a binary message (`None` for anything else).
-pub fn decode_picture(msg: &Message) -> Option<crate::codec::Frame> {
-    let Message::Binary(b) = msg else { return None };
-    if FileChunk::decode(b).is_some() {
-        return None;
+/// A decoded picture message.
+pub enum Picture {
+    /// A part of the picture (JPEG / PNG).
+    Tile(crate::codec::Frame),
+    /// A video frame (padded to whole blocks) and the parts of it to copy.
+    Video {
+        frame: Arc<crate::codec::Frame>,
+        changed: Vec<crate::codec::Rect>,
+    },
+    /// The monitor's video stream is broken until the next keyframe;
+    /// `refresh`: ask for one (once per break).
+    Broken { refresh: bool },
+}
+
+/// Decoders of one session: a video stream per monitor keeps state from
+/// frame to frame, so these see every picture message, in order.
+#[derive(Default)]
+pub struct Pictures {
+    video: HashMap<u8, crate::video::VideoDecoder>,
+    /// Monitors whose broken stream a refresh was already asked for.
+    asked: std::collections::HashSet<u8>,
+}
+
+impl Pictures {
+    /// Decode the picture in a binary message (`None` for anything else).
+    pub fn decode(&mut self, msg: &Message) -> Option<Picture> {
+        let Message::Binary(b) = msg else { return None };
+        if FileChunk::decode(b).is_some() {
+            return None;
+        }
+        let (h, data) = TileHeader::decode(b)?;
+        if h.format != TileFormat::H264 {
+            return crate::codec::decode_tile(h.format, data)
+                .ok()
+                .map(Picture::Tile);
+        }
+        let dec = match self.video.entry(h.monitor) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => match crate::video::VideoDecoder::new() {
+                Ok(d) => e.insert(d),
+                Err(err) => {
+                    log::warn!("{err:#}");
+                    return None;
+                }
+            },
+        };
+        match dec.decode(data) {
+            Ok((frame, changed)) => {
+                self.asked.remove(&h.monitor);
+                Some(Picture::Video { frame, changed })
+            }
+            Err(e) => {
+                let refresh = self.asked.insert(h.monitor);
+                if refresh {
+                    log::info!("monitor {}: {e:#}, asking for a new picture", h.monitor);
+                }
+                Some(Picture::Broken { refresh })
+            }
+        }
     }
-    let (h, data) = TileHeader::decode(b)?;
-    crate::codec::decode_tile(h.format, data).ok()
 }
 
 /// Handle the UI keeps for an open session.
@@ -1398,6 +1476,7 @@ async fn network_task(
         .replacen("wss://", "https://", 1)
         .replacen("ws://", "http://", 1);
     let mut relay_ping = tokio::time::interval(crate::direct::RELAY_PING);
+    let mut pictures = Pictures::default();
     loop {
         // What to send (through `direct.send`: the direct path when in use).
         let mut out: Vec<Message> = Vec::new();
@@ -1456,7 +1535,15 @@ async fn network_task(
                 // decides and tells the host, which ignores them from the viewer.
                 Some(m @ SessionMsg::SetViewOnly { .. }) => relay.push(m),
                 Some(m) => {
-                    if let SessionMsg::Quality { quality: q } = &m { quality = *q; }
+                    let m = match m {
+                        SessionMsg::Quality { quality: q } => {
+                            quality = q;
+                            // Only what this helper understands.
+                            let video = shared.lock().unwrap().helper_video;
+                            SessionMsg::Quality { quality: q.for_helper(video) }
+                        }
+                        m => m,
+                    };
                     out.push(crate::direct::json(&m));
                 }
                 None => { let _ = sink.close().await; break; }
@@ -1482,7 +1569,7 @@ async fn network_task(
             }
         }
         for msg in &inbox {
-            let replies = receive(&shared, msg, &quality);
+            let replies = receive(&shared, &mut pictures, msg, &quality);
             for r in &replies {
                 for m in direct.send(crate::direct::json(r)).await {
                     ok &= sink.send(m).await.is_ok();
@@ -1546,6 +1633,7 @@ async fn demo_task(
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut quality = quality;
+    let mut pictures = Pictures::default();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
     let file_out = out_tx.clone();
@@ -1561,7 +1649,7 @@ async fn demo_task(
             out = out_rx.recv() => match out {
                 Some(msg) => {
                     if let Some(ack) = ack_for(&msg) { let _ = cmd_tx.send(ack); }
-                    let replies = receive(&shared, &msg, &quality);
+                    let replies = receive(&shared, &mut pictures, &msg, &quality);
                     for r in replies { let _ = cmd_tx.send(r); }
                     repaint();
                 }
@@ -1612,6 +1700,109 @@ async fn demo_task(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_session_reproduces_the_screen_and_sharpens_it_once_still() {
+        use crate::codec::{MonitorEncoder, Rect};
+        use crate::quality::{Codec, ColorDepth};
+        let q = Quality {
+            codec: Codec::Video,
+            color: ColorDepth::Full,
+            ..Quality::default()
+        };
+        let (w, h) = (330, 210); // not whole 16×16 blocks
+        let screen = |shift: u32| {
+            let mut f = crate::codec::Frame::filled(w, h, [240, 240, 240, 255]);
+            for y in 0..h {
+                for x in 0..w {
+                    if y < 100 && ((x + shift) / 5 + y / 7).is_multiple_of(4) {
+                        f.set_pixel(x, y, [20, 40, 160, 255]);
+                    }
+                }
+            }
+            f
+        };
+        let mut enc = MonitorEncoder::default();
+        let mut pictures = Pictures::default();
+        let mut s = SessionShared::new(false);
+        let mut seq = 0;
+        let send = |msgs: Vec<Vec<u8>>, s: &mut SessionShared, p: &mut Pictures| {
+            for m in msgs {
+                let m = Message::Binary(m.into());
+                let decoded = p.decode(&m);
+                assert!(s.apply_decoded(&m, decoded, &q).is_empty(), "no refresh needed");
+            }
+        };
+        for shift in [0, 3, 9] {
+            seq += 1;
+            let msgs = enc.encode(screen(shift), &q, 0, seq).unwrap();
+            assert_eq!(msgs.len(), 1, "one video frame");
+            assert_eq!(TileHeader::decode(&msgs[0]).unwrap().0.format, TileFormat::H264);
+            send(msgs, &mut s, &mut pictures);
+            let got = s.canvases[&0].frame.as_ref().unwrap();
+            assert_eq!((got.width, got.height), (w, h));
+            let expect = screen(shift);
+            let off = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let (a, b) = (got.pixel(x, y), expect.pixel(x, y));
+                    (0..3).any(|i| a[i].abs_diff(b[i]) > 60)
+                })
+                .count();
+            assert!(off < (w * h / 50) as usize, "picture {shift}: {off} pixels far off");
+        }
+        // Nothing moved: nothing sent.
+        assert!(enc.encode(screen(9), &q, 0, seq + 1).unwrap().is_empty());
+        // Still: the soft parts come again lossless, as pictures.
+        assert!(enc.needs_refine());
+        let sharp = enc.refine(&q, 0, seq + 2).unwrap();
+        assert!(sharp.iter().all(|m| TileHeader::decode(m).unwrap().0.format != TileFormat::H264));
+        send(sharp, &mut s, &mut pictures);
+        assert_eq!(s.canvases[&0].frame.as_ref().unwrap(), &screen(9), "exact once still");
+        // A small change: only that part is copied from the next video frame.
+        let mut moved = screen(9);
+        moved.fill_rect(Rect { x: 200, y: 150, w: 20, h: 20 }, [200, 0, 0, 255]);
+        send(enc.encode(moved, &q, 0, seq + 3).unwrap(), &mut s, &mut pictures);
+        let got = s.canvases[&0].frame.as_ref().unwrap();
+        assert_eq!(got.pixel(10, 10), screen(9).pixel(10, 10), "still parts stay sharp");
+        let red = got.pixel(210, 160);
+        assert!(red[0] > 150 && red[1] < 60, "{red:?}");
+    }
+
+    #[test]
+    fn a_lost_video_frame_asks_for_one_refresh() {
+        use crate::codec::MonitorEncoder;
+        let q = Quality { codec: crate::quality::Codec::Video, ..Quality::default() };
+        let f = |c: u8| crate::codec::Frame::filled(64, 48, [c, 100, 100, 255]);
+        let mut enc = MonitorEncoder::default();
+        let mut pictures = Pictures::default();
+        let mut s = SessionShared::new(false);
+        let mut apply = |m: Vec<u8>, s: &mut SessionShared| {
+            let m = Message::Binary(m.into());
+            let d = pictures.decode(&m);
+            s.apply_decoded(&m, d, &q)
+        };
+        assert!(apply(enc.encode(f(10), &q, 0, 1).unwrap().remove(0), &mut s).is_empty());
+        let _lost = enc.encode(f(50), &q, 0, 2).unwrap();
+        let r = apply(enc.encode(f(90), &q, 0, 3).unwrap().remove(0), &mut s);
+        assert_eq!(r, vec![SessionMsg::Refresh]);
+        let r = apply(enc.encode(f(130), &q, 0, 4).unwrap().remove(0), &mut s);
+        assert!(r.is_empty(), "asked once");
+        enc.reset(); // what the host does on Refresh
+        assert!(apply(enc.encode(f(170), &q, 0, 5).unwrap().remove(0), &mut s).is_empty());
+    }
+
+    #[test]
+    fn video_only_goes_to_helpers_that_can() {
+        let q = Quality { codec: crate::quality::Codec::Video, ..Quality::default() };
+        assert_eq!(q.for_helper(true).codec, crate::quality::Codec::Video);
+        assert_eq!(q.for_helper(false).codec, crate::quality::Codec::Auto);
+        let old_hello = r#"{"t":"hello","hostname":"pc","os":"Linux","version":"0.1.27","monitors":[],"view_only":false}"#;
+        let mut s = SessionShared::new(false);
+        let r = s.apply(&Message::Text(old_hello.into()), &q);
+        assert!(!s.helper_video);
+        assert!(r.contains(&SessionMsg::Quality { quality: q.for_helper(false) }));
+    }
+
     use super::*;
 
     #[test]
@@ -1752,6 +1943,7 @@ mod tests {
             version: "1".into(),
             monitors: crate::desktop::TestPattern::dual().monitors,
             view_only: true,
+            video: false,
         };
         let r = s.apply(
             &Message::Text(serde_json::to_string(&hello).unwrap().into()),

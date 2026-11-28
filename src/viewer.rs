@@ -1516,7 +1516,8 @@ impl ViewerApp {
     /// Open a connection next to the ones already open.
     fn start_session(&mut self, ctx: &egui::Context, target: Target, machine_id: Option<String>, name: String, view_only: bool) {
         let c = ctx.clone();
-        let handle = SessionHandle::start(target, self.cfg.quality, view_only, Arc::new(move || c.request_repaint()));
+        let quality = self.cfg.quality_for(machine_id.as_deref());
+        let handle = SessionHandle::start(target, quality, view_only, Arc::new(move || c.request_repaint()));
         let remembered_remote = machine_id.as_ref().and_then(|id| self.cfg.files_remote.get(id).cloned()).unwrap_or_default();
         self.sessions.push(OpenSession {
             id: self.next_session,
@@ -1524,7 +1525,7 @@ impl ViewerApp {
             key: machine_id.clone(),
             machine_id,
             name,
-            quality: self.cfg.quality,
+            quality,
             textures: HashMap::new(),
             builders: HashMap::new(),
             closed: HashSet::new(),
@@ -2648,7 +2649,7 @@ impl ViewerApp {
                 new_scale = Some(s.scale);
             }
             if std::mem::take(&mut s.quality_changed) {
-                new_quality = Some(s.quality);
+                new_quality = Some((s.quality, s.machine_id.clone()));
             }
             let (monitors, live) = {
                 let mut sh = s.handle.shared.lock().unwrap();
@@ -2756,11 +2757,22 @@ impl ViewerApp {
         if files_moved {
             self.save_cfg();
         }
-        if let Some(q) = new_quality
-            && q != self.cfg.quality
-        {
-            self.cfg.quality = q;
-            self.save_cfg();
+        if let Some((q, machine)) = new_quality {
+            // The compression is this computer's own; the rest is shared.
+            let mut changed = false;
+            if let Some(id) = machine
+                && self.cfg.codec_remote.get(&id) != Some(&q.codec)
+            {
+                self.cfg.codec_remote.insert(id, q.codec);
+                changed = true;
+            }
+            if q != self.cfg.quality {
+                self.cfg.quality = q;
+                changed = true;
+            }
+            if changed {
+                self.save_cfg();
+            }
         }
         if let Some(h) = new_hidden {
             for s in &mut self.sessions {
@@ -3262,8 +3274,9 @@ fn monitor_bar(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, view_o
             // Every picture setting, in a popup that stays open while sliders move.
             let current = s.quality.matching_preset();
             let button = dropdown_button(ui, current.label()).on_hover_text("Picture quality");
+            let helper_video = s.handle.shared.lock().unwrap().helper_video;
             egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                quality_controls(ui, &mut s.quality);
+                quality_controls(ui, &mut s.quality, helper_video);
             });
             if s.quality != before {
                 s.handle.send(SessionMsg::Quality { quality: s.quality });
@@ -3292,7 +3305,9 @@ fn dropdown_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Picture settings of a connection (the quality popup of a screen window).
-fn quality_controls(ui: &mut egui::Ui, q: &mut Quality) {
+/// `helper_video`: the remote helper can send video (else it is offered
+/// greyed out, and Auto is used).
+fn quality_controls(ui: &mut egui::Ui, q: &mut Quality, helper_video: bool) {
     ui.set_min_width(380.0);
     ui.label(RichText::new("Picture quality").strong());
     ui.label(RichText::new("Changes apply right away and are remembered for next time.").color(MUTED).size(12.0));
@@ -3323,23 +3338,42 @@ fn quality_controls(ui: &mut egui::Ui, q: &mut Quality) {
         });
         ui.end_row();
         ui.label("Compression");
-        ui.horizontal(|ui| {
-            for c in Codec::ALL {
-                ui.radio_value(&mut q.codec, c, c.label());
-            }
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pictures").color(MUTED).size(12.0));
+                for c in [Codec::Auto, Codec::Jpeg, Codec::Png] {
+                    ui.radio_value(&mut q.codec, c, c.label()).on_hover_text(c.hint());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Video").color(MUTED).size(12.0));
+                let video = ui
+                    .add_enabled_ui(helper_video, |ui| ui.radio_value(&mut q.codec, Codec::Video, Codec::Video.label()))
+                    .inner;
+                if helper_video {
+                    video.on_hover_text(Codec::Video.hint());
+                } else {
+                    video.on_disabled_hover_text("The helper on this computer is too old for video: it updates itself with the server");
+                }
+            });
         });
         ui.end_row();
         if q.codec != Codec::Png {
-            ui.label(if q.codec == Codec::Auto { "Photo quality" } else { "JPEG quality" });
+            ui.label(match q.codec {
+                Codec::Auto => "Photo quality",
+                Codec::Video => "Video quality",
+                _ => "JPEG quality",
+            });
             ui.add(egui::Slider::new(&mut q.jpeg_quality, 10..=95));
             ui.end_row();
         }
     });
-    ui.label(
-        RichText::new("Auto sends text and windows lossless and photos/video as JPEG, then sharpens them once they stop moving.")
-            .color(MUTED)
-            .size(12.0),
-    );
+    let note = match q.codec {
+        Codec::Video if !helper_video => "This computer's helper can't send video yet: Auto is used meanwhile.",
+        Codec::Video => "Video while things move (much less data for scrolling, video, dragging windows); what stops moving is sent again lossless. Remembered for this computer.",
+        _ => "Auto sends text and windows lossless and photos/video as JPEG, then sharpens them once they stop moving. The compression is remembered for this computer.",
+    };
+    ui.label(RichText::new(note).color(MUTED).size(12.0));
 }
 
 /// Commands for the "Full screen" button of a screen window that is now in

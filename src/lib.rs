@@ -37,6 +37,7 @@ pub mod tray;
 pub mod update;
 pub mod util;
 pub mod version;
+pub mod video;
 pub mod viewer;
 
 /// Version of all three programs (they are always released together).

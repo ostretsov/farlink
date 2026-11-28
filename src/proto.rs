@@ -79,6 +79,10 @@ pub enum SessionMsg {
         version: String,
         monitors: Vec<MonitorInfo>,
         view_only: bool,
+        /// This helper can send H.264 video (`Codec::Video`). Missing from
+        /// older helpers = no.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        video: bool,
     },
     /// host -> viewer when monitors were added/removed/re-arranged.
     Monitors { monitors: Vec<MonitorInfo> },
@@ -424,6 +428,9 @@ pub struct Preview {
 pub enum TileFormat {
     Jpeg = 0,
     Png = 1,
+    /// One H.264 frame of the whole monitor plus the parts that changed
+    /// (see `crate::video`). Only to viewers that chose `Codec::Video`.
+    H264 = 2,
 }
 
 pub const TILE_MAGIC: u8 = 0x54; // 'T'
@@ -480,6 +487,7 @@ impl TileHeader {
         let format = match msg[2] {
             0 => TileFormat::Jpeg,
             1 => TileFormat::Png,
+            2 => TileFormat::H264,
             _ => return None,
         };
         let h = TileHeader {
