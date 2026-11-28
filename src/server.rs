@@ -33,6 +33,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 const ADMIN_HTML: &str = include_str!("web/admin.html");
 const VIEWER_HTML: &str = include_str!("web/viewer.html");
 const INSTALL_HTML: &str = include_str!("web/install.html");
+const LOGS_HTML: &str = include_str!("web/logs.html");
+const LOGS_JS: &str = include_str!("web/logs.js");
 const MESSAGE_HTML: &str = include_str!("web/message.html");
 const APP_CSS: &str = include_str!("web/app.css");
 const ICON_SVG: &str = include_str!("web/icon.svg");
@@ -106,6 +108,8 @@ pub struct Relay {
     /// Password checks running at once: they are slow on purpose, so a flood
     /// of sign-ins must not take every CPU core.
     login_slots: tokio::sync::Semaphore,
+    /// What installers showed on the remote computers (`<data>/install-logs/`).
+    pub install_logs: crate::install_log::InstallLogs,
 }
 
 /// Password checks allowed at the same time.
@@ -179,7 +183,9 @@ impl Relay {
         if let Err(e) = save_json(&cfg.data_dir.join(UPDATE_STATUS), &update_status) {
             log::warn!("saving update status: {e}");
         }
+        let install_logs = crate::install_log::InstallLogs::new(cfg.data_dir.join("install-logs"));
         let relay = Relay {
+            install_logs,
             cfg,
             state_path,
             store: Mutex::new(store),
@@ -639,6 +645,20 @@ pub fn router(relay: Shared) -> Router {
             "/install/{token}/install-windows.cmd",
             get(install_windows_cmd),
         )
+        .route("/install/{token}/log", post(install_log_upload))
+        .route("/logs", get(|| async { Html(LOGS_HTML) }))
+        .route(
+            "/assets/logs.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    LOGS_JS,
+                )
+            }),
+        )
+        .route("/api/install-logs", get(api_install_logs))
+        .route("/api/install-logs.zip", get(api_install_logs_zip))
+        .route("/api/install-logs/{id}", get(api_install_log))
         .route("/download/{target}/{file}", get(download))
         .route("/api/update", get(api_update))
         .route("/api/login", post(api_login))
@@ -974,20 +994,42 @@ pub fn linux_script(server: &str, token: &str) -> String {
     format!(
         r#"#!/bin/sh
 # Farlink helper installer for Ubuntu (X11 desktop).
-set -e
+# What it shows is also sent to the server as this computer's installation log
+# (the sudo password is typed straight to sudo and never part of it).
 SERVER='{server}'
 TOKEN='{token}'
-TARGET=x86_64-unknown-linux-gnu
-case "$(uname -m)" in aarch64|arm64) TARGET=aarch64-unknown-linux-gnu;; esac
-TMP=$(mktemp -d)
-echo "Downloading the Farlink helper..."
-curl -fsSL "$SERVER/download/$TARGET/farlink-host" -o "$TMP/farlink-host"
-chmod +x "$TMP/farlink-host"
-USER_NAME="${{SUDO_USER:-$(id -un)}}"
-if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; else SUDO=; fi
-$SUDO "$TMP/farlink-host" install --server "$SERVER" --token "$TOKEN" --user "$USER_NAME"
-rm -rf "$TMP"
-echo "Done."
+ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$(date +%s)-$$-farlink")
+HOST=$(uname -n 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+LOG=$(mktemp)
+report() {{
+  curl -fsS -m 15 -o /dev/null -H 'Content-Type: text/plain; charset=utf-8' --data-binary @"$2" \
+    "$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=$1&host=$HOST" 2>/dev/null || true
+}}
+fail() {{ echo "Install failed: $*" >&2; exit 1; }}
+main() {{
+  echo "Farlink install $ID on $(uname -n) ($(uname -sm)), run by $(id -un)"
+  TARGET=x86_64-unknown-linux-gnu
+  case "$(uname -m)" in aarch64|arm64) TARGET=aarch64-unknown-linux-gnu;; esac
+  TMP=$(mktemp -d) || fail "could not make a temporary folder"
+  echo "Downloading the Farlink helper..."
+  curl -fsSL "$SERVER/download/$TARGET/farlink-host" -o "$TMP/farlink-host" || fail "could not download the helper from $SERVER"
+  chmod +x "$TMP/farlink-host" || fail "could not make the helper runnable"
+  USER_NAME="${{SUDO_USER:-$(id -un)}}"
+  echo "Desktop user: $USER_NAME"
+  if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; else SUDO=; fi
+  $SUDO "$TMP/farlink-host" install --server "$SERVER" --token "$TOKEN" --user "$USER_NAME" --install-id "$ID" \
+    || fail "the helper installer stopped with an error (see above)"
+  rm -rf "$TMP"
+  echo "Done."
+}}
+echo "Install started on $HOST by $(id -un)" > "$LOG"
+report started "$LOG"
+: > "$LOG"
+{{ ( main ); echo $? > "$LOG.status"; }} 2>&1 | tee -a "$LOG"
+STATUS=$(cat "$LOG.status" 2>/dev/null || echo 1)
+if [ "$STATUS" = 0 ]; then report ok "$LOG"; else report failed "$LOG"; fi
+rm -f "$LOG" "$LOG.status"
+exit "$STATUS"
 "#
     )
 }
@@ -995,6 +1037,7 @@ echo "Done."
 pub fn windows_script(server: &str, token: &str) -> String {
     format!(
         r#"# Farlink helper installer for Windows 10/11 and Windows Server 2016+.
+# What it shows is also sent to the server as this computer's installation log.
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $server = '{server}'
@@ -1005,13 +1048,32 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`""
   return
 }}
+$id = [guid]::NewGuid().ToString()
+$log = Join-Path $env:TEMP "farlink-install-$id.log"
+function Send-Log($outcome, $text) {{
+  try {{
+    $url = "$server/install/$token/log?id=$id&source=script&outcome=$outcome&host=" + [uri]::EscapeDataString($env:COMPUTERNAME)
+    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -TimeoutSec 15 -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes([string]$text)) | Out-Null
+  }} catch {{ }}
+}}
+function Report($outcome) {{
+  try {{ Stop-Transcript | Out-Null }} catch {{ }}
+  $text = ''
+  try {{ $text = Get-Content -Raw -Path $log -ErrorAction Stop }} catch {{ }}
+  Send-Log $outcome $text
+  Remove-Item $log -ErrorAction SilentlyContinue
+}}
 function Fail($msg) {{
   Write-Host ''
   Write-Host $msg -ForegroundColor Red
   Write-Host ''
+  Report 'failed'
   Read-Host 'Install failed. Press Enter to close'
   exit 1
 }}
+Send-Log 'started' "Install started on $env:COMPUTERNAME by $env:USERDOMAIN\$env:USERNAME"
+try {{ Start-Transcript -Path $log -Force | Out-Null }} catch {{ }}
+Write-Host "Farlink install $id on $env:COMPUTERNAME ($([Environment]::OSVersion.VersionString)), run by $env:USERDOMAIN\$env:USERNAME"
 # Windows Defender often flags new, unsigned remote-control programs. Allow
 # the Farlink folders (and a private download folder) before downloading.
 $dl = Join-Path $env:TEMP 'farlink-setup'
@@ -1030,8 +1092,10 @@ if (-not (Test-Path $tmp)) {{
   Fail ("The downloaded helper disappeared - most likely your antivirus (Windows Defender) removed it.`n" +
         "Open Windows Security > Virus & threat protection > Protection history, allow 'farlink-host', then run this install link again.")
 }}
-& $tmp install --server $server --token $token
+# The helper sends its own steps and output to the same log (--install-id).
+& $tmp install --server $server --token $token --install-id $id
 $code = $LASTEXITCODE
+Write-Host "Helper installer finished (exit code $code)."
 Remove-Item $tmp -ErrorAction SilentlyContinue
 try {{ Remove-MpPreference -ExclusionPath $dl -ErrorAction Stop }} catch {{ }}
 if ($code -ne 0) {{
@@ -1042,6 +1106,7 @@ if (-not (Get-Service FarlinkHost -ErrorAction SilentlyContinue)) {{
         "Check Windows Security > Protection history, allow 'farlink-host', then run this install link again.")
 }}
 Write-Host 'Done. This computer now appears in your Farlink list.' -ForegroundColor Green
+Report 'ok'
 Start-Sleep -Seconds 5
 "#
     )
@@ -1096,6 +1161,174 @@ async fn install_windows_cmd(State(r): State<Shared>, Path(token): Path<String>)
             ),
         ],
         windows_cmd(r.cfg.public_url.trim_end_matches('/'), &token),
+    )
+        .into_response()
+}
+
+/// Query of `POST /install/{token}/log` (the text is the body).
+#[derive(Deserialize, Default)]
+struct LogQuery {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    os: String,
+}
+
+/// An installer sends what it showed (install scripts and `farlink-host
+/// install`). Only with a valid install link; size limits in `install_log`.
+async fn install_log_upload(
+    State(r): State<Shared>,
+    Path(token): Path<String>,
+    Query(q): Query<LogQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(owner) = r.read_store(|s| {
+        s.enroll_owner(&token)
+            .map(|o| o.and_then(|id| s.users.get(&id).map(|u| u.name.clone())))
+    }) else {
+        return (StatusCode::NOT_FOUND, "install link not valid").into_response();
+    };
+    if !crate::install_log::valid_id(&q.id) {
+        return (StatusCode::BAD_REQUEST, "invalid install id").into_response();
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(crate::install_log::MAX_PART_BYTES)])
+        .into_owned();
+    let person = owner.unwrap_or_default();
+    let r2 = r.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let part = crate::install_log::Part {
+            source: &q.source,
+            outcome: &q.outcome,
+            hostname: &q.host,
+            os: &q.os,
+            text: &text,
+        };
+        r2.install_logs.append(&q.id, &token, &person, &part, now_secs())
+    })
+    .await;
+    match saved {
+        Ok(Ok(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            log::warn!("saving install log: {e:#}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "could not save the log").into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Machine id -> name, for naming the computers logs created.
+fn machine_names(r: &Relay) -> HashMap<String, String> {
+    r.read_store(|s| {
+        s.machines
+            .values()
+            .map(|m| (m.id.clone(), m.name.clone()))
+            .collect()
+    })
+}
+
+/// Every installation log (administrator), newest first, with the name of
+/// the computer each one created.
+async fn api_install_logs(State(r): State<Shared>, headers: HeaderMap) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let r2 = r.clone();
+    let list = tokio::task::spawn_blocking(move || r2.install_logs.list())
+        .await
+        .unwrap_or_default();
+    let names = machine_names(&r);
+    let logs: Vec<serde_json::Value> = list
+        .into_iter()
+        .map(|l| {
+            let machine_name = l.machine_id.as_ref().and_then(|m| names.get(m).cloned());
+            let mut v = serde_json::to_value(&l).unwrap_or_default();
+            v["machine_name"] = json!(machine_name);
+            v
+        })
+        .collect();
+    Json(json!({ "logs": logs })).into_response()
+}
+
+/// One installation log as text (administrator).
+async fn api_install_log(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let r2 = r.clone();
+    let found = tokio::task::spawn_blocking(move || r2.install_logs.read(&id))
+        .await
+        .ok()
+        .flatten();
+    let Some((info, text)) = found else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "No such installation log"})),
+        )
+            .into_response();
+    };
+    let names = machine_names(&r);
+    let linked = info.machine_id.as_ref().map(|m| {
+        names
+            .get(m)
+            .cloned()
+            .unwrap_or_else(|| format!("{m} (removed)"))
+    });
+    let body = format!(
+        "{}\n{text}",
+        crate::install_log::summary(&info, linked.as_deref())
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!(
+                    "attachment; filename=\"{}\"",
+                    crate::install_log::file_name(&info)
+                ),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// All installation logs in one ZIP file (administrator).
+async fn api_install_logs_zip(State(r): State<Shared>, headers: HeaderMap) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let names = machine_names(&r);
+    let r2 = r.clone();
+    let zip =
+        tokio::task::spawn_blocking(move || r2.install_logs.zip_all(|id| names.get(id).cloned()))
+            .await
+            .unwrap_or_default();
+    let name = format!(
+        "farlink-install-logs-{}.zip",
+        crate::mcp::date(now_secs())
+            .replace(' ', "_")
+            .replace(':', "-")
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        zip,
     )
         .into_response()
 }
@@ -1843,10 +2076,12 @@ async fn agent_loop(r: Shared, socket: WebSocket) {
         version,
         target,
         monitors,
+        install_id,
     }) = first
     else {
         return;
     };
+    let enrolling = enroll_token.is_some() && machine_id.is_none();
     let info = HostInfo {
         hostname,
         os,
@@ -1864,7 +2099,13 @@ async fn agent_loop(r: Shared, socket: WebSocket) {
         )
     });
     let (id, secret, name) = match result {
-        Ok(v) => v,
+        Ok(v) => {
+            // A new computer from an install: its log now belongs to it.
+            if enrolling && let Some(install) = install_id.as_deref() {
+                r.install_logs.link(install, &v.0);
+            }
+            v
+        }
         Err(e) => {
             let msg = AgentMsg::Rejected {
                 reason: e.to_string(),
@@ -2330,6 +2571,38 @@ mod tests {
         );
         assert!(ps.find("Done.").unwrap() > ps.find("Get-Service FarlinkHost").unwrap());
         assert!(windows_cmd("https://x.y", "t").contains("https://x.y/install/t/windows.ps1"));
+    }
+
+    #[test]
+    fn scripts_send_the_installation_log() {
+        let sh = linux_script("https://rd.example.com", "abc");
+        assert!(sh.contains("$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=$1"));
+        assert!(sh.contains("--install-id \"$ID\""), "the helper's part joins the same log");
+        assert!(sh.contains("report started"), "a record even if the window is closed early");
+        assert!(sh.contains("tee -a \"$LOG\""), "everything shown is kept");
+        assert!(sh.find("report started").unwrap() < sh.find("( main )").unwrap());
+        let ps = windows_script("https://rd.example.com", "abc");
+        assert!(ps.contains("$server/install/$token/log?id=$id&source=script&outcome=$outcome"));
+        assert!(ps.contains("--install-id $id"));
+        assert!(ps.contains("Start-Transcript"));
+        assert!(ps.contains("Send-Log 'started'"));
+        // A failure is reported before waiting for Enter (the window may just be closed).
+        let fail = &ps[ps.find("function Fail").unwrap()..];
+        assert!(fail.find("Report 'failed'").unwrap() < fail.find("Read-Host").unwrap());
+        assert!(ps.find("Report 'ok'").unwrap() > ps.find("Get-Service FarlinkHost").unwrap());
+        // The id is made only once elevated, so one install = one log.
+        assert!(ps.find("NewGuid").unwrap() > ps.find("RunAs").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_script_is_valid_shell() {
+        let dir = crate::util::unique_temp_dir("farlink-sh");
+        let p = dir.join("linux.sh");
+        std::fs::write(&p, linux_script("https://rd.example.com", "abc")).unwrap();
+        let out = std::process::Command::new("sh").arg("-n").arg(&p).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

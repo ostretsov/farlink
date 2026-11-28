@@ -87,3 +87,4 @@ textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 .notes { color: var(--accent2); font-style: italic; white-space: pre-line; max-width: 420px; }
 .load { font-size: 14px; line-height: 1.5; white-space: nowrap; }
 .load .warn { color: var(--accent2); } .load .bad { color: var(--danger); }
+.logtext { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12.5px 15px; margin: 0; max-height: 70vh; overflow: auto; }

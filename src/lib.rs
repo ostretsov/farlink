@@ -18,6 +18,7 @@ pub mod grants;
 pub mod guard;
 pub mod host;
 pub mod install;
+pub mod install_log;
 pub mod keygrab;
 pub mod keys;
 pub mod layout;

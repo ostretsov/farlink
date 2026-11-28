@@ -314,6 +314,7 @@ function rowMenu(ev, id) {
     ['Temporary link…', () => openGrant(id)],
     ['Rename…', () => rename(id)],
     ['Notes…', () => openNotes(id)],
+    ['Installation log', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],
   ];
   for (const [label, fn, cls] of items) {

@@ -351,6 +351,11 @@ pub enum AgentMsg {
         version: String,
         target: String,
         monitors: Vec<MonitorInfo>,
+        /// Installation this helper came from (`HostConfig.install_id`): the
+        /// relay links that install's log to the new computer. Only sent
+        /// while enrolling; missing from older helpers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install_id: Option<String>,
     },
     /// relay -> host after a successful register.
     Registered {
@@ -747,6 +752,7 @@ mod tests {
             version: "0.1.0".into(),
             target: "x86_64-pc-windows-gnu".into(),
             monitors: vec![],
+            install_id: Some("0d8c2f6e-1111".into()),
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.starts_with(r#"{"t":"register""#));

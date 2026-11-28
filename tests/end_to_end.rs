@@ -104,6 +104,16 @@ async fn fake_host(s: &TestServer) -> (Ws, String, String) {
 }
 
 async fn fake_host_with(s: &TestServer, token: &str, hostname: &str) -> (Ws, String, String) {
+    fake_host_installed(s, token, hostname, None).await
+}
+
+/// Like `fake_host_with`, coming from the installation `install_id`.
+async fn fake_host_installed(
+    s: &TestServer,
+    token: &str,
+    hostname: &str,
+    install_id: Option<&str>,
+) -> (Ws, String, String) {
     let (mut ws, _) = connect_async(s.ws("/ws/agent")).await.unwrap();
     send(
         &mut ws,
@@ -116,6 +126,7 @@ async fn fake_host_with(s: &TestServer, token: &str, hostname: &str) -> (Ws, Str
             version: farlink::VERSION.into(),
             target: "x86_64-pc-windows-gnu".into(),
             monitors: farlink::desktop::TestPattern::dual().monitors,
+            install_id: install_id.map(str::to_string),
         },
     )
     .await;
@@ -149,7 +160,7 @@ async fn accept_session(s: &TestServer, agent: &mut Ws, id: &str, secret: &str) 
 async fn real_helper_streams_both_monitors_to_admin_viewer() {
     let s = start_server().await;
     let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-host");
-    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None };
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };
     let cfg_path = cfg_dir.join("host.json");
     tokio::spawn(run_agent(cfg_path.clone(), cfg, HostOptions { demo: true, no_update: true }));
 
@@ -357,6 +368,7 @@ async fn offline_machine_and_bad_credentials_are_refused() {
             version: "0".into(),
             target: "t".into(),
             monitors: vec![],
+            install_id: None,
         },
     )
     .await;
@@ -516,6 +528,7 @@ async fn admin_forces_helper_updates_and_sees_how_they_went() {
             version: "99.0.0".into(),
             target: "x86_64-pc-windows-gnu".into(),
             monitors: vec![],
+            install_id: None,
         },
     )
     .await;
@@ -628,7 +641,7 @@ async fn files_go_both_ways_in_control_sessions_only() {
     use farlink::proto::FileChunk;
     let s = start_server().await;
     let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-files");
-    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None };
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };
     tokio::spawn(run_agent(cfg_dir.join("host.json"), cfg, HostOptions { demo: true, no_update: true }));
     let mut id = None;
     for _ in 0..50 {
@@ -1119,7 +1132,7 @@ async fn preview_status(s: &TestServer, machine: &str, token: &str) -> u16 {
 async fn real_helper_sends_previews_of_every_screen() {
     let s = start_server().await;
     let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-host");
-    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None };
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };
     tokio::spawn(run_agent(cfg_dir.join("host.json"), cfg, HostOptions { demo: true, no_update: true }));
     let mut id = None;
     for _ in 0..50 {
@@ -1225,7 +1238,7 @@ async fn copied_text_goes_both_ways_in_control_sessions_only() {
     use farlink::clipboard::{demo_get, demo_set};
     let s = start_server().await;
     let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-clipboard");
-    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None };
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };
     tokio::spawn(run_agent(cfg_dir.join("host.json"), cfg, HostOptions { demo: true, no_update: true }));
     let mut id = None;
     for _ in 0..50 {
@@ -1378,7 +1391,7 @@ async fn a_new_password_ends_that_persons_open_screens() {
 /// A real helper comes online; returns its machine id.
 async fn real_helper(s: &TestServer) -> String {
     let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-direct");
-    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None };
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };
     tokio::spawn(run_agent(cfg_dir.join("host.json"), cfg, HostOptions { demo: true, no_update: true }));
     for _ in 0..100 {
         if let Some(m) = s.overview().await.machines.iter().find(|m| m.online) {
@@ -1647,7 +1660,7 @@ fn rand_f() -> f32 {
 /// Wait for a real (demo) helper enrolled with `token` to come online.
 async fn helper_with(s: &TestServer, token: String, name: &str) -> String {
     let cfg_dir = farlink::util::unique_temp_dir(name);
-    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(token), machine_id: None, secret: None };
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(token), machine_id: None, secret: None, install_id: None };
     let before: Vec<String> = s.overview().await.machines.iter().map(|m| m.machine.id.clone()).collect();
     tokio::spawn(run_agent(cfg_dir.join("host.json"), cfg, HostOptions { demo: true, no_update: true }));
     for _ in 0..100 {
@@ -1769,4 +1782,289 @@ async fn the_relay_allows_the_shell_only_in_the_administrators_sessions() {
     // Older relays don't send the flag at all: no shell.
     let old: AgentMsg = serde_json::from_str(r#"{"t":"open_session","session_id":"x","view_only":false}"#).unwrap();
     assert!(matches!(old, AgentMsg::OpenSession { shell: false, .. }));
+}
+
+// ------------------------------------------------------------------ installation logs
+
+/// GET with the given sign-in: (status, body bytes, content type).
+fn get_as(url: &str, token: &str) -> (u16, Vec<u8>, String) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let mut r = agent.get(url).header("Authorization", &format!("Bearer {token}")).call().unwrap();
+    let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let body = r.body_mut().with_config().limit(64 << 20).read_to_vec().unwrap();
+    (r.status().as_u16(), body, ct)
+}
+
+/// POST a log part like the install scripts do: the status code.
+fn post_log(base: &str, token: &str, query: &str, text: &str) -> u16 {
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    agent
+        .post(&format!("{base}/install/{token}/log?{query}"))
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .send(text.as_bytes())
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+async fn install_logs(s: &TestServer) -> Vec<serde_json::Value> {
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let (status, body, _) = blocking(move || get_as(&format!("{base}/api/install-logs"), &admin)).await;
+    assert_eq!(status, 200);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    v["logs"].as_array().unwrap().clone()
+}
+
+async fn install_log_text(s: &TestServer, id: &str) -> String {
+    let (base, admin, id) = (s.url.clone(), s.admin.clone(), id.to_string());
+    let (status, body, ct) = blocking(move || get_as(&format!("{base}/api/install-logs/{id}"), &admin)).await;
+    assert_eq!(status, 200);
+    assert!(ct.starts_with("text/plain"), "{ct}");
+    String::from_utf8(body).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installation_logs_are_kept_and_follow_the_new_computer() {
+    let s = start_server().await;
+    let token = s.relay.enroll_token();
+    let id = "5b1f0c9e-7d3a-4f62-9a1e-1234567890ab";
+    let (base, t) = (s.url.clone(), token.clone());
+    blocking(move || {
+        assert_eq!(post_log(&base, &t, &format!("id={id}&source=script&outcome=started&host=SRV2016"), "Install started by bob"), 204);
+        // The helper's own part, sent the way `farlink-host install` sends it.
+        farlink::install::send_install_log(&base, &t, id, "ok", &format!("[1/2] copy\n--token {t}\n[2/2] start service\n")).unwrap();
+        assert_eq!(post_log(&base, &t, &format!("id={id}&source=script&outcome=ok&host=SRV2016"), "Done. This computer now appears in your Farlink list."), 204);
+    })
+    .await;
+
+    // Shown before the helper ever connected: no computer record yet.
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["id"], id);
+    assert_eq!(logs[0]["outcome"], "ok");
+    assert_eq!(logs[0]["hostname"], "SRV2016");
+    assert_eq!(logs[0]["sources"], serde_json::json!(["script", "helper"]));
+    assert!(logs[0]["machine_id"].is_null());
+    assert!(logs[0]["os"].as_str().unwrap().len() > 1, "the helper tells its system");
+
+    // The helper from that install enrols: the log belongs to it now.
+    let (_agent, machine, secret) = fake_host_installed(&s, &token, "SRV2016", Some(id)).await;
+    let logs = install_logs(&s).await;
+    assert_eq!(logs[0]["machine_id"], machine.as_str());
+    assert_eq!(logs[0]["machine_name"], "SRV2016");
+    let text = install_log_text(&s, id).await;
+    assert!(text.contains("Computer record: SRV2016"), "{text}");
+    assert!(text.contains("Result:   installed"));
+    let (a, b, c) = (text.find("Install started by bob").unwrap(), text.find("[2/2] start service").unwrap(), text.find("Done.").unwrap());
+    assert!(a < b && b < c, "parts in the order they came: {text}");
+    assert!(!text.contains(&token), "the install token is blanked out");
+    assert!(text.contains("--token <install-token>"));
+
+    // Renamed: the list follows the computer's record.
+    let api = s.api();
+    let m = machine.clone();
+    blocking(move || api.rename(&m, "Front desk").unwrap()).await;
+    assert_eq!(install_logs(&s).await[0]["machine_name"], "Front desk");
+
+    // Reconnecting with its key never moves a log to it, even if it names one.
+    let other = "77777777-0000-4000-8000-000000000000";
+    let (base, t) = (s.url.clone(), token.clone());
+    blocking(move || assert_eq!(post_log(&base, &t, &format!("id={other}&source=script&outcome=failed"), "Could not download"), 204)).await;
+    let (mut ws, _) = connect_async(s.ws("/ws/agent")).await.unwrap();
+    send(
+        &mut ws,
+        &AgentMsg::Register {
+            enroll_token: None,
+            machine_id: Some(machine.clone()),
+            secret: Some(secret),
+            hostname: "SRV2016".into(),
+            os: "Windows Server 2016".into(),
+            version: farlink::VERSION.into(),
+            target: "x86_64-pc-windows-gnu".into(),
+            monitors: vec![],
+            install_id: Some(other.into()),
+        },
+    )
+    .await;
+    assert!(matches!(next_json::<AgentMsg>(&mut ws).await, AgentMsg::Registered { .. }));
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 2);
+    let failed = logs.iter().find(|l| l["id"] == other).unwrap();
+    assert!(failed["machine_id"].is_null());
+    assert_eq!(failed["outcome"], "failed");
+
+    // Download all: one ZIP with both logs and an index.
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let (status, zip, ct) = blocking(move || get_as(&format!("{base}/api/install-logs.zip"), &admin)).await;
+    assert_eq!(status, 200);
+    assert_eq!(ct, "application/zip");
+    assert!(zip.starts_with(b"PK\x03\x04"));
+    let has = |name: &[u8]| zip.windows(name.len()).any(|w| w == name);
+    assert!(has(b"index.csv"));
+    assert!(has(b"Could not download"));
+    assert!(has(b"Computer record: Front desk"));
+    assert!(has(b"-SRV2016-5b1f0c9e.txt"));
+    assert_eq!(&zip[zip.len() - 22..zip.len() - 18], b"PK\x05\x06", "ends with the ZIP directory");
+
+    // The page itself.
+    let base = s.url.clone();
+    let (status, page, _) = blocking(move || get_as(&format!("{base}/logs"), "")).await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&page).contains("/assets/logs.js"));
+
+    // Files on disk, owner only.
+    let dir = s.relay.cfg.data_dir.join("install-logs");
+    assert!(dir.join(format!("{id}.log")).is_file());
+    assert!(dir.join(format!("{id}.json")).is_file());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installation_logs_are_for_the_administrator_only() {
+    let s = start_server().await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna_link = created["install_url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let (base, link, general) = (s.url.clone(), anna_link.clone(), s.relay.enroll_token());
+    blocking(move || {
+        // Only with a valid install link and a sane id.
+        assert_eq!(post_log(&base, "not-a-link", &format!("id={id}&outcome=ok"), "x"), 404);
+        assert_eq!(post_log(&base, &general, "id=../../state&outcome=ok", "x"), 400);
+        assert_eq!(post_log(&base, &general, "outcome=ok", "x"), 400);
+        // A person's install link: the log says whose it was.
+        assert_eq!(post_log(&base, &link, &format!("id={id}&source=script&outcome=started&host=ANNA-PC"), "Install started"), 204);
+    })
+    .await;
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 1, "refused uploads leave nothing behind");
+    assert_eq!(logs[0]["person"], "Anna");
+    assert!(install_log_text(&s, id).await.contains("Link of:  Anna"));
+
+    let base = s.url.clone();
+    let anna = blocking(move || farlink::net::Api::login(&base, "anna", "anna-pass-1").unwrap()).await;
+    let base = s.url.clone();
+    blocking(move || {
+        for path in ["/api/install-logs", "/api/install-logs.zip", &format!("/api/install-logs/{id}")] {
+            assert_eq!(get_as(&format!("{base}{path}"), "").0, 401, "{path} without sign-in");
+            assert_eq!(get_as(&format!("{base}{path}"), &anna).0, 401, "{path} for a person");
+        }
+    })
+    .await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let missing = blocking(move || get_as(&format!("{base}/api/install-logs/00000000-0000-0000-0000-000000000000"), &admin).0).await;
+    assert_eq!(missing, 404);
+}
+
+/// The real Linux install script, run here against the test relay with a
+/// stand-in helper (and a `sudo` that just runs the command).
+#[cfg(unix)]
+async fn run_linux_script(s: &TestServer, helper_exit: i32) -> (i32, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = farlink::util::unique_temp_dir("farlink-script");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let sudo = bin.join("sudo");
+    std::fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let rel = s.relay.cfg.releases_dir.join(target);
+        std::fs::create_dir_all(&rel).unwrap();
+        std::fs::write(
+            rel.join("farlink-host"),
+            format!("#!/bin/sh\necho \"stand-in helper: $*\"\necho 'something went wrong' >&2\nexit {helper_exit}\n"),
+        )
+        .unwrap();
+    }
+    let token = s.relay.enroll_token();
+    let base = s.url.clone();
+    let t = token.clone();
+    let script = blocking(move || {
+        ureq::get(&format!("{base}/install/{t}/linux.sh")).call().unwrap().body_mut().read_to_string().unwrap()
+    })
+    .await;
+    let path = dir.join("linux.sh");
+    std::fs::write(&path, script).unwrap();
+    let out = tokio::process::Command::new("sh")
+        .arg(&path)
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+        .env_remove("SUDO_USER")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(dir);
+    (out.status.code().unwrap_or(-1), shown)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_install_script_sends_what_it_showed() {
+    let s = start_server().await;
+    let token = s.relay.enroll_token();
+
+    let (code, shown) = run_linux_script(&s, 0).await;
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("Done."), "{shown}");
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["outcome"], "ok");
+    assert_eq!(logs[0]["sources"], serde_json::json!(["script"]));
+    let id = logs[0]["id"].as_str().unwrap().to_string();
+    let text = install_log_text(&s, &id).await;
+    assert!(text.contains("Install started on"), "{text}");
+    assert!(text.contains("Downloading the Farlink helper..."), "{text}");
+    assert!(text.contains("stand-in helper: install --server"), "{text}");
+    assert!(text.contains(&format!("--install-id {id}")), "the helper is told the same id: {text}");
+    assert!(text.contains("something went wrong"), "errors are in it too: {text}");
+    assert!(text.contains("Done."));
+    assert!(!text.contains(&token), "token blanked: {text}");
+
+    // The helper installer fails: so does the script, and the log says so.
+    let (code, shown) = run_linux_script(&s, 3).await;
+    assert_ne!(code, 0, "{shown}");
+    assert!(shown.contains("Install failed"), "{shown}");
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 2);
+    let failed = logs.iter().find(|l| l["id"] != id.as_str()).unwrap();
+    assert_eq!(failed["outcome"], "failed");
+    let text = install_log_text(&s, failed["id"].as_str().unwrap()).await;
+    assert!(text.contains("Install failed: the helper installer stopped with an error"), "{text}");
+    assert!(!text.contains("Done."), "{text}");
+}
+
+/// The real `farlink-host install`, failing before it changes anything
+/// (unknown desktop user): the error reaches the relay's log.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn helper_installer_sends_its_error() {
+    let s = start_server().await;
+    let token = s.relay.enroll_token();
+    let id = "c0ffee00-1234-4abc-8def-000000000001";
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_farlink-host"))
+        .args(["install", "--server", &s.url, "--token", &token, "--user", "no-such-user-farlink-test", "--install-id", id])
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["id"], id);
+    assert_eq!(logs[0]["outcome"], "failed");
+    assert_eq!(logs[0]["sources"], serde_json::json!(["helper"]));
+    assert_eq!(logs[0]["hostname"], farlink::util::hostname().as_str());
+    let text = install_log_text(&s, id).await;
+    assert!(text.contains(&format!("Farlink helper {} installer", farlink::VERSION)), "{text}");
+    assert!(text.contains("--user no-such-user-farlink-test"), "{text}");
+    assert!(text.contains("error: user 'no-such-user-farlink-test' not found"), "{text}");
+    assert!(!text.contains(&token), "{text}");
 }

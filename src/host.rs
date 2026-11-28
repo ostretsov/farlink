@@ -100,6 +100,11 @@ async fn agent_connection(
         version: crate::VERSION.to_string(),
         target: current_target().to_string(),
         monitors: monitors.clone(),
+        install_id: if cfg.is_enrolled() {
+            None
+        } else {
+            cfg.install_id.clone()
+        },
     };
     sink.send(Message::Text(serde_json::to_string(&register)?.into()))
         .await?;

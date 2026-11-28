@@ -78,12 +78,13 @@ impl Step {
     }
 }
 
-fn host_json(server: &str, token: &str) -> String {
+fn host_json(server: &str, token: &str, install_id: Option<&str>) -> String {
     serde_json::to_string_pretty(&crate::config::HostConfig {
         server_url: server.trim_end_matches('/').to_string(),
         enroll_token: Some(token.to_string()),
         machine_id: None,
         secret: None,
+        install_id: install_id.map(str::to_string),
     })
     .unwrap()
 }
@@ -98,6 +99,7 @@ fn host_json(server: &str, token: &str) -> String {
 pub fn host_windows_plan(
     server: &str,
     token: &str,
+    install_id: Option<&str>,
     program_files: &Path,
     program_data: &Path,
 ) -> Vec<Step> {
@@ -118,7 +120,7 @@ pub fn host_windows_plan(
         Step::Mkdir(data.clone()),
         Step::WriteFile {
             path: data.join("host.json"),
-            contents: host_json(server, token),
+            contents: host_json(server, token, install_id),
             mode: None,
         },
         // Only SYSTEM and Administrators may read the machine key.
@@ -295,7 +297,13 @@ pub fn linux_user_unit() -> String {
 /// Install the host on Ubuntu (X11 session), run with sudo. The helper runs in
 /// the desktop session of `user`; the program folder belongs to that user so
 /// background updates need no password.
-pub fn host_linux_plan(server: &str, token: &str, user: &str, uid: u32) -> Vec<Step> {
+pub fn host_linux_plan(
+    server: &str,
+    token: &str,
+    install_id: Option<&str>,
+    user: &str,
+    uid: u32,
+) -> Vec<Step> {
     let exe = PathBuf::from(LINUX_HOST_DIR).join("farlink-host");
     let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
     let bus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus");
@@ -306,7 +314,7 @@ pub fn host_linux_plan(server: &str, token: &str, user: &str, uid: u32) -> Vec<S
         Step::Mkdir("/etc/farlink".into()),
         Step::WriteFile {
             path: crate::config::LINUX_HOST_SEED.into(),
-            contents: host_json(server, token),
+            contents: host_json(server, token, install_id),
             mode: Some(0o644),
         },
         Step::WriteFile {
@@ -547,8 +555,31 @@ pub fn server_linux_plan(
 
 /// Run every step. With `dry_run` only print them.
 pub fn execute(steps: &[Step], dry_run: bool) -> Result<()> {
+    run_steps(steps, dry_run, None)
+}
+
+/// Like [`execute`], and everything shown also goes into `log` (the
+/// installation log the relay keeps, see `install_log`): each step, the
+/// output of the programs run (captured, then shown) and the error.
+pub fn execute_logged(steps: &[Step], dry_run: bool, log: &mut String) -> Result<()> {
+    let result = run_steps(steps, dry_run, Some(log));
+    if let Err(e) = &result {
+        log.push_str(&format!("error: {e:#}\n"));
+    }
+    result
+}
+
+fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Result<()> {
+    let capture = log.is_some();
+    let mut say = |line: &str| {
+        println!("{line}");
+        if let Some(log) = log.as_deref_mut() {
+            log.push_str(line);
+            log.push('\n');
+        }
+    };
     for (i, step) in steps.iter().enumerate() {
-        println!("[{}/{}] {}", i + 1, steps.len(), step.describe());
+        say(&format!("[{}/{}] {}", i + 1, steps.len(), step.describe()));
         if dry_run {
             continue;
         }
@@ -607,18 +638,118 @@ pub fn execute(steps: &[Step], dry_run: bool) -> Result<()> {
                 args,
                 ignore_failure,
             } => {
-                let status = std::process::Command::new(program).args(args).status();
+                // Logged: the output is captured so it is in the log too.
+                let mut cmd = std::process::Command::new(program);
+                cmd.args(args);
+                let status = if capture {
+                    cmd.output().map(|out| {
+                        for line in String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .chain(String::from_utf8_lossy(&out.stderr).lines())
+                            .map(str::trim_end)
+                            .filter(|l| !l.is_empty())
+                        {
+                            say(&format!("    {line}"));
+                        }
+                        out.status
+                    })
+                } else {
+                    cmd.status()
+                };
                 match status {
                     Ok(s) if s.success() => {}
-                    _ if *ignore_failure => {}
+                    Ok(s) if *ignore_failure => say(&format!("    (failed: {s}, not needed)")),
+                    Err(e) if *ignore_failure => say(&format!("    (could not start: {e}, not needed)")),
                     Ok(s) => bail!("`{}` failed ({s})", step.describe()),
                     Err(e) => bail!("`{}` could not start: {e}", step.describe()),
                 }
             }
-            Step::Note(n) => println!("    {n}"),
+            Step::Note(n) => say(&format!("    {n}")),
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ install log
+
+/// Where an installer sends its part of the installation log
+/// (`server::install_log_upload`).
+pub fn install_log_url(
+    server: &str,
+    token: &str,
+    install_id: &str,
+    source: &str,
+    outcome: &str,
+) -> String {
+    use crate::util::url_encode as e;
+    format!(
+        "{}/install/{}/log?id={}&source={}&outcome={}&host={}&os={}",
+        server.trim_end_matches('/'),
+        e(token),
+        e(install_id),
+        e(source),
+        e(outcome),
+        e(&crate::util::hostname()),
+        e(&crate::util::os_label()),
+    )
+}
+
+/// Send `text` (what `farlink-host install` showed) to the relay. Failing
+/// to send never fails the install.
+pub fn send_install_log(
+    server: &str,
+    token: &str,
+    install_id: &str,
+    outcome: &str,
+    text: &str,
+) -> Result<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .into();
+    agent
+        .post(&install_log_url(server, token, install_id, "helper", outcome))
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .send(text.as_bytes())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// The first lines of the helper's installation log: what it was asked to
+/// do and where. The install token never appears (the relay blanks it too).
+pub fn install_log_header(args: &[String], dry_run: bool) -> String {
+    let mut shown = Vec::new();
+    let mut hide_next = false;
+    for a in args {
+        if hide_next {
+            shown.push(crate::install_log::TOKEN_MARK.to_string());
+            hide_next = false;
+        } else if a == "--token" {
+            shown.push(a.clone());
+            hide_next = true;
+        } else if a.starts_with("--token=") {
+            shown.push(format!("--token={}", crate::install_log::TOKEN_MARK));
+        } else {
+            shown.push(a.clone());
+        }
+    }
+    let run_by = std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default();
+    let mut s = format!(
+        "Farlink helper {} installer\nComputer: {}\nSystem:   {}\nTarget:   {}\nRun by:   {}\nCommand:  farlink-host {}\n",
+        crate::VERSION,
+        crate::util::hostname(),
+        crate::util::os_label(),
+        crate::util::current_target(),
+        if run_by.is_empty() { "-" } else { &run_by },
+        shown.join(" "),
+    );
+    if dry_run {
+        s.push_str("Dry run: nothing is changed.\n");
+    }
+    s
 }
 
 /// The text with `line` added, or `None` if it's already present.
@@ -676,6 +807,7 @@ mod tests {
         let steps = host_windows_plan(
             "https://rd.example.com/",
             "tok123",
+            None,
             Path::new(r"C:\Program Files"),
             Path::new(r"C:\ProgramData"),
         );
@@ -751,7 +883,7 @@ mod tests {
 
     #[test]
     fn linux_plan_uses_user_session_service() {
-        let steps = host_linux_plan("https://rd.example.com", "tok", "ana", 1000);
+        let steps = host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), "ana", 1000);
         let cmds = runs(&steps);
         assert!(
             cmds.contains(&"chown -R ana:ana /opt/farlink".to_string()),
@@ -898,6 +1030,82 @@ mod tests {
         let failing = vec![Step::run("this-program-does-not-exist", &[])];
         assert!(execute(&failing, false).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logged_execute_keeps_steps_output_and_the_error() {
+        let dir = crate::util::unique_temp_dir("farlink-inst-log");
+        let steps = vec![
+            Step::Mkdir(dir.join("a")),
+            Step::run("sh", &["-c", "echo out-line; echo err-line >&2"]),
+            Step::try_run("sh", &["-c", "exit 3"]),
+            Step::Note("almost there".into()),
+            Step::run("sh", &["-c", "echo boom >&2; exit 2"]),
+            Step::Note("never reached".into()),
+        ];
+        let mut log = String::new();
+        assert!(execute_logged(&steps, false, &mut log).is_err());
+        assert!(log.contains("[1/6] create folder") || log.contains("[1/6]"), "{log}");
+        assert!(log.contains("    out-line\n"), "{log}");
+        assert!(log.contains("    err-line\n"), "{log}");
+        assert!(log.contains("not needed"), "ignored failure noted: {log}");
+        assert!(log.contains("    almost there"), "{log}");
+        assert!(log.contains("    boom"), "{log}");
+        assert!(log.contains("error: `"), "{log}");
+        assert!(!log.contains("never reached"));
+        // Dry run: only the steps.
+        let mut log = String::new();
+        execute_logged(&steps[..2], true, &mut log).unwrap();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(!dir.join("b").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn log_header_hides_the_token() {
+        let args: Vec<String> = ["install", "--server", "https://x.y", "--token", "SECRET1", "--user", "ana", "--token=SECRET2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let h = install_log_header(&args, true);
+        assert!(!h.contains("SECRET"), "{h}");
+        assert!(h.contains("--token <install-token> --user ana --token=<install-token>"), "{h}");
+        assert!(h.contains("Dry run"));
+        assert!(h.contains(crate::VERSION));
+    }
+
+    #[test]
+    fn log_url_is_encoded() {
+        let u = install_log_url("https://x.y/", "t o", "id-1234", "helper", "ok");
+        assert!(u.starts_with("https://x.y/install/t%20o/log?id=id-1234&source=helper&outcome=ok&host="), "{u}");
+    }
+
+    #[test]
+    fn host_config_written_by_the_installer_carries_the_install_id() {
+        for steps in [
+            host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), "ana", 1000),
+            host_windows_plan(
+                "https://rd.example.com",
+                "tok",
+                Some("inst-1234"),
+                Path::new(r"C:\Program Files"),
+                Path::new(r"C:\ProgramData"),
+            ),
+        ] {
+            let json = steps
+                .iter()
+                .find_map(|s| match s {
+                    Step::WriteFile { path, contents, .. } if path.ends_with("host.json") => Some(contents.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            let cfg: crate::config::HostConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(cfg.install_id.as_deref(), Some("inst-1234"));
+            assert_eq!(cfg.enroll_token.as_deref(), Some("tok"));
+        }
+        let json = host_json("https://x", "t", None);
+        assert!(!json.contains("install_id"), "nothing written without one");
     }
 
     #[test]

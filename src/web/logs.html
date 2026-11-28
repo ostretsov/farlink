@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Installation logs · Farlink</title>
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="top">
+  <div class="logo"><i></i>Farlink</div>
+  <a href="/">← Computers</a>
+</header>
+
+<main>
+  <div id="signin" class="card hidden">
+    <h2>Sign in first</h2>
+    <p class="muted">Installation logs are for the administrator. <a href="/">Sign in on the main page</a>, then come back.</p>
+  </div>
+
+  <div id="list" class="card hidden">
+    <h2>Installation logs <small id="lcount"></small><span class="spacer"></span>
+      <span id="lfor" class="tag hidden"></span>
+      <input id="lfilter" placeholder="Search" oninput="render()">
+      <button class="small primary" id="lzip" onclick="downloadAll()">Download all (.zip)</button></h2>
+    <p class="muted">What the installer showed on each computer: every step, the programs' output and any error.
+      Kept on the relay as files (the newest 500). Passwords are never in them; install links are blanked out.</p>
+    <table><thead><tr><th>Started</th><th>Computer</th><th>System</th><th>Install link</th><th>Result</th><th>Computer record</th><th></th></tr></thead>
+      <tbody id="logs"></tbody></table>
+  </div>
+
+  <div id="viewer" class="card hidden">
+    <h2><span id="vtitle"></span><span class="spacer"></span>
+      <button class="small" onclick="downloadOne(shown)">Download</button>
+      <button class="small" onclick="closeLog()">Close</button></h2>
+    <pre id="vtext" class="mono logtext"></pre>
+  </div>
+</main>
+
+<script src="/assets/logs.js"></script>
+</body>
+</html>

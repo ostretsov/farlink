@@ -19,13 +19,13 @@ use farlink::util::Args;
 const HELP: &str = "farlink-host — Farlink helper for remote computers
 
 USAGE:
-  farlink-host install --server URL --token TOKEN [--user NAME] [--dry-run]
+  farlink-host install --server URL --token TOKEN [--user NAME] [--install-id ID] [--dry-run]
   farlink-host run [--demo] [--server URL --token TOKEN]
   farlink-host uninstall [--dry-run]
   farlink-host version";
 
 fn main() {
-    let args = Args::parse(std::env::args().skip(1), &["server", "token", "user"]);
+    let args = Args::parse(std::env::args().skip(1), &["server", "token", "user", "install-id"]);
     let code = match real_main(&args) {
         Ok(code) => code,
         Err(e) => {
@@ -69,27 +69,30 @@ fn real_main(args: &Args) -> Result<i32> {
             );
             let token = args.get("token").context("--token is required")?;
             let dry = args.has("dry-run");
-            #[cfg(windows)]
-            let steps = {
-                let pf =
-                    std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-                let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-                farlink::install::host_windows_plan(&server, token, pf.as_ref(), pd.as_ref())
-            };
-            #[cfg(not(windows))]
-            let steps = {
-                let user = args
-                    .get("user")
-                    .map(str::to_string)
-                    .or_else(|| std::env::var("SUDO_USER").ok())
-                    .context("--user is required (the desktop user)")?;
-                let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-                let uid = farlink::install::uid_of(&user, &passwd)
-                    .with_context(|| format!("user '{user}' not found"))?;
-                farlink::install::host_linux_plan(&server, token, &user, uid)
-            };
-            farlink::install::execute(&steps, dry)?;
-            Ok(0)
+            // The install scripts pass the id their own log part uses; run
+            // by hand, the helper makes one up.
+            let install_id = args
+                .get("install-id")
+                .filter(|id| farlink::install_log::valid_id(id))
+                .map(str::to_string)
+                .unwrap_or_else(|| farlink::util::random_token(16));
+            let all_args: Vec<String> = std::env::args().skip(1).collect();
+            let mut log = farlink::install::install_log_header(&all_args, dry);
+            let result = install_helper(args, &server, token, &install_id, dry, &mut log);
+            if let Err(e) = &result
+                && !log.contains("error: ")
+            {
+                log.push_str(&format!("error: {e:#}\n"));
+            }
+            if !dry {
+                let outcome = if result.is_ok() { "ok" } else { "failed" };
+                if let Err(e) =
+                    farlink::install::send_install_log(&server, token, &install_id, outcome, &log)
+                {
+                    println!("(The installation log could not be sent to the server: {e})");
+                }
+            }
+            result.map(|_| 0)
         }
         "uninstall" => {
             #[cfg(windows)]
@@ -129,4 +132,36 @@ fn real_main(args: &Args) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+/// Install the helper on this computer; everything shown also goes to `log`.
+fn install_helper(
+    args: &Args,
+    server: &str,
+    token: &str,
+    install_id: &str,
+    dry: bool,
+    log: &mut String,
+) -> Result<()> {
+    #[cfg(windows)]
+    let steps = {
+        let _ = args;
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+        farlink::install::host_windows_plan(server, token, Some(install_id), pf.as_ref(), pd.as_ref())
+    };
+    #[cfg(not(windows))]
+    let steps = {
+        let user = args
+            .get("user")
+            .map(str::to_string)
+            .or_else(|| std::env::var("SUDO_USER").ok())
+            .context("--user is required (the desktop user)")?;
+        log.push_str(&format!("Desktop user: {user}\n"));
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let uid = farlink::install::uid_of(&user, &passwd)
+            .with_context(|| format!("user '{user}' not found"))?;
+        farlink::install::host_linux_plan(server, token, Some(install_id), &user, uid)
+    };
+    farlink::install::execute_logged(&steps, dry, log)
 }

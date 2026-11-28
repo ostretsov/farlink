@@ -81,6 +81,7 @@ async fn real_helper(s: &TestServer) -> String {
         enroll_token: Some(s.relay.enroll_token()),
         machine_id: None,
         secret: None,
+        install_id: None,
     };
     tokio::spawn(run_agent(
         dir.join("host.json"),
@@ -342,6 +343,7 @@ async fn fake_host(
         version: farlink::VERSION.into(),
         target: "x86_64-pc-windows-gnu".into(),
         monitors: farlink::desktop::TestPattern::dual().monitors,
+        install_id: None,
     };
     ws.send(Message::Text(serde_json::to_string(&reg).unwrap().into()))
         .await

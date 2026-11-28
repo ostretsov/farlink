@@ -58,6 +58,10 @@ pub struct HostConfig {
     pub machine_id: Option<String>,
     #[serde(default)]
     pub secret: Option<String>,
+    /// Id of the installation that wrote this file (see `install_log`); sent
+    /// to the relay with the first registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
 }
 
 impl HostConfig {
@@ -376,6 +380,7 @@ mod tests {
             enroll_token: Some("t".into()),
             machine_id: None,
             secret: None,
+            install_id: None,
         };
         save_json(&p, &cfg).unwrap();
         assert_eq!(load_json::<HostConfig>(&p), cfg);
