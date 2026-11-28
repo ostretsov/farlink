@@ -7,6 +7,7 @@
 //! farlink --screenshot out.png    # draw ~120 frames, save the window, exit
 //! farlink --tray                  # start hidden in the tray (at login)
 //! farlink mcp [--server URL]      # MCP server for AI assistants (stdin/stdout)
+//! farlink version                 # print the version and exit
 //! ```
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -17,6 +18,11 @@ use farlink::viewer::{ViewerOptions, run};
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse(std::env::args().skip(1), &["screenshot", "server", "user"]);
+    // Asked by the previous version before an update replaces it.
+    if args.command() == Some("version") || args.has("version") {
+        println!("{}", farlink::VERSION);
+        return Ok(());
+    }
     if args.command() == Some("mcp") {
         // stdout carries the protocol: messages go to stderr only.
         if let Err(e) = farlink::mcp::run(&args) {

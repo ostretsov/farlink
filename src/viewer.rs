@@ -3043,7 +3043,7 @@ fn check_and_install(server: &str, already: Option<&str>) -> anyhow::Result<Chec
         return Ok(Checked::UpToDate);
     };
     let bytes = crate::update::download(server, &info)?; // checks size and SHA-256
-    crate::update::replace_exe(&exe, &bytes)?;
+    crate::update::replace_exe_tested(&exe, &bytes, &info.version)?;
     log::info!("updated farlink {} -> {}", crate::VERSION, info.version);
     Ok(Checked::Installed(info.version))
 }

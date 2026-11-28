@@ -77,16 +77,102 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
+/// Where a new version waits before it replaces `exe`: next to it, with the
+/// same extension (`farlink-host.new.exe`), so Windows will start it.
+fn staged(exe: &Path) -> PathBuf {
+    let stem = exe.file_stem().unwrap_or_default().to_string_lossy();
+    match exe.extension() {
+        Some(ext) => exe.with_file_name(format!("{stem}.new.{}", ext.to_string_lossy())),
+        None => exe.with_file_name(format!("{stem}.new")),
+    }
+}
+
+/// How long the new version may take to answer [`starts_and_answers`].
+pub const TRY_RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Start `program version` once and check it answers `want`: a new version
+/// that can't run here (a library missing, damaged, blocked) is found out
+/// before it replaces the one that works.
+pub fn starts_and_answers(program: &Path, want: &str) -> Result<()> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: nothing flashes on screen
+    }
+    // A file just written may be "busy" for a moment on Linux (another
+    // thread starting a program at the same time still holds it open).
+    let mut tries = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            r => break r.context("it does not start")?,
+        }
+    };
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > TRY_RUN_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("it did not answer within {} s", TRY_RUN_LIMIT.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    if !status.success() {
+        // On Windows a missing DLL ends it with 0xC0000135.
+        bail!("it stopped at once ({status})");
+    }
+    let said = out.trim();
+    if said != want {
+        bail!("it says it is version {said:?}, not {want}");
+    }
+    Ok(())
+}
+
 /// Replace the program file. Works while it is running: on Windows a running
 /// program may be renamed (not overwritten), so the old one is moved aside.
 pub fn replace_exe(exe: &Path, new_bytes: &[u8]) -> Result<()> {
-    let new = sibling(exe, ".new");
+    replace_exe_checked(exe, new_bytes, |_| Ok(()))
+}
+
+/// [`replace_exe`] after making sure the new program runs here and is
+/// version `want` ([`starts_and_answers`]). Otherwise nothing changes: the
+/// running version stays, and tries again when the next one comes.
+pub fn replace_exe_tested(exe: &Path, new_bytes: &[u8], want: &str) -> Result<()> {
+    replace_exe_checked(exe, new_bytes, |new| {
+        starts_and_answers(new, want)
+            .with_context(|| format!("version {want} can't run on this computer, keeping {}", crate::VERSION))
+    })
+}
+
+fn replace_exe_checked(exe: &Path, new_bytes: &[u8], check: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let new = staged(exe);
     let old = sibling(exe, ".old");
     std::fs::write(&new, new_bytes).with_context(|| format!("writing {}", new.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+    }
+    if let Err(e) = check(&new) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
     }
     let _ = std::fs::remove_file(&old);
     if exe.exists() {
@@ -103,7 +189,8 @@ pub fn replace_exe(exe: &Path, new_bytes: &[u8]) -> Result<()> {
 /// Remove the previous version left by [`replace_exe`] (call at start-up).
 pub fn cleanup_old(exe: &Path) {
     let _ = std::fs::remove_file(sibling(exe, ".old"));
-    let _ = std::fs::remove_file(sibling(exe, ".new"));
+    let _ = std::fs::remove_file(sibling(exe, ".new")); // name used before 0.1.29
+    let _ = std::fs::remove_file(staged(exe));
 }
 
 /// Check + download + install in one go. Returns the new version if updated.
@@ -131,7 +218,7 @@ pub fn install_published(server: &str, app: &str) -> Result<String> {
 fn install(server: &str, app: &str, info: &UpdateInfo) -> Result<String> {
     let bytes = download(server, info)?;
     let exe = std::env::current_exe()?;
-    replace_exe(&exe, &bytes)?;
+    replace_exe_tested(&exe, &bytes, &info.version)?;
     log::info!("updated {app} {} -> {}", crate::VERSION, info.version);
     Ok(info.version.clone())
 }
@@ -196,6 +283,51 @@ pub fn install_deb(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell script standing in for a downloaded program.
+    #[cfg(unix)]
+    fn script(body: &str) -> Vec<u8> {
+        format!("#!/bin/sh\n{body}\n").into_bytes()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_version_that_runs_replaces_the_old_one() {
+        let dir = crate::util::unique_temp_dir("farlink-try-run-ok");
+        let exe = dir.join("farlink-host");
+        std::fs::write(&exe, b"old").unwrap();
+        let new = script(r#"[ "$1" = version ] && echo 9.9.9"#);
+        replace_exe_tested(&exe, &new, "9.9.9").unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), new);
+        assert_eq!(std::fs::read(dir.join("farlink-host.old")).unwrap(), b"old");
+        assert!(!staged(&exe).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_version_that_cannot_run_leaves_the_old_one_in_place() {
+        let dir = crate::util::unique_temp_dir("farlink-try-run-bad");
+        let exe = dir.join("farlink-host");
+        for (bad, why) in [
+            (script("echo 'libstdc++-6.dll was not found' >&2; exit 127"), "stopped at once"),
+            (script("echo 9.9.8"), "not 9.9.9"),
+            (b"MZ\x90\x00 not a program here".to_vec(), "does not start"),
+        ] {
+            std::fs::write(&exe, b"old").unwrap();
+            let e = format!("{:#}", replace_exe_tested(&exe, &bad, "9.9.9").unwrap_err());
+            assert!(e.contains("can't run on this computer") && e.contains(why), "{e}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"old", "the working version stays");
+            assert!(!staged(&exe).exists(), "nothing left behind");
+            assert!(!dir.join("farlink-host.old").exists());
+        }
+    }
+
+    #[test]
+    fn new_versions_wait_under_a_name_windows_will_start() {
+        let p = |s: &str| staged(Path::new(s)).to_string_lossy().replace('\\', "/");
+        assert_eq!(p("/x/farlink-host.exe"), "/x/farlink-host.new.exe");
+        assert_eq!(p("/x/farlink-host"), "/x/farlink-host.new");
+    }
 
     fn info_for(bytes: &[u8]) -> UpdateInfo {
         UpdateInfo {

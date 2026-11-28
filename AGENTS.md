@@ -54,7 +54,7 @@ fallback whenever the direct path can't be made or breaks.
 | `config.rs` | Settings files (host/viewer/server), atomic JSON save; `ViewerConfig.codec_remote` = compression chosen per machine id (pictures or video), `quality_for` = shared quality + that machine's codec (used when a session starts, saved when changed); `ViewerConfig.muted` = muted computers (`toggle_muted`; key = machine id or `host:<name>`) | New settings |
 | `install.rs` | Install plans as data (`Step`s; host plans write `HostConfig.install_id`); `execute_logged` = `execute` that also writes each step, the programs' captured output and the error into the installation log, `install_log_header` (command with the token hidden), `send_install_log`/`install_log_url` (`farlink-host install --install-id ID` sends its part, even when it fails; scripts make the id and send their own transcript: `server::linux_script` via `tee`, `windows_script` via `Start-Transcript`, plus a `started` part first). Plans: Windows service + firewall, Linux user service, server (writes `/etc/sysctl.d/60-farlink.conf` = `tcp_slow_start_after_idle=0` so pictures after a pause arrive in one round trip; `tcp_stays_warm` → `Overview.slow_after_pause_fix` warns in the web admin / app when it is still on; HTTPS itself: `--port`, auto cert on 443 or cert files; removes old Caddy site); `execute` | Installers |
 | `server_update.rs` | Server follows GitHub Releases (`update_from_github`): hourly check, verify assets against `SHA256SUMS.txt`, replace own exe, publish computer programs, re-exec in place (loop guard `FARLINK_UPDATED_TO`). `UpdateStatus` (saved in `<data>/update-status.json`, sent in `Overview.server_update`: version, last check, last update), `POST /api/server/check-update` (admin) wakes the loop via `Relay.update_now`. Asset names must match `build.yml` | Server auto-update |
-| `update.rs` | Self-update: check, download, SHA-256 verify, swap exe; `install_published` (forced: any version that differs); Debian package: `installed_from_deb` (app at `/usr/bin/farlink`), `download_deb` (to `~/.cache/farlink`), `install_deb` (`pkexec apt-get install`) | Updates |
+| `update.rs` | Self-update: check, download, SHA-256 verify, swap exe; `replace_exe_tested` (helper + app): the new program waits as `<name>.new.exe` (`staged`) and must start and print exactly its version for `<new> version` (`starts_and_answers`, `TRY_RUN_LIMIT`, no window on Windows) before it replaces the running one, else the old one stays and the helper reports `UpdateFailed` (v0.1.28 lacked a DLL and stopped every Windows PC); all three programs answer the positional `version` (not `--version`: `Args` makes that a switch); `install_published` (forced: any version that differs); Debian package: `installed_from_deb` (app at `/usr/bin/farlink`), `download_deb` (to `~/.cache/farlink`), `install_deb` (`pkexec apt-get install`) | Updates |
 | `keys.rs` | Key names ⇄ X11 keysyms / Windows VK codes (`name_for_keysym` the other way) | Keyboard |
 | `keygrab.rs` | Alt+Tab for the remote computer: while Alt is held in a focused screen window (control, mouse on the picture) `AltGrab` grabs the keyboard on that window (X11 only) and forwards keys itself (`Forward`) until Alt is let go; the browser uses Keyboard Lock in full screen (Chrome/Edge). Real-X test: `cargo test -- --ignored x11_alt_tab` | Keyboard shortcuts the local desktop would take |
 | `util.rs`, `version.rs` | Small helpers, CLI `Args`, version compare, `published_file` (app → file in `releases/<target>/`; `DEB_APP` = `farlink.deb`, Linux only) | — |
@@ -114,6 +114,11 @@ cargo run --bin farlink-host -- run --demo --verbose --server http://127.0.0.1:8
   `ui.close()` for menus, `Id::unique`. Check `~/.cargo/registry/src/*/egui-0.37.0/` before guessing APIs.
 * Edition 2024 with let-chains. Dev profile has no debug info (disk on the dev machine is tight).
 * Viewer vsync stays on: without it the app spins a whole CPU core while a session is open (measured), for ~10 ms.
+* Windows programs are built with mingw and must need **only Windows' own DLLs**: `.cargo/config.toml`
+  (`CXXSTDLIB_x86_64_pc_windows_gnu = ""`) stops the `cc` builds (OpenH264 is C++) from linking
+  `libstdc++-6.dll`; `build.rs` links `libstdc++.a` statically at the end of the link instead. CI checks
+  the DLLs (`build-windows`) and starts both programs on a clean Windows `PATH` (`try-windows`) before
+  any release.
 * Windows code compiles via `make check` but has **never run on real Windows** — test there before
   claiming it works. Ubuntu is X11 only (no Wayland).
 * Release layout the server expects: `releases/version.txt` + `releases/<rust-target>/<program>` (+ `farlink.deb` on Linux, built by `make dist`/`make deb`);
@@ -125,7 +130,7 @@ cargo run --bin farlink-host -- run --demo --verbose --server http://127.0.0.1:8
 push/PR (Linux + Windows); release builds for Linux x86_64, Linux ARM64 (on Ubuntu 22.04 runners, so the programs need only glibc 2.35; `packaging/deb.sh` refuses newer), Windows x86_64 only on tags and
 manual "Run workflow" (so pushing main + tag together doesn't build twice); pushing a tag
 `vX.Y.Z` (must equal `version` in `Cargo.toml`) creates a GitHub Release with the programs, the ready
-`farlink-X.Y.Z.tar.gz` (dist layout) and `SHA256SUMS.txt`.
+`farlink-X.Y.Z.tar.gz` (dist layout) and `SHA256SUMS.txt`. The release waits for `try-windows`: the Windows programs must start on a clean Windows.
 
 Releasing: bump `version` in `Cargo.toml` → `cargo build` (updates Cargo.lock) → commit →
 `git tag v0.2.0 && git push origin main v0.2.0`.

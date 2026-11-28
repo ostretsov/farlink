@@ -142,6 +142,19 @@ jobs:
           done
           exit 1
       - run: make windows
+      - name: Programs need only Windows' own DLLs
+        run: |
+          # v0.1.28 needed libstdc++-6.dll and didn't start on any PC.
+          bad=0
+          for f in target/x86_64-pc-windows-gnu/release/farlink.exe target/x86_64-pc-windows-gnu/release/farlink-host.exe; do
+            dlls="$(x86_64-w64-mingw32-objdump -p "$f" | sed -n 's/^\s*DLL Name: //p' | sort -fu)"
+            echo "$f:"; echo "$dlls" | sed 's/^/  /'
+            if echo "$dlls" | grep -qi '^lib'; then
+              echo "::error::$f needs a DLL that Windows doesn't have: $(echo "$dlls" | grep -i '^lib' | tr '\n' ' ')"
+              bad=1
+            fi
+          done
+          exit $bad
       - uses: actions/upload-artifact@v4
         with:
           name: x86_64-pc-windows-gnu
@@ -149,6 +162,38 @@ jobs:
             target/x86_64-pc-windows-gnu/release/farlink.exe
             target/x86_64-pc-windows-gnu/release/farlink-host.exe
           if-no-files-found: error
+
+  try-windows:
+    name: Windows programs start
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: x86_64-pc-windows-gnu
+          path: win
+      - name: Each program starts and answers its version (as before an update)
+        shell: pwsh
+        run: |
+          $want = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          # Only Windows' own folders: the runner's mingw/Git DLLs must not hide a missing one.
+          $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"
+          $failed = $false
+          foreach ($p in 'farlink-host.exe', 'farlink.exe') {
+            $out = (& ".\win\$p" version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $out -ne $want) {
+              Write-Host "::error::$p does not start: exit code $LASTEXITCODE, said '$out', expected $want"
+              $failed = $true
+            } else {
+              Write-Host "$p $out starts"
+            }
+          }
+          if ($failed) { exit 1 }
 
   dist:
     name: Package
@@ -192,7 +237,7 @@ jobs:
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [dist, test-windows]
+    needs: [dist, test-windows, try-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

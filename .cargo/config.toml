@@ -1,0 +1,7 @@
+[env]
+# Windows programs carry the C++ runtime (OpenH264 is C++) inside the .exe:
+# Windows has no libstdc++-6.dll, and without it the programs don't start at
+# all (v0.1.28). Empty = the `cc` builds link no C++ library themselves;
+# build.rs links libstdc++ statically, once. CI checks that the .exe files
+# need only Windows' own DLLs and that they start.
+CXXSTDLIB_x86_64_pc_windows_gnu = ""

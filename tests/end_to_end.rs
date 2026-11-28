@@ -2120,3 +2120,12 @@ async fn the_helper_sends_its_sound_only_while_the_viewer_listens() {
     h.set_sound(true);
     wait_for(&h, "sound again", |sh| sh.sound_packets >= n + 5).await;
 }
+
+/// Before an update replaces a program, the old version starts the new one
+/// with `version` and expects exactly its version back (update::starts_and_answers).
+#[test]
+fn every_program_answers_the_update_try_run() {
+    for exe in [env!("CARGO_BIN_EXE_farlink-host"), env!("CARGO_BIN_EXE_farlink"), env!("CARGO_BIN_EXE_farlink-server")] {
+        farlink::update::starts_and_answers(std::path::Path::new(exe), farlink::VERSION).unwrap_or_else(|e| panic!("{exe}: {e:#}"));
+    }
+}
