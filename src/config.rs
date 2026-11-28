@@ -134,10 +134,11 @@ pub struct ViewerConfig {
     /// only the tray menu changes it.
     #[serde(default)]
     pub autostart_set_up: bool,
-    /// Screen windows show only the remote screen (the controls come back
-    /// while the mouse rests at the top edge).
+    /// Remote computers whose screen windows show only the remote screen
+    /// (the controls come back while the mouse rests at the top edge); same
+    /// keys as [`ViewerConfig::muted`]. Everyone else's show the controls.
     #[serde(default)]
-    pub hide_controls: bool,
+    pub hidden_controls: std::collections::BTreeSet<String>,
     /// File browser, this computer's side: the folder it was last in and
     /// whether hidden files are shown.
     #[serde(default)]
@@ -163,6 +164,17 @@ impl ViewerConfig {
             self.muted.insert(key.to_string());
         }
         self.muted.contains(key)
+    }
+
+    /// Whether `key`'s screen windows hide their controls (shown unless hidden before).
+    pub fn controls_hidden(&self, key: &str) -> bool {
+        self.hidden_controls.contains(key)
+    }
+
+    /// Remember whether `key`'s screen windows hide their controls.
+    /// Returns whether that changed anything (so it needs saving).
+    pub fn set_controls_hidden(&mut self, key: &str, hidden: bool) -> bool {
+        if hidden { self.hidden_controls.insert(key.to_string()) } else { self.hidden_controls.remove(key) }
     }
 
     /// Picture settings to open `machine` with: the shared ones, with that
@@ -228,7 +240,7 @@ impl Default for ViewerConfig {
             auto_update: true,
             scale_mode: ScaleMode::default(),
             autostart_set_up: false,
-            hide_controls: false,
+            hidden_controls: Default::default(),
             files_local: Default::default(),
             files_remote: Default::default(),
             codec_remote: Default::default(),
@@ -461,15 +473,24 @@ mod tests {
     }
 
     #[test]
-    fn hidden_controls_are_remembered() {
+    fn hidden_controls_are_remembered_per_computer() {
         let v: ViewerConfig = serde_json::from_str(r#"{"server_url":"https://x"}"#).unwrap();
-        assert!(!v.hide_controls, "controls shown unless hidden before");
-        let v = ViewerConfig {
-            hide_controls: true,
-            ..ViewerConfig::default()
-        };
-        let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
-        assert!(back.hide_controls);
+        assert!(!v.controls_hidden("m1"), "controls shown unless hidden before");
+        // The old shared switch no longer hides anything.
+        let old: ViewerConfig = serde_json::from_str(r#"{"server_url":"https://x","hide_controls":true}"#).unwrap();
+        assert!(!old.controls_hidden("m1"));
+
+        let mut v = ViewerConfig::default();
+        assert!(v.set_controls_hidden("m1", true));
+        assert!(!v.set_controls_hidden("m1", true), "no change, nothing to save");
+        assert!(v.set_controls_hidden("host:pc", true));
+        assert!(v.controls_hidden("m1") && v.controls_hidden("host:pc"));
+        assert!(!v.controls_hidden("m2"), "other computers keep their controls");
+        let mut back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert!(back.controls_hidden("m1") && !back.controls_hidden("m2"));
+        assert!(back.set_controls_hidden("m1", false));
+        assert!(!back.set_controls_hidden("m1", false));
+        assert!(!back.controls_hidden("m1") && back.controls_hidden("host:pc"));
     }
 
     #[test]

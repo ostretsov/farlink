@@ -148,7 +148,6 @@ struct OpenSession {
     quality: Quality,
     textures: HashMap<u8, (egui::TextureHandle, u64)>,
     builders: HashMap<u8, ViewportBuilder>,
-    closed: HashSet<u8>,
     mods: egui::Modifiers,
     scroll_acc: Vec2,
     /// Screens in full screen that were maximised before: GNOME ignores
@@ -165,8 +164,12 @@ struct OpenSession {
     /// Scale mode and "controls shown" each screen window was last drawn with
     /// (to resize on a switch).
     applied_scale: HashMap<u8, (ScaleMode, bool)>,
-    /// Screen windows show only the picture (same for all of them).
+    /// Screen windows show only the picture (same for all of them; saved per
+    /// computer under `key`: `ViewerConfig::hidden_controls`).
     controls_hidden: bool,
+    /// `controls_hidden` was read from the settings for `key` (a temporary
+    /// link's key is only known once it is live).
+    controls_loaded: bool,
     /// The user hid or showed the controls: remember it, apply to every window.
     controls_changed: bool,
     /// Hidden controls brought back by resting the mouse at the top edge.
@@ -841,6 +844,57 @@ fn files_window(ui: &mut egui::Ui, s: &mut OpenSession) -> bool {
 }
 
 impl OpenSession {
+    /// A connection just started, with what the settings remember for `machine_id`.
+    fn new(id: u64, handle: SessionHandle, machine_id: Option<String>, name: String, quality: Quality, cfg: &ViewerConfig) -> OpenSession {
+        let remembered_remote = machine_id.as_ref().and_then(|id| cfg.files_remote.get(id).cloned()).unwrap_or_default();
+        let controls_hidden = machine_id.as_deref().is_some_and(|id| cfg.controls_hidden(id));
+        OpenSession {
+            id,
+            handle,
+            key: machine_id.clone(),
+            machine_id: machine_id.clone(),
+            name,
+            quality,
+            textures: HashMap::new(),
+            builders: HashMap::new(),
+            mods: egui::Modifiers::default(),
+            scroll_acc: Vec2::ZERO,
+            max_before_fullscreen: HashSet::new(),
+            minimized: HashSet::new(),
+            scale: cfg.scale_mode,
+            scale_changed: false,
+            quality_changed: false,
+            applied_scale: HashMap::new(),
+            controls_hidden,
+            // A machine id is the key itself; a temporary link's comes once live.
+            controls_loaded: machine_id.is_some(),
+            controls_changed: false,
+            reveal: HashMap::new(),
+            alt_grab: None,
+            last_watch: None,
+            files: None,
+            mute_toggled: false,
+            focused: HashSet::new(),
+            pointer_textures: HashMap::new(),
+            remote_pointer: None,
+            files_only: false,
+            files_local: cfg.files_local.clone(),
+            files_remote: remembered_remote,
+            shell: None,
+        }
+    }
+
+    /// Hide or show the controls the way they were last left for this
+    /// computer, once its key is known (a temporary link's only once live).
+    fn load_controls(&mut self, cfg: &ViewerConfig) {
+        if !self.controls_loaded
+            && let Some(key) = &self.key
+        {
+            self.controls_loaded = true;
+            self.controls_hidden = cfg.controls_hidden(key);
+        }
+    }
+
     fn open_files(&mut self) {
         if self.files.is_none() {
             let fv = FilesView::new(&self.files_local, &self.files_remote);
@@ -1520,40 +1574,8 @@ impl ViewerApp {
         let c = ctx.clone();
         let quality = self.cfg.quality_for(machine_id.as_deref());
         let handle = SessionHandle::start(target, quality, view_only, Arc::new(move || c.request_repaint()));
-        let remembered_remote = machine_id.as_ref().and_then(|id| self.cfg.files_remote.get(id).cloned()).unwrap_or_default();
-        self.sessions.push(OpenSession {
-            id: self.next_session,
-            handle,
-            key: machine_id.clone(),
-            machine_id,
-            name,
-            quality,
-            textures: HashMap::new(),
-            builders: HashMap::new(),
-            closed: HashSet::new(),
-            mods: egui::Modifiers::default(),
-            scroll_acc: Vec2::ZERO,
-            max_before_fullscreen: HashSet::new(),
-            minimized: HashSet::new(),
-            scale: self.cfg.scale_mode,
-            scale_changed: false,
-            quality_changed: false,
-            applied_scale: HashMap::new(),
-            controls_hidden: self.cfg.hide_controls,
-            controls_changed: false,
-            reveal: HashMap::new(),
-            alt_grab: None,
-            last_watch: None,
-            files: None,
-            mute_toggled: false,
-            focused: HashSet::new(),
-            pointer_textures: HashMap::new(),
-            remote_pointer: None,
-            files_only: false,
-            files_local: self.cfg.files_local.clone(),
-            files_remote: remembered_remote,
-            shell: None,
-        });
+        let session = OpenSession::new(self.next_session, handle, machine_id, name, quality, &self.cfg);
+        self.sessions.push(session);
         self.next_session += 1;
     }
 
@@ -1881,8 +1903,9 @@ impl ViewerApp {
 
     // -------------------------------------------------------------- bottom
 
+    /// The status bar: app updates, relay, account. Open connections are
+    /// not listed here; their screen windows have the controls.
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         egui::Panel::bottom("status")
             .exact_size(28.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(14, 4)).stroke(Stroke::new(1.0, LINE)))
@@ -1902,79 +1925,6 @@ impl ViewerApp {
                 });
             });
 
-        if self.sessions.is_empty() {
-            return;
-        }
-        egui::Panel::bottom("sessions")
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, LINE)))
-            .show(ui, |ui| {
-                ui.label(RichText::new("OPEN CONNECTIONS").size(11.0).color(MUTED));
-                let mut close = None;
-                for s in &mut self.sessions {
-                    let shared = s.handle.shared.lock().unwrap();
-                    let (dot, status) = match &shared.state {
-                        ConnState::Connecting => (AMBER, "connecting...".to_string()),
-                        ConnState::Live => {
-                            let ms = shared.latency.total_ms().map_or(String::new(), |t| format!(" · {t:.0} ms"));
-                            let route = shared.route.short();
-                            (OK, format!("{} screen(s) · {:.0} fps · {:.0} KB/s{ms} · {route}", shared.monitors.len(), shared.fps, shared.kbps))
-                        }
-                        ConnState::Closed(r) => (DANGER, r.clone()),
-                    };
-                    // A shell window's connection: what it runs, not screens.
-                    let status = match (&s.shell, &shared.state) {
-                        (Some(v), ConnState::Live) => {
-                            let busy = if shared.shell.running.is_some() { "running a command" } else { "ready" };
-                            format!("{} · {busy} · {}", v.title(), shared.route.short())
-                        }
-                        _ => status,
-                    };
-                    let notice = shared.notice.clone();
-                    let mons = shared.monitors.len();
-                    let vo = shared.view_only;
-                    let locked = shared.view_locked;
-                    let live = shared.state == ConnState::Live;
-                    let (helper_audio, sound, sound_error) = (shared.helper_audio, shared.sound, shared.sound_error());
-                    drop(shared);
-                    ui.horizontal(|ui| {
-                        status_dot(ui, dot);
-                        ui.label(RichText::new(&s.name).strong());
-                        if s.shell.is_some() {
-                            // Watching only would stop the shell: no mode switch here.
-                        } else if live {
-                            if let Some(v) = view_only_toggle(ui, vo, locked) {
-                                s.handle.set_view_only(v);
-                            }
-                        } else {
-                            badge(ui, vo);
-                        }
-                        ui.label(RichText::new(status).color(MUTED));
-                        if let Some(n) = notice {
-                            ui.label(RichText::new(n).color(AMBER));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Disconnect").clicked() {
-                                close = Some(s.id);
-                            }
-                            if !vo && mons > 0 && ui.button("Files").clicked() {
-                                s.open_files();
-                            }
-                            if live && helper_audio && !s.files_only && s.shell.is_none() && sound_button(ui, &s.name, sound, sound_error.as_deref()) {
-                                s.mute_toggled = true;
-                            }
-                            if s.shell.is_none() && (s.files_only || !s.closed.is_empty()) && mons > 0 && ui.button("Show screens").clicked() {
-                                s.files_only = false;
-                                s.closed.clear();
-                                s.builders.clear();
-                            }
-                        });
-                    });
-                }
-                if let Some(id) = close {
-                    self.sessions.retain(|s| s.id != id);
-                    ctx.request_repaint();
-                }
-            });
     }
 
     // -------------------------------------------------------------- machine list
@@ -2664,8 +2614,10 @@ impl ViewerApp {
         let mut files_moved = false;
         let mut mute_changed = false;
         for s in &mut self.sessions {
-            if std::mem::take(&mut s.controls_changed) {
-                new_hidden = Some(s.controls_hidden);
+            if std::mem::take(&mut s.controls_changed)
+                && let Some(key) = s.key.clone()
+            {
+                new_hidden = Some((key, s.controls_hidden));
             }
             if std::mem::take(&mut s.scale_changed) {
                 new_scale = Some(s.scale);
@@ -2685,6 +2637,7 @@ impl ViewerApp {
                 continue;
             }
             let Some(key) = s.key.clone() else { continue };
+            s.load_controls(&self.cfg);
             if std::mem::take(&mut s.mute_toggled) {
                 self.cfg.toggle_muted(&key);
                 mute_changed = true;
@@ -2692,7 +2645,7 @@ impl ViewerApp {
             // Screen connections play the computer's sound unless it is muted.
             s.handle.set_sound(!s.files_only && s.shell.is_none() && !self.cfg.muted.contains(&key));
             for mon in &monitors {
-                if s.files_only || s.closed.contains(&mon.index) {
+                if s.files_only {
                     continue;
                 }
                 let fp = monitor_fingerprint(mon);
@@ -2727,10 +2680,6 @@ impl ViewerApp {
                 let result = ctx.show_viewport_immediate(vid, builder, |ui, _class| monitor_window(ui, s, mon, &key, &fp, layouts));
                 match result {
                     MonitorResult::Moved => dirty = true,
-                    MonitorResult::Closed => {
-                        dirty = true;
-                        s.closed.insert(mon.index);
-                    }
                     MonitorResult::Disconnect => to_close.push(s.id),
                     MonitorResult::Nothing => {}
                 }
@@ -2738,7 +2687,7 @@ impl ViewerApp {
             // Tell the helper which screens are actually visible here; it stops
             // capturing closed or minimised ones.
             let visible: Vec<u8> =
-                monitors.iter().map(|m| m.index).filter(|i| !s.files_only && !s.closed.contains(i) && !s.minimized.contains(i)).collect();
+                monitors.iter().map(|m| m.index).filter(|i| !s.files_only && !s.minimized.contains(i)).collect();
             if s.last_watch.as_ref() != Some(&visible) {
                 s.handle.send(SessionMsg::Watch { monitors: visible.clone() });
                 s.last_watch = Some(visible);
@@ -2775,7 +2724,7 @@ impl ViewerApp {
                     s.shell = None;
                 }
             }
-            if (s.files_only || (!monitors.is_empty() && monitors.iter().all(|m| s.closed.contains(&m.index)))) && s.files.is_none() && s.shell.is_none() {
+            if s.files_only && s.files.is_none() && s.shell.is_none() {
                 to_close.push(s.id);
             }
         }
@@ -2802,14 +2751,10 @@ impl ViewerApp {
                 self.save_cfg();
             }
         }
-        if let Some(h) = new_hidden {
-            for s in &mut self.sessions {
-                s.controls_hidden = h;
-            }
-            if h != self.cfg.hide_controls {
-                self.cfg.hide_controls = h;
-                self.save_cfg();
-            }
+        if let Some((key, h)) = new_hidden
+            && apply_hidden_controls(&mut self.sessions, &mut self.cfg, &key, h)
+        {
+            self.save_cfg();
         }
         if let Some(m) = new_scale
             && m != self.cfg.scale_mode
@@ -3115,10 +3060,19 @@ fn quit_app(ctx: &egui::Context) {
     ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
 }
 
+/// The controls of `key`'s screen windows were hidden or shown: the same in
+/// every open connection to that computer (others keep their own), and
+/// remembered for it. Returns whether the settings changed.
+fn apply_hidden_controls(sessions: &mut [OpenSession], cfg: &mut ViewerConfig, key: &str, hidden: bool) -> bool {
+    for s in sessions.iter_mut().filter(|s| s.key.as_deref() == Some(key)) {
+        s.controls_hidden = hidden;
+    }
+    cfg.set_controls_hidden(key, hidden)
+}
+
 enum MonitorResult {
     Nothing,
     Moved,
-    Closed,
     Disconnect,
 }
 
@@ -3158,8 +3112,9 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
     } else {
         s.minimized.remove(&mon.index);
     }
+    // Closing any screen window (×) ends the connection, like "Disconnect".
     if info.close_requested() {
-        return MonitorResult::Closed;
+        return MonitorResult::Disconnect;
     }
     let (view_only, locked, stats) = {
         let sh = s.handle.shared.lock().unwrap();
@@ -3765,11 +3720,6 @@ fn status_text(ui: &mut egui::Ui, dot: Color32, text: &str) -> egui::Response {
     ui.painter().circle_filled(Pos2::new(r.min.x + 4.0, r.center().y), 3.5, dot);
     ui.painter().galley(Pos2::new(r.min.x + 14.0, r.center().y - galley.size().y / 2.0), galley, MUTED);
     resp
-}
-
-fn status_dot(ui: &mut egui::Ui, c: Color32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-    ui.painter().circle_filled(r.center(), 4.5, c);
 }
 
 fn pill(ui: &mut egui::Ui, c: Color32, text: &str) {
@@ -4794,6 +4744,71 @@ mod tests {
         assert!(max.is_empty());
         assert_eq!(fullscreen_commands(false, false, 1, &mut max), vec![ViewportCommand::Fullscreen(true)]);
         assert_eq!(fullscreen_commands(true, false, 1, &mut max), vec![ViewportCommand::Fullscreen(false)]);
+    }
+
+    fn demo_session(id: u64, machine_id: Option<&str>, cfg: &ViewerConfig) -> OpenSession {
+        let handle = SessionHandle::start(crate::net::Target::Demo, Quality::default(), false, Arc::new(|| {}));
+        OpenSession::new(id, handle, machine_id.map(str::to_string), format!("PC {id}"), Quality::default(), cfg)
+    }
+
+    #[test]
+    fn controls_are_hidden_or_shown_per_computer() {
+        let mut cfg = ViewerConfig::default();
+        cfg.set_controls_hidden("m1", true);
+        let mut sessions = vec![
+            demo_session(1, Some("m1"), &cfg),
+            demo_session(2, Some("m2"), &cfg),
+            demo_session(3, None, &cfg),
+            demo_session(4, Some("m2"), &cfg),
+        ];
+        assert!(sessions[0].controls_hidden, "m1 hid them last time");
+        assert!(!sessions[1].controls_hidden, "shown by default");
+        assert!(!sessions[2].controls_hidden && !sessions[2].controls_loaded, "a link's key comes once live");
+
+        // A temporary link reads its computer's choice once the key is known, and only once.
+        cfg.set_controls_hidden("host:pc", true);
+        sessions[2].load_controls(&cfg);
+        assert!(!sessions[2].controls_hidden, "no key yet");
+        sessions[2].key = Some("host:pc".into());
+        sessions[2].load_controls(&cfg);
+        assert!(sessions[2].controls_hidden);
+        sessions[2].controls_hidden = false;
+        sessions[2].load_controls(&cfg);
+        assert!(!sessions[2].controls_hidden, "a switch made in the window stays");
+
+        // Hiding them on m2 hides them in m2's connections only, and is remembered.
+        assert!(apply_hidden_controls(&mut sessions, &mut cfg, "m2", true));
+        assert!(sessions[1].controls_hidden && sessions[3].controls_hidden);
+        assert!(sessions[0].controls_hidden && !sessions[2].controls_hidden, "others untouched");
+        assert!(cfg.controls_hidden("m2"));
+        assert!(!apply_hidden_controls(&mut sessions, &mut cfg, "m2", true), "nothing new to save");
+        assert!(demo_session(5, Some("m2"), &cfg).controls_hidden, "the next connection starts hidden");
+
+        assert!(apply_hidden_controls(&mut sessions, &mut cfg, "m1", false));
+        assert!(!sessions[0].controls_hidden && sessions[1].controls_hidden);
+        assert!(!demo_session(6, Some("m1"), &cfg).controls_hidden);
+    }
+
+    #[test]
+    fn closing_a_screen_window_disconnects() {
+        let cfg = ViewerConfig::default();
+        let mut s = demo_session(1, Some("m1"), &cfg);
+        let mon = MonitorInfo { index: 0, name: "Screen 1".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let mut layouts = LayoutStore::default();
+        let ctx = egui::Context::default();
+        let mut frame = |close: bool| {
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))), ..Default::default() };
+            if close {
+                let info = egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() };
+                raw.viewports.insert(ViewportId::ROOT, info);
+            }
+            let mut result = MonitorResult::Nothing;
+            let mut out = ctx.run_ui(raw, |ui| result = monitor_window(ui, &mut s, &mon, "m1", "fp", &mut layouts));
+            out.textures_delta.clear();
+            result
+        };
+        assert!(!matches!(frame(false), MonitorResult::Disconnect), "an open window stays connected");
+        assert!(matches!(frame(true), MonitorResult::Disconnect), "× ends the whole connection");
     }
 
     #[test]
