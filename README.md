@@ -77,6 +77,12 @@ The computer appears in your list within seconds. It updates itself in the backg
   stops moving is sent again lossless, so still text stays sharp. The choice is remembered per
   computer. Video needs the desktop app and a helper of this version or newer (the browser viewer
   always uses pictures).
+* **Sound**: you hear what the remote computer plays (Opus, about 12 KB/s, nothing while it is
+  silent). **Mute** (in a screen window's bar, the open connection's row, or right-click a computer
+  in the list) stops it; muting is remembered per computer, and a muted computer records nothing.
+  View-only sessions hear the sound too. Sound is the computer's *output* only, never a microphone.
+  Ubuntu needs PulseAudio or PipeWire (standard on the desktop). In the browser viewer press
+  **Sound** (browsers allow sound only after a click; Chrome, Edge, recent Firefox).
 * **Temporary links**: in the web admin or the app choose *Temporary link*, decide *only watch* or
   *watch and control* and how long it works. The person opens the link in a browser or pastes it into the
   app. **Withdraw** ends their access and any open session immediately.

@@ -150,9 +150,21 @@ pub struct ViewerConfig {
     /// other picture settings are shared ([`ViewerConfig::quality`]).
     #[serde(default)]
     pub codec_remote: std::collections::BTreeMap<String, crate::quality::Codec>,
+    /// Remote computers whose sound is not played here (machine id, or
+    /// `host:<name>` for temporary links). Everyone else's is.
+    #[serde(default)]
+    pub muted: std::collections::BTreeSet<String>,
 }
 
 impl ViewerConfig {
+    /// Mute `key`'s sound, or play it again. Returns whether it is muted now.
+    pub fn toggle_muted(&mut self, key: &str) -> bool {
+        if !self.muted.remove(key) {
+            self.muted.insert(key.to_string());
+        }
+        self.muted.contains(key)
+    }
+
     /// Picture settings to open `machine` with: the shared ones, with that
     /// computer's own compression if one was chosen for it.
     pub fn quality_for(&self, machine: Option<&str>) -> Quality {
@@ -220,6 +232,7 @@ impl Default for ViewerConfig {
             files_local: Default::default(),
             files_remote: Default::default(),
             codec_remote: Default::default(),
+            muted: Default::default(),
         }
     }
 }
@@ -347,6 +360,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn muted_computers_are_remembered() {
+        let mut v = ViewerConfig::default();
+        assert!(v.muted.is_empty(), "every computer is heard at first");
+        assert!(v.toggle_muted("m1"));
+        assert!(v.muted.contains("m1") && !v.muted.contains("m2"));
+        let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back.muted, v.muted);
+        assert!(!v.toggle_muted("m1"), "heard again");
+        assert!(v.muted.is_empty());
+        let old: ViewerConfig = serde_json::from_str(r#"{"server_url":"x"}"#).unwrap();
+        assert!(old.muted.is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

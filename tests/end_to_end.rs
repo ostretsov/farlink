@@ -150,6 +150,7 @@ async fn accept_session(s: &TestServer, agent: &mut Ws, id: &str, secret: &str) 
             monitors: farlink::desktop::TestPattern::dual().monitors,
             view_only,
             video: false,
+            audio: false,
         },
     )
     .await;
@@ -2067,4 +2068,55 @@ async fn helper_installer_sends_its_error() {
     assert!(text.contains("--user no-such-user-farlink-test"), "{text}");
     assert!(text.contains("error: user 'no-such-user-farlink-test' not found"), "{text}");
     assert!(!text.contains(&token), "{text}");
+}
+
+/// Plays into memory (instead of this computer's speakers).
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<i16>>>);
+
+impl farlink::audio::Sink for Recorder {
+    fn play(&mut self, pcm: &[i16]) -> anyhow::Result<()> {
+        self.0.lock().unwrap().extend_from_slice(pcm);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_helper_sends_its_sound_only_while_the_viewer_listens() {
+    use farlink::net::{ConnState, SessionHandle, Target};
+    use std::sync::{Arc, Mutex};
+    let s = start_server().await;
+    let machine = real_helper(&s).await;
+    // Watching only: hearing is part of watching.
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: true };
+    let q = farlink::quality::Quality::preset(farlink::quality::Preset::Fast);
+    let h = SessionHandle::start(target, q, true, Arc::new(|| {}));
+    let played = Arc::new(Mutex::new(Vec::<i16>::new()));
+    let p2 = played.clone();
+    h.set_sound_output(Arc::new(move || Ok(Box::new(Recorder(p2.clone())) as Box<dyn farlink::audio::Sink>)));
+    wait_for(&h, "session live", |sh| sh.state == ConnState::Live).await;
+    assert!(h.shared.lock().unwrap().helper_audio, "the helper says it can send sound");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.shared.lock().unwrap().sound_packets, 0, "nothing recorded until asked");
+
+    // Listening: the demo computer's chime arrives and is played.
+    h.set_sound(true);
+    wait_for(&h, "sound", |sh| sh.sound_packets >= 10).await;
+    for _ in 0..100 {
+        if played.lock().unwrap().iter().any(|s| s.unsigned_abs() > 1000) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(played.lock().unwrap().iter().any(|s| s.unsigned_abs() > 1000), "the chime was played");
+
+    // Muted: the helper stops recording (over a whole chime period).
+    h.set_sound(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let n = h.shared.lock().unwrap().sound_packets;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(h.shared.lock().unwrap().sound_packets, n, "no sound after muting");
+
+    // And back.
+    h.set_sound(true);
+    wait_for(&h, "sound again", |sh| sh.sound_packets >= n + 5).await;
 }

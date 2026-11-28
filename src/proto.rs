@@ -83,6 +83,10 @@ pub enum SessionMsg {
         /// older helpers = no.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         video: bool,
+        /// This helper can send the computer's sound ([`SessionMsg::Audio`]).
+        /// Missing from older helpers = no.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        audio: bool,
     },
     /// host -> viewer when monitors were added/removed/re-arranged.
     Monitors { monitors: Vec<MonitorInfo> },
@@ -107,6 +111,11 @@ pub enum SessionMsg {
     /// relay -> viewer: the current mode, and whether it may be changed
     /// (`locked` = a view-only temporary link).
     ViewMode { view_only: bool, locked: bool },
+    /// viewer -> host: send what this computer plays (`on`), or stop (muted).
+    /// Nothing is recorded until a viewer asks. The sound comes as binary
+    /// [`AUDIO_MAGIC`] messages (see `crate::audio`). Allowed while
+    /// watching only: hearing is part of watching.
+    Audio { on: bool },
 
     // ---- file transfer (control sessions only) ----
     /// viewer -> host: list a folder. Empty path = starting places (drives / home).
@@ -336,6 +345,28 @@ impl FileChunk {
     }
 }
 
+pub const AUDIO_MAGIC: u8 = 0x41; // 'A'
+pub const AUDIO_HEADER_LEN: usize = 2;
+/// [`AUDIO_MAGIC`] format byte: one Opus packet, 48 kHz stereo, 20 ms.
+pub const AUDIO_OPUS: u8 = 0;
+
+/// A piece of the remote computer's sound (binary, host -> viewer):
+/// `0 'A' | 1 format (`AUDIO_OPUS`) | Opus packet`.
+pub fn audio_encode(packet: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(AUDIO_HEADER_LEN + packet.len());
+    out.push(AUDIO_MAGIC);
+    out.push(AUDIO_OPUS);
+    out.extend_from_slice(packet);
+    out
+}
+
+/// The Opus packet of a sound message (`None`: not one, or a format this
+/// program doesn't know).
+pub fn audio_decode(msg: &[u8]) -> Option<&[u8]> {
+    (msg.len() > AUDIO_HEADER_LEN && msg[0] == AUDIO_MAGIC && msg[1] == AUDIO_OPUS)
+        .then(|| &msg[AUDIO_HEADER_LEN..])
+}
+
 /// Messages on the host's permanent control connection to the relay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -542,6 +573,26 @@ mod tests {
         assert_eq!(back, h);
         assert!(back.is_last());
         assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn sound_messages_round_trip_and_never_pass_for_pictures_or_files() {
+        let msg = audio_encode(&[1, 2, 3]);
+        assert_eq!(msg, [AUDIO_MAGIC, AUDIO_OPUS, 1, 2, 3]);
+        assert_eq!(audio_decode(&msg), Some(&[1u8, 2, 3][..]));
+        assert!(TileHeader::decode(&msg).is_none());
+        assert!(FileChunk::decode(&msg).is_none());
+        // Empty, unknown format, other messages: not sound.
+        assert_eq!(audio_decode(&audio_encode(&[])), None);
+        assert_eq!(audio_decode(&[AUDIO_MAGIC, 7, 1]), None);
+        assert_eq!(audio_decode(&FileChunk { req: 1, last: false }.encode(b"xyz")), None);
+        // The viewer's request, and helpers that never said they can.
+        let on = serde_json::to_string(&SessionMsg::Audio { on: true }).unwrap();
+        assert_eq!(on, r#"{"t":"audio","on":true}"#);
+        assert!(!SessionMsg::Audio { on: true }.is_control(), "watching only may listen");
+        let old = r#"{"t":"hello","hostname":"h","os":"o","version":"0.1.0","monitors":[],"view_only":false}"#;
+        let SessionMsg::Hello { audio, .. } = serde_json::from_str(old).unwrap() else { panic!() };
+        assert!(!audio);
     }
 
     #[test]

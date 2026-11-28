@@ -246,6 +246,75 @@
     });
   }
 
+  // ---- the computer's sound: Opus pieces (binary 'A'), decoded by the
+  // browser (WebCodecs) and played a little ahead. Browsers allow sound only
+  // after a click, so it starts off; the choice is remembered per computer ----
+  const soundKey = 'farlink_sound_' + (cfg.machine || cfg.token);
+  let sound = null; // { ctx, dec, next } while on
+  let helperAudio = false;
+  const canSound = typeof AudioDecoder === 'function' && typeof AudioContext === 'function';
+  const showSound = () => {
+    const b = $('sound');
+    b.hidden = !helperAudio;
+    b.disabled = !canSound;
+    b.textContent = sound ? 'Sound: on' : 'Sound: off';
+    b.title = !canSound ? 'This browser cannot play the sound (try Chrome, Edge or a recent Firefox)'
+      : sound ? 'Mute this computer' : 'Hear this computer';
+  };
+  const playPiece = (data) => {
+    const s = sound;
+    if (!s) { data.close(); return; }
+    const n = data.numberOfFrames, ch = data.numberOfChannels;
+    const buf = s.ctx.createBuffer(ch, n, data.sampleRate);
+    for (let c = 0; c < ch; c++) {
+      const plane = new Float32Array(n);
+      data.copyTo(plane, { planeIndex: c, format: 'f32-planar' });
+      buf.copyToChannel(plane, c);
+    }
+    data.close();
+    const now = s.ctx.currentTime;
+    // A little ahead to ride out uneven arrival; far behind = dropped.
+    if (s.next < now) s.next = now + 0.06;
+    if (s.next > now + 0.3) return;
+    const src = s.ctx.createBufferSource();
+    src.buffer = buf; src.connect(s.ctx.destination); src.start(s.next);
+    s.next += buf.duration;
+  };
+  const setSound = (on) => {
+    if (on && !sound && canSound) {
+      try {
+        const ctx = new AudioContext({ sampleRate: 48000 });
+        const dec = new AudioDecoder({ output: playPiece, error: () => setSound(false) });
+        dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+        sound = { ctx, dec, next: 0, t: 0 };
+      } catch (e) { sound = null; }
+    } else if (!on && sound) {
+      try { sound.dec.close(); } catch (e) { /* already closed */ }
+      sound.ctx.close();
+      sound = null;
+    }
+    localStorage.setItem(soundKey, sound ? '1' : '0');
+    if (helperAudio) send({ t: 'audio', on: !!sound });
+    showSound();
+  };
+  $('sound').onclick = () => setSound(!sound);
+  // Remembered as on: back on with the first click or key on the page.
+  const resumeSound = (e) => {
+    // Not before the helper said hello; the Sound button does its own thing.
+    if (!helperAudio || e.target === $('sound')) return;
+    removeEventListener('pointerdown', resumeSound, true);
+    removeEventListener('keydown', resumeSound, true);
+    if (!sound && localStorage.getItem(soundKey) === '1') setSound(true);
+  };
+  addEventListener('pointerdown', resumeSound, true);
+  addEventListener('keydown', resumeSound, true);
+  const soundPiece = (buf) => {
+    const s = sound;
+    if (!s || s.dec.state !== 'configured' || buf.byteLength < 3 || new DataView(buf).getUint8(1) !== 0) return;
+    s.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: s.t, data: new Uint8Array(buf, 2) }));
+    s.t += 20000; // microseconds
+  };
+
   ws.onopen = () => { $('status').textContent = 'Waiting for the computer…'; };
   ws.onmessage = (e) => {
     if (typeof e.data === 'string') {
@@ -257,6 +326,9 @@
         buildScreens(m.monitors);
         sendQuality();
         send({ t: 'pointer_mode', local: true });
+        helperAudio = !!m.audio;
+        if (sound) send({ t: 'audio', on: true });
+        showSound();
       } else if (m.t === 'pointer_shape') {
         addShape(m); showPointer();
       } else if (m.t === 'pointer') {
@@ -287,6 +359,7 @@
     bytes += buf.byteLength;
     const dv = new DataView(buf);
     if (buf.byteLength >= 6 && dv.getUint8(0) === 0x46) { fileChunk(dv, buf); return; }
+    if (dv.getUint8(0) === 0x41) { soundPiece(buf); return; }
     if (buf.byteLength < 20 || dv.getUint8(0) !== 0x54) return;
     const mon = dv.getUint8(1), fmt = dv.getUint8(2), flags = dv.getUint8(3);
     const fw = dv.getUint16(4, true), fh = dv.getUint16(6, true);

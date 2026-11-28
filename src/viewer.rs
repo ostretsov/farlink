@@ -177,6 +177,8 @@ struct OpenSession {
     last_watch: Option<Vec<u8>>,
     /// Open file browser window, if any.
     files: Option<FilesView>,
+    /// "Mute" / "Unmute" clicked in a screen window (saved per computer).
+    mute_toggled: bool,
     /// Screen windows that had the keyboard last frame (the local clipboard
     /// is shared when one gets it).
     focused: HashSet<u8>,
@@ -1543,6 +1545,7 @@ impl ViewerApp {
             alt_grab: None,
             last_watch: None,
             files: None,
+            mute_toggled: false,
             focused: HashSet::new(),
             pointer_textures: HashMap::new(),
             remote_pointer: None,
@@ -1931,6 +1934,7 @@ impl ViewerApp {
                     let vo = shared.view_only;
                     let locked = shared.view_locked;
                     let live = shared.state == ConnState::Live;
+                    let (helper_audio, sound, sound_error) = (shared.helper_audio, shared.sound, shared.sound_error());
                     drop(shared);
                     ui.horizontal(|ui| {
                         status_dot(ui, dot);
@@ -1954,6 +1958,9 @@ impl ViewerApp {
                             }
                             if !vo && mons > 0 && ui.button("Files").clicked() {
                                 s.open_files();
+                            }
+                            if live && helper_audio && !s.files_only && s.shell.is_none() && sound_button(ui, &s.name, sound, sound_error.as_deref()) {
+                                s.mute_toggled = true;
                             }
                             if s.shell.is_none() && (s.files_only || !s.closed.is_empty()) && mons > 0 && ui.button("Show screens").clicked() {
                                 s.files_only = false;
@@ -2005,6 +2012,7 @@ impl ViewerApp {
                 let mut connect: Option<MachineSummary> = None;
                 let mut rename_start: Option<(String, String)> = None;
                 let mut notes_start: Option<NotesEdit> = None;
+                let mut mute_toggle: Option<String> = None;
                 let can_rename = ov.role == "admin";
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for m in ov.machines.iter().filter(|m| matches_search(m, &q)) {
@@ -2022,9 +2030,15 @@ impl ViewerApp {
                         if resp.double_clicked() && m.online && !in_session {
                             connect = Some(m.machine.clone());
                         }
-                        // Right click: rename (administrator only, as on the server).
-                        if can_rename {
-                            resp.context_menu(|ui| {
+                        // Right click: mute; rename and notes (administrator only, as on the server).
+                        let muted = self.cfg.muted.contains(&m.machine.id);
+                        resp.context_menu(|ui| {
+                            if ui.button(if muted { "Unmute sound" } else { "Mute sound" }).clicked() {
+                                mute_toggle = Some(m.machine.id.clone());
+                                ui.close();
+                            }
+                            if can_rename {
+                                ui.separator();
                                 if ui.button("Rename...").clicked() {
                                     rename_start = Some((m.machine.id.clone(), m.machine.name.clone()));
                                     ui.close();
@@ -2038,8 +2052,8 @@ impl ViewerApp {
                                     });
                                     ui.close();
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
                     if ov.machines.is_empty() {
                         ui.label(
@@ -2056,6 +2070,13 @@ impl ViewerApp {
                 }
                 if notes_start.is_some() {
                     self.notes_edit = notes_start;
+                }
+                if let Some(id) = mute_toggle {
+                    // Open connections follow on their next frame.
+                    let name = ov.machines.iter().find(|m| m.machine.id == id).map_or(id.clone(), |m| m.machine.name.clone());
+                    let muted = self.cfg.toggle_muted(&id);
+                    self.save_cfg();
+                    self.toast(format!("{name} {}", if muted { "muted" } else { "unmuted" }));
                 }
                 if let Some(m) = connect {
                     self.connect_machine(ui.ctx(), &m, false);
@@ -2641,6 +2662,7 @@ impl ViewerApp {
         let mut new_quality = None;
         let mut new_hidden = None;
         let mut files_moved = false;
+        let mut mute_changed = false;
         for s in &mut self.sessions {
             if std::mem::take(&mut s.controls_changed) {
                 new_hidden = Some(s.controls_hidden);
@@ -2663,6 +2685,12 @@ impl ViewerApp {
                 continue;
             }
             let Some(key) = s.key.clone() else { continue };
+            if std::mem::take(&mut s.mute_toggled) {
+                self.cfg.toggle_muted(&key);
+                mute_changed = true;
+            }
+            // Screen connections play the computer's sound unless it is muted.
+            s.handle.set_sound(!s.files_only && s.shell.is_none() && !self.cfg.muted.contains(&key));
             for mon in &monitors {
                 if s.files_only || s.closed.contains(&mon.index) {
                     continue;
@@ -2754,7 +2782,7 @@ impl ViewerApp {
         if !to_close.is_empty() {
             self.sessions.retain(|s| !to_close.contains(&s.id));
         }
-        if files_moved {
+        if files_moved || mute_changed {
             self.save_cfg();
         }
         if let Some((q, machine)) = new_quality {
@@ -3254,6 +3282,13 @@ fn monitor_bar(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, view_o
             if !view_only && ui.button("Files").clicked() {
                 s.open_files();
             }
+            let (helper_audio, sound, sound_error) = {
+                let sh = s.handle.shared.lock().unwrap();
+                (sh.helper_audio, sh.sound, sh.sound_error())
+            };
+            if helper_audio && sound_button(ui, &s.name, sound, sound_error.as_deref()) {
+                s.mute_toggled = true;
+            }
             let (fs, maximized) = ctx.input(|i| (i.viewport().fullscreen.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
             if ui.button(if fs { "Exit full screen" } else { "Full screen" }).clicked() {
                 for cmd in fullscreen_commands(fs, maximized, mon.index, &mut s.max_before_fullscreen) {
@@ -3292,6 +3327,17 @@ fn monitor_bar(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, view_o
             });
         });
     });
+}
+
+/// "Mute" / "Unmute" for a computer's sound; true when clicked.
+fn sound_button(ui: &mut egui::Ui, name: &str, sound: bool, error: Option<&str>) -> bool {
+    let hint = match (sound, error) {
+        (true, Some(e)) => format!("The sound from {name} can't be played here: {e}"),
+        (true, None) => format!("Sound from {name} plays here. Mute it (remembered for this computer)"),
+        (false, _) => format!("{name} is muted. Play its sound here"),
+    };
+    let text = if sound { RichText::new("Mute") } else { RichText::new("Unmute").color(AMBER) };
+    ui.button(text).on_hover_text(hint).clicked()
 }
 
 /// A button with a small down arrow (drawn: the font has no arrow glyph).

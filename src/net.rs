@@ -321,6 +321,16 @@ pub struct SessionShared {
     pub view_locked: bool,
     /// The helper can send video (`Codec::Video`; its hello said so).
     pub helper_video: bool,
+    /// The helper can send its computer's sound (its hello said so).
+    pub helper_audio: bool,
+    /// This viewer wants the sound (not muted): see [`SessionHandle::set_sound`].
+    pub sound: bool,
+    /// Sound pieces received so far.
+    pub sound_packets: u64,
+    /// Plays the sound while [`Self::sound`] (started with the first piece).
+    player: Option<crate::audio::Player>,
+    /// Opens this computer's output for [`Self::player`].
+    sound_out: crate::audio::SinkFactory,
     pub canvases: HashMap<u8, Canvas>,
     pub notice: Option<String>,
     pub fps: f32,
@@ -706,6 +716,11 @@ impl SessionShared {
             view_only,
             view_locked: false,
             helper_video: false,
+            helper_audio: false,
+            sound: false,
+            sound_packets: 0,
+            player: None,
+            sound_out: Arc::new(crate::audio::open_sink),
             canvases: HashMap::new(),
             notice: None,
             fps: 0.0,
@@ -745,6 +760,7 @@ impl SessionShared {
                     monitors,
                     view_only,
                     video,
+                    audio,
                     ..
                 }) => {
                     self.hostname = hostname;
@@ -752,10 +768,14 @@ impl SessionShared {
                     self.monitors = monitors;
                     self.view_only |= view_only;
                     self.helper_video = video;
+                    self.helper_audio = audio;
                     self.state = ConnState::Live;
                     replies.push(SessionMsg::Quality {
                         quality: quality.for_helper(video),
                     });
+                    if audio && self.sound {
+                        replies.push(SessionMsg::Audio { on: true });
+                    }
                     // Draw the pointer here: it then moves without waiting for the network.
                     replies.push(SessionMsg::PointerMode { local: true });
                 }
@@ -833,6 +853,14 @@ impl SessionShared {
                 self.window_bytes += b.len();
                 if let Some((c, data)) = FileChunk::decode(b) {
                     self.file_chunk(c, data);
+                } else if let Some(packet) = crate::proto::audio_decode(b) {
+                    self.sound_packets += 1;
+                    if self.sound {
+                        let out = self.sound_out.clone();
+                        self.player
+                            .get_or_insert_with(|| crate::audio::Player::start(out))
+                            .push(packet);
+                    }
                 } else if let Some((h, data)) = TileHeader::decode(b) {
                     let decoded = match decoded {
                         Some(p) => Ok(p),
@@ -888,6 +916,11 @@ impl SessionShared {
 }
 
 impl SessionShared {
+    /// Why the sound can't be played here, if it can't.
+    pub fn sound_error(&self) -> Option<String> {
+        self.player.as_ref().and_then(|p| p.error())
+    }
+
     /// A picture part took `d` to decode.
     pub fn note_decode(&mut self, d: std::time::Duration) {
         self.window_decode.0 += d.as_secs_f32() * 1000.0;
@@ -1227,6 +1260,30 @@ impl SessionHandle {
         self.send(SessionMsg::Clipboard {
             text: text.to_string(),
         });
+    }
+
+    /// Hear the remote computer (`on`) or mute it. Only a change is sent;
+    /// a helper that said hello since gets it with the answer to the hello.
+    pub fn set_sound(&self, on: bool) {
+        let send = {
+            let mut s = self.shared.lock().unwrap();
+            if s.sound == on {
+                return;
+            }
+            s.sound = on;
+            if !on {
+                s.player = None; // stops at once, closes the output
+            }
+            s.state == ConnState::Live && s.helper_audio
+        };
+        if send {
+            self.send(SessionMsg::Audio { on });
+        }
+    }
+
+    /// Play this session's sound on `out` instead of the default output (tests).
+    pub fn set_sound_output(&self, out: crate::audio::SinkFactory) {
+        self.shared.lock().unwrap().sound_out = out;
     }
 
     /// Switch between "only watch" and "control" (ignored for locked links).
@@ -1641,6 +1698,8 @@ async fn demo_task(
     let mut files = crate::files::FileService::default();
     // ...and its shell is this computer's shell.
     let mut shell = crate::shell::ShellService::new(true);
+    // ...and it plays a chime now and then.
+    let mut audio = crate::audio::AudioService::new(true);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     std::thread::spawn(move || crate::host::screen_loop(true, view_only, cmd_rx, out_tx, stop2));
@@ -1667,7 +1726,9 @@ async fn demo_task(
                         continue;
                     }
                     if view_only && m.is_control() { continue; }
-                    if m.is_file_request() {
+                    if let SessionMsg::Audio { on } = m {
+                        audio.set(on, &file_out);
+                    } else if m.is_file_request() {
                         files.handle(m, &file_out).await;
                     } else if m.is_shell_request() {
                         shell.handle(m, &file_out).await;
@@ -1934,6 +1995,63 @@ mod tests {
     }
 
     #[test]
+    fn sound_is_asked_for_only_when_wanted_and_the_helper_can() {
+        let q = Quality::default();
+        let hello = |audio| {
+            let m = SessionMsg::Hello {
+                hostname: "pc".into(),
+                os: "Linux".into(),
+                version: "1".into(),
+                monitors: vec![],
+                view_only: false,
+                video: false,
+                audio,
+            };
+            Message::Text(serde_json::to_string(&m).unwrap().into())
+        };
+        let asks = |r: &[SessionMsg]| r.contains(&SessionMsg::Audio { on: true });
+        let mut muted = SessionShared::new(false);
+        assert!(!asks(&muted.apply(&hello(true), &q)), "muted");
+        assert!(muted.helper_audio);
+        let mut old = SessionShared::new(false);
+        old.sound = true;
+        assert!(!asks(&old.apply(&hello(false), &q)), "an older helper");
+        let mut s = SessionShared::new(false);
+        s.sound = true;
+        assert!(asks(&s.apply(&hello(true), &q)));
+
+        // Pieces are counted always, played only while wanted.
+        let played = Arc::new(Mutex::new(0usize));
+        let p2 = played.clone();
+        struct Count(Arc<Mutex<usize>>);
+        impl crate::audio::Sink for Count {
+            fn play(&mut self, pcm: &[i16]) -> Result<()> {
+                *self.0.lock().unwrap() += pcm.len();
+                Ok(())
+            }
+        }
+        s.sound_out = Arc::new(move || Ok(Box::new(Count(p2.clone())) as Box<dyn crate::audio::Sink>));
+        let mut enc = crate::audio::Encoder::new().unwrap();
+        let piece = Message::Binary(
+            crate::proto::audio_encode(&enc.encode(&[0; crate::audio::FRAME_SAMPLES]).unwrap()).into(),
+        );
+        assert!(s.apply(&piece, &q).is_empty());
+        assert_eq!(s.sound_packets, 1);
+        for _ in 0..100 {
+            if *played.lock().unwrap() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(*played.lock().unwrap(), crate::audio::FRAME_SAMPLES);
+        s.sound = false;
+        s.player = None;
+        s.apply(&piece, &q);
+        assert_eq!(s.sound_packets, 2);
+        assert!(s.player.is_none(), "muted: nothing opens the output");
+    }
+
+    #[test]
     fn shared_state_follows_messages() {
         let mut s = SessionShared::new(false);
         let q = Quality::default();
@@ -1944,6 +2062,7 @@ mod tests {
             monitors: crate::desktop::TestPattern::dual().monitors,
             view_only: true,
             video: false,
+            audio: false,
         };
         let r = s.apply(
             &Message::Text(serde_json::to_string(&hello).unwrap().into()),

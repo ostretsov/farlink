@@ -375,6 +375,7 @@ pub async fn run_session(
         clip_view_only,
         files: crate::files::FileService::default(),
         shell: crate::shell::ShellService::new(shell),
+        audio: crate::audio::AudioService::new(demo),
         file_out: out_tx.clone(),
         cmd_tx: cmd_tx.clone(),
     };
@@ -521,6 +522,8 @@ struct ViewerInput {
     clip_view_only: Arc<AtomicBool>,
     files: crate::files::FileService,
     shell: crate::shell::ShellService,
+    /// The computer's sound, while the viewer wants it.
+    audio: crate::audio::AudioService,
     file_out: tokio::sync::mpsc::Sender<Message>,
     cmd_tx: std::sync::mpsc::Sender<SessionMsg>,
 }
@@ -536,6 +539,10 @@ impl ViewerInput {
     }
 
     async fn message(&mut self, m: SessionMsg) {
+        if let SessionMsg::Audio { on } = m {
+            self.audio.set(on, &self.file_out);
+            return;
+        }
         if let SessionMsg::Clipboard { text } = m {
             // Done before later messages go on, so the Ctrl+V that follows
             // pastes this text.
@@ -615,6 +622,7 @@ pub fn run_screen(
         monitors: monitors.clone(),
         view_only,
         video: true,
+        audio: true,
     }) {
         return;
     }
