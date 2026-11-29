@@ -2263,7 +2263,7 @@ impl ViewerApp {
                 if !self.search.is_empty() {
                     let r = edit.rect;
                     let hit = Rect::from_center_size(Pos2::new(r.right() - 13.0, r.center().y), Vec2::splat(20.0));
-                    let x = ui.interact(hit, egui::Id::new("clear-search"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear the search");
+                    let x = ui.interact(hit, ui.scope_id().with("clear-search"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear the search");
                     paint_cross(ui.painter(), Rect::from_center_size(hit.center(), Vec2::splat(9.0)), if x.hovered() { TEXT } else { MUTED });
                     if x.clicked() {
                         self.search.clear();
@@ -2344,7 +2344,6 @@ impl ViewerApp {
                 let mut connect: Option<MachineSummary> = None;
                 let mut rename_start: Option<(String, String)> = None;
                 let mut notes_start: Option<NotesEdit> = None;
-                let mut mute_toggle: Option<String> = None;
                 let mut tag_op: Option<TagOp> = None;
                 let mut new_tag_for: Option<String> = None;
                 let mut wake: Option<(String, String)> = None;
@@ -2375,8 +2374,8 @@ impl ViewerApp {
                         if resp.double_clicked() && m.online && !in_session {
                             connect = Some(m.machine.clone());
                         }
-                        // Right click: mute; rename and notes (administrator only, as on the server).
-                        let muted = self.cfg.muted.contains(&m.machine.id);
+                        // Right click: wake up; rename, notes and tags (administrator only, as on the server).
+                        if m.can_wake || can_rename {
                         resp.context_menu(|ui| {
                             if m.can_wake {
                                 let text = if m.waking { "Wake up again" } else { "Wake up" };
@@ -2384,14 +2383,11 @@ impl ViewerApp {
                                     wake = Some((m.machine.id.clone(), m.machine.name.clone()));
                                     ui.close();
                                 }
-                                ui.separator();
-                            }
-                            if ui.button(if muted { "Unmute sound" } else { "Mute sound" }).clicked() {
-                                mute_toggle = Some(m.machine.id.clone());
-                                ui.close();
                             }
                             if can_rename {
-                                ui.separator();
+                                if m.can_wake {
+                                    ui.separator();
+                                }
                                 if ui.button("Rename...").clicked() {
                                     rename_start = Some((m.machine.id.clone(), m.machine.name.clone()));
                                     ui.close();
@@ -2427,6 +2423,7 @@ impl ViewerApp {
                                 });
                             }
                         });
+                        }
                     }
                     if !ov.machines.is_empty() && shown == 0 {
                         ui.label(RichText::new("No computer matches the search and the picked tags.").color(MUTED));
@@ -2449,13 +2446,6 @@ impl ViewerApp {
                 }
                 if open_tags || new_tag_for.is_some() {
                     self.tags_edit = Some(TagsEdit::new(new_tag_for));
-                }
-                if let Some(id) = mute_toggle {
-                    // Open connections follow on their next frame.
-                    let name = ov.machines.iter().find(|m| m.machine.id == id).map_or(id.clone(), |m| m.machine.name.clone());
-                    let muted = self.cfg.toggle_muted(&id);
-                    self.save_cfg();
-                    self.toast(format!("{name} {}", if muted { "muted" } else { "unmuted" }));
                 }
                 if let Some(m) = connect {
                     self.connect_machine(ui.ctx(), &m, false);
