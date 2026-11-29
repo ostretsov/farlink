@@ -1351,6 +1351,8 @@ pub struct ViewerApp {
     preview_memory: HashMap<String, HashMap<u8, egui::TextureHandle>>,
     job_preview: Option<Job<PreviewResult>>,
     search: String,
+    /// The computer list's scroll position last frame (a scroll closes a row's menu).
+    list_offset: f32,
     sessions: Vec<OpenSession>,
     next_session: u64,
     grant: GrantForm,
@@ -1576,6 +1578,7 @@ impl ViewerApp {
             preview_memory: HashMap::new(),
             job_preview: None,
             search: String::new(),
+            list_offset: 0.0,
             sessions: Vec::new(),
             next_session: 1,
             grant: GrantForm::default(),
@@ -2350,8 +2353,10 @@ impl ViewerApp {
                 let can_rename = ov.role == "admin";
                 let scroll_to = self.scroll_to.take();
                 let mut any_located = false;
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for m in ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)) {
+                let mut listed: Vec<&MachineView> = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).collect();
+                let mut menu_open = false;
+                let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for m in listed {
                         let selected = self.selected.as_deref() == Some(m.machine.id.as_str());
                         let in_session = self.sessions.iter().any(|s| s.machine_id.as_deref() == Some(m.machine.id.as_str()));
                         let located = self.is_located(&m.machine.id);
@@ -2375,6 +2380,7 @@ impl ViewerApp {
                             connect = Some(m.machine.clone());
                         }
                         // Right click: wake up; rename, notes and tags (administrator only, as on the server).
+                        menu_open |= resp.context_menu_opened();
                         if m.can_wake || can_rename {
                         resp.context_menu(|ui| {
                             if m.can_wake {
@@ -2435,6 +2441,12 @@ impl ViewerApp {
                         );
                     }
                 });
+                // A row's right-click menu would stay where it was while its row moves away.
+                let offset = scrolled.state.clamped_offset().y;
+                if menu_open && (offset - self.list_offset).abs() > 0.5 {
+                    egui::Popup::close_all(ui.ctx());
+                }
+                self.list_offset = offset;
                 if let Some(id) = clicked {
                     if self.selected.as_ref() != Some(&id) {
                         self.grant = GrantForm::default();
