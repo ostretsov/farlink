@@ -351,6 +351,7 @@ impl Mcp {
                 token: self.api.token.clone(),
                 machine_id: id.clone(),
                 view_only: false,
+                mcp: true,
             };
             let h = SessionHandle::start(target, Default::default(), false, Arc::new(|| {}));
             wait(&h, CONNECT_WAIT, "connecting", |s| {

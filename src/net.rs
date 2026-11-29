@@ -293,6 +293,8 @@ pub enum Target {
         token: String,
         machine_id: String,
         view_only: bool,
+        /// Opened by `farlink mcp` (an AI assistant): the relay shows it as such.
+        mcp: bool,
     },
     Guest(GuestLink),
     /// In-process pretend computer (no network).
@@ -307,13 +309,15 @@ impl Target {
                 token,
                 machine_id,
                 view_only,
+                mcp,
             } => Some(ws_url(
                 server,
                 &format!(
-                    "/ws/view/{}?token={}&view_only={}",
+                    "/ws/view/{}?token={}&view_only={}{}",
                     url_encode(machine_id),
                     url_encode(token),
-                    if *view_only { 1 } else { 0 }
+                    if *view_only { 1 } else { 0 },
+                    if *mcp { "&client=mcp" } else { "" }
                 ),
             )),
             Target::Guest(g) => Some(ws_url(&g.server, &format!("/ws/guest/{}", g.token))),
@@ -2000,11 +2004,20 @@ mod tests {
             token: "tk".into(),
             machine_id: "m1".into(),
             view_only: true,
+            mcp: false,
         };
         assert_eq!(
             t.url().unwrap(),
             "wss://rd.x.com/ws/view/m1?token=tk&view_only=1"
         );
+        let t = Target::Admin {
+            server: "http://h:1".into(),
+            token: "tk".into(),
+            machine_id: "m1".into(),
+            view_only: false,
+            mcp: true,
+        };
+        assert_eq!(t.url().unwrap(), "ws://h:1/ws/view/m1?token=tk&view_only=0&client=mcp");
         let g = Target::Guest(GuestLink {
             server: "http://h:1".into(),
             token: "zz".into(),

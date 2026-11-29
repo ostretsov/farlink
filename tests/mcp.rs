@@ -183,6 +183,10 @@ async fn shell_files_and_screenshots_on_a_real_helper() {
             json!({"computer": id, "command": "pwd"}),
         );
         assert_eq!(out, format!("{d}\n[exit code 0]\n[folder: {d}]"));
+        // The web admin's "Connected now" says it is an assistant.
+        let sessions = api.overview().unwrap().sessions;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["mcp"], true, "{sessions:?}");
         // Unused for a while: the connection closes, on the relay too…
         assert_eq!(m.close_idle(Duration::from_secs(3600)), 0, "just used");
         assert_eq!(m.close_idle(Duration::ZERO), 1);

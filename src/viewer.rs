@@ -1667,7 +1667,7 @@ impl ViewerApp {
             Target::Demo
         } else {
             let Some(api) = self.api() else { return };
-            Target::Admin { server: api.server, token: api.token, machine_id: m.id.clone(), view_only: false }
+            Target::Admin { server: api.server, token: api.token, machine_id: m.id.clone(), view_only: false, mcp: false }
         };
         let number = self
             .sessions
@@ -1699,7 +1699,7 @@ impl ViewerApp {
             return;
         }
         let Some(api) = self.api() else { return };
-        let target = Target::Admin { server: api.server, token: api.token, machine_id: m.id.clone(), view_only };
+        let target = Target::Admin { server: api.server, token: api.token, machine_id: m.id.clone(), view_only, mcp: false };
         self.open_session(ctx, target, Some(m.id.clone()), m.name.clone(), view_only);
     }
 

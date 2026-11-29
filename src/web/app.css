@@ -32,6 +32,7 @@ tr:last-child td { border-bottom: 0; }
 .tag { display: inline-block; padding: 2.5px 10px; border-radius: 124px; font-size: 15px; background: var(--panel2); border: 1px solid var(--line); color: var(--muted); }
 .tag.view { color: var(--accent2); border-color: #5b4a24; }
 .tag.ctrl { color: var(--accent); border-color: #1f5a4d; }
+.tag.ai { color: #b9a4ff; border-color: #4a3d7a; }
 .tag.bad { color: var(--danger); border-color: #5a2626; }
 .muted { color: var(--muted); }
 .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 15.5px; }

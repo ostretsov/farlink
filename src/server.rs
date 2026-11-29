@@ -71,6 +71,9 @@ pub struct SessionView {
     /// not through this relay.
     #[serde(default)]
     pub direct: bool,
+    /// Opened by an AI assistant through `farlink mcp`.
+    #[serde(default)]
+    pub mcp: bool,
     #[serde(skip)]
     pub grant: Option<String>,
     /// Person (user id) who opened it, if not the admin or a link.
@@ -629,6 +632,7 @@ impl Relay {
         grant: Option<String>,
         user: Option<String>,
         who: String,
+        mcp: bool,
     ) -> std::result::Result<(String, WebSocket, watch::Receiver<Option<String>>), String> {
         let tx = {
             let agents = self.agents.lock().unwrap();
@@ -672,6 +676,7 @@ impl Relay {
             view_only,
             started: now_secs(),
             direct: false,
+            mcp,
             grant,
             user,
         };
@@ -2565,8 +2570,10 @@ async fn ws_view(
         Who::Admin => None,
     };
     let view_only = q.get("view_only").is_some_and(|v| v == "1" || v == "true");
+    // Only a label for the session list: it grants nothing.
+    let mcp = q.get("client").is_some_and(|c| c == "mcp");
     ws.max_message_size(1 << 20)
-        .on_upgrade(move |socket| viewer_loop(r, socket, machine, view_only, None, user, name))
+        .on_upgrade(move |socket| viewer_loop(r, socket, machine, view_only, None, user, name, mcp))
 }
 
 async fn ws_guest(
@@ -2593,7 +2600,7 @@ async fn ws_guest(
         format!("Link: {label}")
     };
     ws.max_message_size(1 << 20).on_upgrade(move |socket| {
-        viewer_loop(r, socket, machine, view_only, Some(token), None, who)
+        viewer_loop(r, socket, machine, view_only, Some(token), None, who, false)
     })
 }
 
@@ -2643,6 +2650,7 @@ async fn viewer_loop(
     grant: Option<String>,
     user: Option<String>,
     who: String,
+    mcp: bool,
 ) {
     let (mut vs, mut vr) = viewer.split();
     // A view-only temporary link stays view-only; everyone else may switch.
@@ -2651,7 +2659,7 @@ async fn viewer_loop(
     let shell = grant.is_none() && user.is_none();
     let mut view_only = view_only;
     let (session_id, host, mut kill) =
-        match r.open_session(&machine, view_only, shell, grant, user, who).await {
+        match r.open_session(&machine, view_only, shell, grant, user, who, mcp).await {
             Ok(x) => x,
             Err(reason) => {
                 send_closed(&mut vs, &reason).await;

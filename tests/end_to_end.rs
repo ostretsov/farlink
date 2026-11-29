@@ -1427,7 +1427,7 @@ async fn real_viewer_goes_direct_to_real_helper() {
     use farlink::net::{ConnState, Route, SessionHandle, Target};
     let s = start_server().await;
     let machine = real_helper(&s).await;
-    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine.clone(), view_only: false };
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine.clone(), view_only: false, mcp: false };
     let q = farlink::quality::Quality::preset(farlink::quality::Preset::Fast);
     let h = SessionHandle::start(target, q, false, std::sync::Arc::new(|| {}));
     wait_for(&h, "session live", |sh| sh.state == ConnState::Live).await;
@@ -1454,6 +1454,7 @@ async fn real_viewer_goes_direct_to_real_helper() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(direct_seen, "sessions list shows the direct path");
+    assert_eq!(s.overview().await.sessions[0]["mcp"], false, "the desktop app is not an assistant");
 
     // The relay is still in charge: ending the session there ends it here.
     let id = s.overview().await.sessions[0]["id"].as_str().unwrap().to_string();
@@ -1470,7 +1471,7 @@ async fn a_broken_direct_path_falls_back_to_the_relay_and_comes_back() {
     use farlink::net::{ConnState, Route, SessionHandle, Target};
     let s = start_server().await;
     let machine = real_helper(&s).await;
-    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: false };
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: false, mcp: false };
     let h = SessionHandle::start(target, farlink::quality::Quality::preset(farlink::quality::Preset::Fast), false, std::sync::Arc::new(|| {}));
     wait_for(&h, "direct path", |sh| sh.state == ConnState::Live && sh.route.is_direct()).await;
 
@@ -1512,7 +1513,7 @@ async fn view_only_switches_reach_the_helper_on_the_direct_path() {
     use farlink::net::{ConnState, SessionHandle, Target};
     let s = start_server().await;
     let machine = real_helper(&s).await;
-    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: true };
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: true, mcp: false };
     let h = SessionHandle::start(target, farlink::quality::Quality::preset(farlink::quality::Preset::Fast), true, std::sync::Arc::new(|| {}));
     wait_for(&h, "direct path", |sh| sh.state == ConnState::Live && sh.route.is_direct()).await;
     let relay_mode = async || s.overview().await.sessions.first().map(|x| x["view_only"] == true);
@@ -1575,7 +1576,7 @@ async fn direct_path_stays_up_under_input_and_big_pictures() {
     use farlink::proto::InputEvent;
     let s = start_server().await;
     let machine = real_helper(&s).await;
-    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: false };
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: false, mcp: false };
     let sharp = farlink::quality::Quality::preset(farlink::quality::Preset::Sharp);
     let h = SessionHandle::start(target, sharp, false, std::sync::Arc::new(|| {}));
     wait_for(&h, "direct path", |sh| sh.state == ConnState::Live && sh.route.is_direct()).await;
@@ -1606,7 +1607,7 @@ async fn without_stun_everything_stays_on_the_relay() {
     use farlink::net::{ConnState, Route, SessionHandle, Target};
     let s = start_server_with(|c| c.stun_port = 0).await;
     let machine = real_helper(&s).await;
-    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: false };
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: false, mcp: false };
     let h = SessionHandle::start(target, Default::default(), false, std::sync::Arc::new(|| {}));
     wait_for(&h, "pictures", |sh| sh.state == ConnState::Live && sh.canvases.values().any(|c| c.frame.is_some())).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2094,7 +2095,7 @@ async fn the_helper_sends_its_sound_only_while_the_viewer_listens() {
     let s = start_server().await;
     let machine = real_helper(&s).await;
     // Watching only: hearing is part of watching.
-    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: true };
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine, view_only: true, mcp: false };
     let q = farlink::quality::Quality::preset(farlink::quality::Preset::Fast);
     let h = SessionHandle::start(target, q, true, Arc::new(|| {}));
     let played = Arc::new(Mutex::new(Vec::<i16>::new()));
