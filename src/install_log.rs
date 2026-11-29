@@ -70,6 +70,11 @@ pub struct Part<'a> {
     pub text: &'a str,
 }
 
+/// A log of a helper's updates (`server::update_log_id`), not of an install.
+pub fn is_update_log(info: &LogInfo) -> bool {
+    info.id.starts_with("update-") && info.sources.iter().all(|s| s == "update")
+}
+
 /// Install ids are made by the scripts (a GUID / UUID): letters, digits and
 /// dashes only, so they are safe as file names.
 pub fn valid_id(id: &str) -> bool {
@@ -313,6 +318,26 @@ impl InstallLogs {
 
 /// The header of a downloaded log.
 pub fn summary(info: &LogInfo, linked: Option<&str>) -> String {
+    if is_update_log(info) {
+        let mut s = format!(
+            "Farlink update log {}\nFirst try: {} UTC\nLast part: {} UTC\nComputer: {}\nSystem:   {}\nResult:   {}\nComputer record: {}\n",
+            info.id,
+            crate::mcp::date(info.started),
+            crate::mcp::date(info.updated),
+            or_dash(&info.hostname),
+            or_dash(&info.os),
+            match info.outcome.as_str() {
+                "ok" => "updated",
+                "failed" => "update failed",
+                _ => "unknown",
+            },
+            linked.unwrap_or("none"),
+        );
+        if info.truncated {
+            s.push_str("Note: the log was longer than the relay keeps; the end is missing.\n");
+        }
+        return s;
+    }
     let mut s = format!(
         "Farlink installation log {}\nStarted:  {} UTC\nLast part: {} UTC\nComputer: {}\nSystem:   {}\nLink of:  {}\nResult:   {}\nComputer record: {}\n",
         info.id,

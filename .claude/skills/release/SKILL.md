@@ -44,14 +44,20 @@ cur=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 Tell the user `$cur → $new` in one line, then continue (they asked for the bump, so there's no need to
 ask again).
 
-## 3. Tests must be green
+## 3. Tests must be green (GitHub CI does the rest)
 
 ```sh
-make test
-make check     # Linux + Windows compile check, same as CI
+make test               # must pass: stop and report if anything fails
+cargo check --locked    # Linux compile check
 ```
 
-If anything fails, stop and report it. Never release a red build.
+Windows is left to GitHub CI: this machine has no C++ cross-compiler (OpenH264 needs one), so
+`make check` can't run here, so don't run it and don't stop because of it. That's safe because in
+`.github/workflows/build.yml` the `release` job needs `dist` (every build, after `test-linux`),
+`test-windows` and `try-windows` (both programs start on a clean Windows). A tag whose Windows build or
+tests fail produces **no** GitHub Release, so servers never see it.
+
+Never release when `make test` is red.
 
 ## 4. Bump
 
@@ -92,6 +98,8 @@ In a few lines:
 * `$cur → $new`, the commit hash, the tag.
 * CI: `https://github.com/<owner>/<repo>/actions`. The release appears at
   `https://github.com/<owner>/<repo>/releases/tag/v$new` once the build finishes (about 15-20 minutes).
+  Say that Windows was checked only by CI: if no release appears, a CI job failed (most likely Windows).
+  Fix it, then release the next patch version; never move or reuse a pushed tag.
   Get `<owner>/<repo>` from `git remote get-url origin`.
 * Servers installed with `--github OWNER/REPO` (`update_from_github` in their config) pick the release
   up within an hour of it appearing: they update themselves, then the computers. Other servers need

@@ -33,6 +33,12 @@ const AMBER: Color32 = Color32::from_rgb(242, 184, 75);
 const DANGER: Color32 = Color32::from_rgb(239, 107, 107);
 const OK: Color32 = Color32::from_rgb(79, 209, 139);
 
+/// Hover text of the "Wake up" buttons.
+const WAKE_HINT: &str = "Sends a Wake-on-LAN signal through another Farlink computer that is on in the same network. \
+Works when Wake-on-LAN is switched on in the BIOS and the network card settings, over a cable (rarely over Wi-Fi)";
+/// A computer whose "Locate" icon was just clicked (purple like the icon).
+const LOCATE: Color32 = Color32::from_rgb(160, 104, 255);
+
 // ------------------------------------------------------------------ options
 
 #[derive(Debug, Clone, Default)]
@@ -1188,6 +1194,14 @@ pub struct ViewerApp {
     notes_edit: Option<NotesEdit>,
     /// "Update" / "Update all" of helpers: what to tell the administrator.
     job_update: Option<Job<String>>,
+    /// Switching "Locate" on or off: the new state.
+    job_locate: Option<Job<bool>>,
+    /// "Wake up" asked for this computer; the answer names who sends the signal.
+    job_wake: Option<Job<(String, Vec<String>)>>,
+    /// Computers whose "Locate" icon was clicked: highlighted until then.
+    located_until: HashMap<String, Instant>,
+    /// A computer just located: scroll the list to it once.
+    scroll_to: Option<String>,
     /// "Take screenshot" from a screen preview: where the PNG was saved.
     job_save_shot: Option<Job<PathBuf>>,
     renaming: Option<Renaming>,
@@ -1248,16 +1262,25 @@ pub fn sample_overview() -> Overview {
         update_error: None,
         stats: online.then(crate::sysstat::demo_stats),
         load: Vec::new(),
+        located: None,
+        can_wake: !online,
+        waking: false,
     };
     const G: u64 = 1 << 30;
     let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
     let mut anna = m("demo-anna", "Anna's laptop", "ANNA-NB", "Windows 11 Home", vec![mon(0, 0, 1920, 1080)], true, 0);
     anna.machine.owner = Some("demo-user-anna".into());
     anna.owner_name = Some("Anna".into());
+    // Hidden switch for screenshots: Anna just clicked the Locate icon.
+    let locate_shot = std::env::var_os("FARLINK_SHOT_LOCATE").is_some();
+    if locate_shot {
+        anna.located = Some(2);
+    }
     if let Some(s) = anna.stats.as_mut() {
         s.ifaces = vec![crate::sysstat::NetIface {
             name: "Wi-Fi".into(),
             addrs: vec!["192.168.1.34".into()],
+            ..Default::default()
         }];
     }
     // One helper behind the published version, to show the "Update" button.
@@ -1273,6 +1296,7 @@ pub fn sample_overview() -> Overview {
         s.ifaces = vec![crate::sysstat::NetIface {
             name: "Ethernet".into(),
             addrs: vec!["10.0.5.16".into(), "fd00::16".into()],
+            ..Default::default()
         }];
         s.joined = Some(crate::sysstat::Joined::Domain("acme.local".into()));
     }
@@ -1285,10 +1309,12 @@ pub fn sample_overview() -> Overview {
             crate::sysstat::NetIface {
                 name: "Ethernet".into(),
                 addrs: vec!["192.168.10.21".into()],
+                ..Default::default()
             },
             crate::sysstat::NetIface {
                 name: "Wi-Fi".into(),
                 addrs: vec!["192.168.20.57".into()],
+                ..Default::default()
             },
         ];
         s.joined = Some(crate::sysstat::Joined::Workgroup("WORKGROUP".into()));
@@ -1336,6 +1362,7 @@ pub fn sample_overview() -> Overview {
             checking: false,
         },
         slow_after_pause_fix: None,
+        locate: locate_shot,
     };
     for (i, mv) in o.machines.iter_mut().enumerate() {
         if let Some(s) = &mv.stats {
@@ -1377,6 +1404,10 @@ impl ViewerApp {
             job_notes: None,
             notes_edit: None,
             job_update: None,
+            job_locate: None,
+            job_wake: None,
+            located_until: HashMap::new(),
+            scroll_to: None,
             job_save_shot: None,
             renaming: None,
             last_refresh: None,
@@ -1400,7 +1431,9 @@ impl ViewerApp {
             opts,
         };
         if demo {
-            app.overview = Some(sample_overview());
+            let o = sample_overview();
+            app.note_located(&o);
+            app.overview = Some(o);
             app.selected = Some("demo-office".into());
             // Hidden switch for checking the preview of a selected computer (no session open).
             if screenshot && std::env::var_os("FARLINK_SHOT_PREVIEW").is_none() {
@@ -1526,6 +1559,50 @@ impl ViewerApp {
         {
             log::warn!("saving settings: {e}");
         }
+    }
+
+    /// Remembers which computers' "Locate" icon was clicked (the server says
+    /// how long ago), and tells about the ones new since the last refresh.
+    fn note_located(&mut self, o: &Overview) {
+        let new = update_located(&mut self.located_until, o, Instant::now());
+        if let Some(m) = new.first().and_then(|id| o.machines.iter().find(|m| &m.machine.id == id)) {
+            self.scroll_to = Some(m.machine.id.clone());
+            let who = m.stats.as_ref().and_then(|s| s.user.clone()).map(|u| format!(" ({u})")).unwrap_or_default();
+            self.toast(format!("Located: {}{who}", m.machine.name));
+        }
+    }
+
+    /// Is this computer highlighted because its "Locate" icon was clicked?
+    fn is_located(&self, id: &str) -> bool {
+        self.located_until.get(id).is_some_and(|until| *until > Instant::now())
+    }
+
+    /// Show or hide the "Locate" tray icon on every computer.
+    fn start_locate(&mut self, ctx: &egui::Context, on: bool) {
+        if self.demo {
+            if let Some(o) = self.overview.as_mut() {
+                o.locate = on;
+            }
+            self.toast(if on { "Locate is on (sample computers)" } else { "Locate is off (sample computers)" });
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        self.job_locate = Some(spawn_job(ctx, move || api.set_locate(on).map(|()| on)));
+    }
+
+    /// "Wake up": the relay asks a computer in the same LAN to send the
+    /// Wake-on-LAN signal (`crate::wake`).
+    fn start_wake(&mut self, ctx: &egui::Context, machine_id: &str, name: &str) {
+        if self.demo {
+            if let Some(m) = self.overview.as_mut().and_then(|o| o.machines.iter_mut().find(|m| m.machine.id == machine_id)) {
+                m.waking = true;
+            }
+            self.toast(format!("Waking {name} via Office PC (sample computers never wake)"));
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        let (id, name) = (machine_id.to_string(), name.to_string());
+        self.job_wake = Some(spawn_job(ctx, move || api.wake(&id).map(|via| (name, via))));
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -1661,6 +1738,7 @@ impl ViewerApp {
                             }
                         }
                     }
+                    self.note_located(&o);
                     self.overview = Some(o);
                     self.overview_err = None;
                 }
@@ -1714,6 +1792,31 @@ impl ViewerApp {
                 Err(e) => self.toast(format!("Update failed: {e}")),
             }
             self.refresh(ctx);
+        }
+        if let Some(r) = take_job(&mut self.job_wake) {
+            match r {
+                Ok((name, via)) => self.toast(format!("Waking {name} via {}: it should come online within a minute", via.join(", "))),
+                Err(e) => self.toast(format!("Can't wake it: {e}")),
+            }
+            self.refresh(ctx);
+        }
+        if let Some(r) = take_job(&mut self.job_locate) {
+            match r {
+                Ok(on) => {
+                    if let Some(o) = self.overview.as_mut() {
+                        o.locate = on;
+                    }
+                    if !on {
+                        self.located_until.clear();
+                    }
+                    self.toast(if on {
+                        "Locate is on: Windows computers show the icon; a click there highlights the computer here"
+                    } else {
+                        "Locate is off: the icon is gone from every computer"
+                    });
+                }
+                Err(e) => self.toast(format!("Locate: {e}")),
+            }
         }
         if let Some(r) = take_job(&mut self.job_save_shot) {
             match r {
@@ -1946,7 +2049,23 @@ impl ViewerApp {
                 };
                 let q = self.search.to_lowercase();
                 let online = ov.machines.iter().filter(|m| m.online).count();
-                ui.label(RichText::new(format!("{online} ONLINE OF {}", ov.machines.len())).size(11.0).color(MUTED));
+                let mut locate_to = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{online} ONLINE OF {}", ov.machines.len())).size(11.0).color(MUTED));
+                    if ov.role == "admin" {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut on = ov.locate;
+                            let text = RichText::new("Locate").size(12.0).color(if on { LOCATE } else { MUTED });
+                            let resp = ui.add_enabled(self.job_locate.is_none(), egui::Checkbox::new(&mut on, text)).on_hover_text(
+                                "Show a Locate icon in the tray of every Windows computer. When someone clicks it, \
+                                 their computer is highlighted here for 30 seconds, so you can find the one they are using.",
+                            );
+                            if resp.changed() {
+                                locate_to = Some(on);
+                            }
+                        });
+                    }
+                });
                 // Helpers behind the published version that can be updated right now.
                 let outdated = ov.machines.iter().filter(|m| m.online && !m.up_to_date && !m.updating).count();
                 let mut update_all = false;
@@ -1963,12 +2082,23 @@ impl ViewerApp {
                 let mut rename_start: Option<(String, String)> = None;
                 let mut notes_start: Option<NotesEdit> = None;
                 let mut mute_toggle: Option<String> = None;
+                let mut wake: Option<(String, String)> = None;
                 let can_rename = ov.role == "admin";
+                let scroll_to = self.scroll_to.take();
+                let mut any_located = false;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for m in ov.machines.iter().filter(|m| matches_search(m, &q)) {
                         let selected = self.selected.as_deref() == Some(m.machine.id.as_str());
                         let in_session = self.sessions.iter().any(|s| s.machine_id.as_deref() == Some(m.machine.id.as_str()));
-                        let mut resp = machine_row(ui, m, selected, in_session, ov.now);
+                        let located = self.is_located(&m.machine.id);
+                        any_located |= located;
+                        let mut resp = machine_row(ui, m, selected, in_session, located, ov.now);
+                        if scroll_to.as_deref() == Some(m.machine.id.as_str()) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if located {
+                            resp = resp.on_hover_text("The person at this computer just clicked its Locate icon");
+                        }
                         if !m.up_to_date {
                             let state = if m.updating { "updating" } else if m.update_error.is_some() { "update failed" } else { "out of date" };
                             resp = resp.on_hover_text(format!("Helper {}: {state}", m.machine.version));
@@ -1983,6 +2113,14 @@ impl ViewerApp {
                         // Right click: mute; rename and notes (administrator only, as on the server).
                         let muted = self.cfg.muted.contains(&m.machine.id);
                         resp.context_menu(|ui| {
+                            if m.can_wake {
+                                let text = if m.waking { "Wake up again" } else { "Wake up" };
+                                if ui.button(text).on_hover_text(WAKE_HINT).clicked() {
+                                    wake = Some((m.machine.id.clone(), m.machine.name.clone()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
                             if ui.button(if muted { "Unmute sound" } else { "Mute sound" }).clicked() {
                                 mute_toggle = Some(m.machine.id.clone());
                                 ui.close();
@@ -2031,11 +2169,21 @@ impl ViewerApp {
                 if let Some(m) = connect {
                     self.connect_machine(ui.ctx(), &m, false);
                 }
+                if let Some((id, name)) = wake {
+                    self.start_wake(ui.ctx(), &id, &name);
+                }
                 if let Some((id, name)) = rename_start {
                     self.renaming = Some(Renaming { machine_id: id, text: name, focus: true });
                 }
                 if update_all {
                     self.start_update(ui.ctx(), None);
+                }
+                if let Some(on) = locate_to {
+                    self.start_locate(ui.ctx(), on);
+                }
+                if any_located {
+                    // The highlight pulses, and goes when its time is up.
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
                 }
             });
     }
@@ -2301,7 +2449,29 @@ impl ViewerApp {
             }
         });
         if !mv.online {
-            ui.label(RichText::new("This computer is switched off or not connected to the internet.").color(MUTED));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if mv.can_wake {
+                    let text = if mv.waking { "Wake up again" } else { "Wake up" };
+                    let b = ui
+                        .add_enabled(self.job_wake.is_none(), egui::Button::new(RichText::new(text).size(15.0)).min_size(Vec2::new(120.0, 34.0)))
+                        .on_hover_text(WAKE_HINT);
+                    if b.clicked() {
+                        self.start_wake(ctx, &m.id, &m.name);
+                    }
+                    if mv.waking || self.job_wake.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Waking up: the wake signal was sent, waiting for it to come online...").color(ACCENT));
+                    } else {
+                        ui.label(RichText::new("Asleep, switched off or not connected to the internet.").color(MUTED));
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("This computer is switched off or not connected to the internet.").color(MUTED),
+                    )
+                    .on_hover_text("To wake it from here, its helper must be updated and online once (Farlink then knows its network card)");
+                }
+            });
         }
 
         if self.grant.open {
@@ -3836,7 +4006,25 @@ fn list_addrs(s: &crate::sysstat::SystemStats) -> String {
     }
 }
 
-fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: bool, now: u64) -> egui::Response {
+/// Highlight deadlines of located computers after a refresh (`ago` from the
+/// server, counted from `now`); returns the ids that were not highlighted yet.
+fn update_located(until: &mut HashMap<String, Instant>, o: &Overview, now: Instant) -> Vec<String> {
+    until.retain(|_, t| *t > now);
+    let mut new = Vec::new();
+    for m in &o.machines {
+        let Some(ago) = m.located else { continue };
+        let left = crate::proto::LOCATE_SHOWN_SECS.saturating_sub(ago);
+        if left == 0 {
+            continue;
+        }
+        if until.insert(m.machine.id.clone(), now + Duration::from_secs(left)).is_none() {
+            new.push(m.machine.id.clone());
+        }
+    }
+    new
+}
+
+fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: bool, located: bool, now: u64) -> egui::Response {
     let stats = m.stats.as_ref().filter(|_| m.online);
     let notes = m.machine.notes.lines().map(str::trim).find(|l| !l.is_empty());
     let who = stats.and_then(crate::sysstat::user_line);
@@ -3852,6 +4040,13 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: b
         Color32::TRANSPARENT
     };
     p.rect_filled(rect, CornerRadius::same(8), fill);
+    if located {
+        // Breathes slowly, so it is seen without blinking.
+        let t = ui.input(|i| i.time) as f32;
+        let glow = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin();
+        p.rect_filled(rect, CornerRadius::same(8), LOCATE.gamma_multiply(0.10 + 0.12 * glow));
+        p.rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5 + glow, LOCATE), egui::StrokeKind::Inside);
+    }
     if selected {
         let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
         p.rect_filled(bar, CornerRadius::same(2), ACCENT);
@@ -3877,7 +4072,8 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: b
     let sub = if m.online {
         format!("{owner}{}", m.machine.os)
     } else {
-        format!("offline · {} ago · {}", human_duration(now.saturating_sub(m.machine.last_seen)), m.machine.os)
+        let state = if m.waking { "waking up" } else { "offline" };
+        format!("{state} · {} ago · {}", human_duration(now.saturating_sub(m.machine.last_seen)), m.machine.os)
     };
     one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, rect.max.x - x - 10.0);
     let mut y = rect.min.y + 54.0;
@@ -4290,6 +4486,7 @@ mod tests {
         let iface = |name: &str, addrs: &[&str]| NetIface {
             name: name.into(),
             addrs: addrs.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
         };
         let s = SystemStats {
             ifaces: vec![
@@ -4787,6 +4984,32 @@ mod tests {
         assert!(apply_hidden_controls(&mut sessions, &mut cfg, "m1", false));
         assert!(!sessions[0].controls_hidden && sessions[1].controls_hidden);
         assert!(!demo_session(6, Some("m1"), &cfg).controls_hidden);
+    }
+
+    #[test]
+    fn located_computers_stay_highlighted_for_the_rest_of_their_time() {
+        let mut o = sample_overview();
+        let now = Instant::now();
+        let mut until = HashMap::new();
+        assert!(update_located(&mut until, &o, now).is_empty(), "nobody located");
+        o.machines[0].located = Some(10);
+        o.machines[1].located = Some(crate::proto::LOCATE_SHOWN_SECS);
+        let first = o.machines[0].machine.id.clone();
+        assert_eq!(update_located(&mut until, &o, now), vec![first.clone()], "time is up for the second one");
+        assert_eq!(until[&first], now + Duration::from_secs(20), "30 s from the click, not from now");
+        // The next refresh: still located, but not new (no second toast or scroll).
+        o.machines[0].located = Some(15);
+        assert!(update_located(&mut until, &o, now + Duration::from_secs(5)).is_empty());
+        // Clicked again later: highlighted longer.
+        o.machines[0].located = Some(0);
+        update_located(&mut until, &o, now + Duration::from_secs(25));
+        assert_eq!(until[&first], now + Duration::from_secs(55));
+        // Gone from the overview and its time over: forgotten, so a new click is news again.
+        o.machines[0].located = None;
+        assert!(update_located(&mut until, &o, now + Duration::from_secs(60)).is_empty());
+        assert!(until.is_empty());
+        o.machines[0].located = Some(1);
+        assert_eq!(update_located(&mut until, &o, now + Duration::from_secs(61)), vec![first]);
     }
 
     #[test]

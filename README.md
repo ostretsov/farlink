@@ -24,6 +24,24 @@ In a control session press **Files**: a two-pane browser, *this computer* on the
 computer on the right. Select a file and press *Upload →* or *← Download* (files are never overwritten;
 a copy gets “(2)” added). The browser version has a Files panel too. View-only sessions can't touch files.
 
+### Waking sleeping computers (Wake-on-LAN)
+
+An offline computer gets a **Wake up** button (app: its details or right-click in the list; web admin:
+its row). Farlink then asks another computer that is **on in the same network** (a server is ideal) to
+send the Wake-on-LAN signal: only the computer you picked wakes, the others ignore it. The
+administrator can wake any computer, a person only their own; temporary links never.
+
+It needs:
+
+* A helper of this version or newer that was **online at least once** (that is when the relay learns
+  its network card), and another computer in the same LAN that is on and has an updated helper.
+* Wake-on-LAN switched on: in the **BIOS/UEFI** ("Wake on LAN", "Power on by PCI-E"); on **Windows** in
+  Device Manager → network card → *Power Management*: "Allow this device to wake the computer" and "Only
+  allow a magic packet" (to wake from *shut down*, also switch off *Fast Startup*); on **Ubuntu**
+  `ethtool -s <card> wol g`, kept with NetworkManager / netplan (`wakeonlan: true`).
+* A **network cable**: over Wi-Fi it rarely works. Sleep works best, hibernate usually, full shutdown
+  depends on the computer.
+
 ### Light on the remote computer
 
 While someone is connected the helper only captures the screens that are actually open in a viewer
@@ -113,6 +131,7 @@ Claude Code, Claude Desktop or any other MCP client can work on your computers t
 | `run_command` | A shell command (bash on Linux, PowerShell or cmd on Windows) with its output and exit code. The folder is kept between calls. **Administrator only** |
 | `list_files`, `read_file`, `write_file`, `make_folder` | Folders and text files on the remote computer |
 | `upload_file`, `download_file` | Files between the remote computer and the computer the MCP server runs on |
+| `wake_computer` | Wake a sleeping computer (Wake-on-LAN, see [Waking sleeping computers](#waking-sleeping-computers-wake-on-lan)) |
 
 It signs in like the app and goes through the relay's usual checks: a person (`--user anna`) only reaches
 their own computers and never gets the shell. Files are never overwritten (a copy gets "(2)" added).

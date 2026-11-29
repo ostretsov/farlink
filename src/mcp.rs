@@ -235,6 +235,18 @@ impl Mcp {
             return Ok(vec![text(&list_computers(&ov, a.opt_str("search")))]);
         }
         let machine = self.machine(a.str("computer")?)?;
+        if name == "wake_computer" {
+            if machine.online {
+                return Ok(vec![text(&format!("{} is already online.", machine.machine.name))]);
+            }
+            let via = self.api.wake(&machine.machine.id)?;
+            return Ok(vec![text(&format!(
+                "Wake signal sent via {}. {} should come online within a minute or two \
+                 (list_computers shows it); if it does not, Wake-on-LAN is probably off in its BIOS or network card settings.",
+                via.join(", "),
+                machine.machine.name
+            ))]);
+        }
         match name {
             "screenshot" => self.screenshot(&machine, &a),
             "click" | "move_mouse" | "drag" | "scroll" | "type_text" | "press_keys" => {
@@ -906,6 +918,14 @@ fn tool_list() -> Vec<Value> {
             false,
         ),
         tool(
+            "wake_computer",
+            "Wake up a computer",
+            "Wake a sleeping or switched-off computer with Wake-on-LAN, sent by another Farlink computer that is on in the same network. Works only when Wake-on-LAN is enabled on that computer and its helper was online at least once since being updated.",
+            json!({ "computer": computer }),
+            &["computer"],
+            false,
+        ),
+        tool(
             "make_folder",
             "Make a folder",
             "Make a new folder on the computer.",
@@ -1117,8 +1137,10 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
             "online".to_string()
         } else {
             format!(
-                "offline, last seen {} ago",
-                crate::util::human_duration(ov.now.saturating_sub(mc.last_seen))
+                "{}, last seen {} ago{}",
+                if m.waking { "waking up" } else { "offline" },
+                crate::util::human_duration(ov.now.saturating_sub(mc.last_seen)),
+                if m.can_wake { " (wake_computer can wake it)" } else { "" }
             )
         };
         out.push_str(&format!("- {} — {state}\n  id: {}", mc.name, mc.id));
@@ -1508,8 +1530,11 @@ mod tests {
             owner_name: None,
             updating: false,
             update_error: None,
+            located: None,
             stats: None,
             load: Vec::new(),
+            can_wake: false,
+            waking: false,
         }
     }
 
@@ -1664,6 +1689,7 @@ mod tests {
             ifaces: vec![crate::sysstat::NetIface {
                 name: "eth0".into(),
                 addrs: vec!["192.168.1.20".into()],
+                ..Default::default()
             }],
             ..Default::default()
         });

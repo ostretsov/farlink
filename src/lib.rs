@@ -23,6 +23,7 @@ pub mod install_log;
 pub mod keygrab;
 pub mod keys;
 pub mod layout;
+pub mod locate;
 pub mod mcp;
 pub mod net;
 pub mod palette;
@@ -41,6 +42,7 @@ pub mod util;
 pub mod version;
 pub mod video;
 pub mod viewer;
+pub mod wake;
 
 /// Version of all three programs (they are always released together).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

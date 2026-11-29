@@ -88,3 +88,12 @@ textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 .load { font-size: 14px; line-height: 1.5; white-space: nowrap; }
 .load .warn { color: var(--accent2); } .load .bad { color: var(--danger); }
 .logtext { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12.5px 15px; margin: 0; max-height: 70vh; overflow: auto; }
+/* "Locate": a computer whose tray icon was just clicked (purple like the icon; breathes slowly) */
+.locate-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 16px; font-weight: 400; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.locate-switch.on { color: #a068ff; }
+.locate-switch input { accent-color: #a068ff; margin: 0; }
+.tag.locate { color: #c9a6ff; border-color: #6e2fc0; background: rgba(110, 47, 192, .25); }
+tr.located td { background: rgba(160, 104, 255, .12); animation: located 1.6s ease-in-out infinite; }
+tr.located td:first-child { box-shadow: inset 3px 0 0 #a068ff; }
+@keyframes located { 50% { background: rgba(160, 104, 255, .24); } }
+@media (prefers-reduced-motion: reduce) { tr.located td { animation: none; } }

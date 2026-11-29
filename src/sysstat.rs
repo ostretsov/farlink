@@ -46,6 +46,28 @@ pub struct NetIface {
     /// `eth0`, `wlp2s0` / "Ethernet", "Wi-Fi".
     pub name: String,
     pub addrs: Vec<String>,
+    /// The card's hardware address, `aa:bb:cc:dd:ee:ff` (for Wake-on-LAN,
+    /// see `crate::wake`; none for VPN tunnels; helpers from 0.1.30 on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Its IPv4 networks, `192.168.1.20/24` (which computers share a LAN).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nets: Vec<String>,
+}
+
+/// One address of one interface, as the system lists it.
+#[derive(Debug, Clone)]
+struct IfAddr {
+    name: String,
+    ip: std::net::IpAddr,
+    /// Network prefix length (24 for 255.255.255.0).
+    prefix: u8,
+    mac: Option<String>,
+}
+
+/// This computer's interfaces (what [`SystemStats::ifaces`] holds).
+pub fn net_interfaces() -> Vec<NetIface> {
+    group_ifaces(interface_addrs())
 }
 
 impl SystemStats {
@@ -95,11 +117,11 @@ fn useful_addr(ip: &std::net::IpAddr) -> bool {
     }
 }
 
-/// `(interface, address)` pairs → interfaces in first-seen order, IPv4
-/// addresses before IPv6 ones, unwanted interfaces and addresses left out.
-fn group_ifaces(pairs: impl IntoIterator<Item = (String, std::net::IpAddr)>) -> Vec<NetIface> {
+/// Interface addresses → interfaces in first-seen order, IPv4 addresses
+/// before IPv6 ones, unwanted interfaces and addresses left out.
+fn group_ifaces(list: impl IntoIterator<Item = IfAddr>) -> Vec<NetIface> {
     let mut out: Vec<(NetIface, Vec<std::net::IpAddr>)> = Vec::new();
-    for (name, ip) in pairs {
+    for IfAddr { name, ip, prefix, mac } in list {
         if container_link(&name) || !useful_addr(&ip) {
             continue;
         }
@@ -109,7 +131,7 @@ fn group_ifaces(pairs: impl IntoIterator<Item = (String, std::net::IpAddr)>) -> 
                 out.push((
                     NetIface {
                         name,
-                        addrs: Vec::new(),
+                        ..Default::default()
                     },
                     Vec::new(),
                 ));
@@ -118,6 +140,12 @@ fn group_ifaces(pairs: impl IntoIterator<Item = (String, std::net::IpAddr)>) -> 
         };
         if !out[i].1.contains(&ip) {
             out[i].1.push(ip);
+            if ip.is_ipv4() && (1..=32).contains(&prefix) {
+                out[i].0.nets.push(format!("{ip}/{prefix}"));
+            }
+        }
+        if out[i].0.mac.is_none() {
+            out[i].0.mac = mac.filter(|m| crate::wake::parse_mac(m).is_some());
         }
     }
     out.into_iter()
@@ -218,7 +246,7 @@ impl Sampler {
             user: signed_in_user(),
             joined: joined(),
             net,
-            ifaces: group_ifaces(interface_addrs()),
+            ifaces: net_interfaces(),
         }
     }
 }
@@ -329,6 +357,8 @@ pub fn demo_stats() -> SystemStats {
         ifaces: vec![NetIface {
             name: "eth0".into(),
             addrs: vec!["192.168.1.20".into(), "2001:db8::20".into()],
+            mac: Some("02:00:5e:10:00:20".into()),
+            nets: vec!["192.168.1.20/24".into()],
         }],
     }
 }
@@ -405,7 +435,7 @@ fn parse_net_dev(s: &str, virtual_if: impl Fn(&str) -> bool) -> Option<NetCounte
 
 /// Addresses of the interfaces that are up (`getifaddrs`).
 #[cfg(not(windows))]
-fn interface_addrs() -> Vec<(String, std::net::IpAddr)> {
+fn interface_addrs() -> Vec<IfAddr> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
@@ -418,15 +448,21 @@ fn interface_addrs() -> Vec<(String, std::net::IpAddr)> {
         if ifa.ifa_addr.is_null() || ifa.ifa_flags & libc::IFF_UP as u32 == 0 {
             continue;
         }
-        let ip = unsafe {
+        let (ip, prefix) = unsafe {
             match (*ifa.ifa_addr).sa_family as i32 {
                 libc::AF_INET => {
                     let a = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    std::net::IpAddr::from(u32::from_be(a.sin_addr.s_addr).to_be_bytes())
+                    let prefix = if ifa.ifa_netmask.is_null() {
+                        0
+                    } else {
+                        let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        u32::from_be(m.sin_addr.s_addr).count_ones() as u8
+                    };
+                    (std::net::IpAddr::from(u32::from_be(a.sin_addr.s_addr).to_be_bytes()), prefix)
                 }
                 libc::AF_INET6 => {
                     let a = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    std::net::IpAddr::from(a.sin6_addr.s6_addr)
+                    (std::net::IpAddr::from(a.sin6_addr.s6_addr), 0)
                 }
                 _ => continue,
             }
@@ -434,7 +470,12 @@ fn interface_addrs() -> Vec<(String, std::net::IpAddr)> {
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
             .to_string_lossy()
             .into_owned();
-        out.push((name, ip));
+        // `/sys/class/net/<name>/address`: empty for tunnels, zeros for loopback.
+        let mac = std::fs::read_to_string(format!("/sys/class/net/{name}/address"))
+            .ok()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        out.push(IfAddr { name, ip, prefix, mac });
     }
     unsafe { libc::freeifaddrs(list) };
     out
@@ -652,7 +693,7 @@ fn net_counters() -> Option<NetCounters> {
 /// Addresses of the adapters that are up, by their friendly names
 /// ("Ethernet", "Wi-Fi").
 #[cfg(windows)]
-fn interface_addrs() -> Vec<(String, std::net::IpAddr)> {
+fn interface_addrs() -> Vec<IfAddr> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
         GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
@@ -691,6 +732,10 @@ fn interface_addrs() -> Vec<(String, std::net::IpAddr)> {
             continue;
         }
         let name = unsafe { wide_to_string(ad.FriendlyName) };
+        let mac = (ad.PhysicalAddressLength == 6).then(|| {
+            let m: [u8; 6] = ad.PhysicalAddress[..6].try_into().unwrap();
+            crate::wake::format_mac(m)
+        });
         let mut u = ad.FirstUnicastAddress;
         while !u.is_null() {
             let ua = unsafe { &*u };
@@ -712,7 +757,12 @@ fn interface_addrs() -> Vec<(String, std::net::IpAddr)> {
                 }
                 _ => continue,
             };
-            out.push((name.clone(), ip));
+            out.push(IfAddr {
+                name: name.clone(),
+                ip,
+                prefix: ua.OnLinkPrefixLength,
+                mac: mac.clone(),
+            });
         }
     }
     out
@@ -914,31 +964,38 @@ mod tests {
 
     #[test]
     fn lists_interfaces_without_loopback_and_containers() {
-        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let a = |name: &str, ip: &str, prefix: u8, mac: Option<&str>| IfAddr {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            prefix,
+            mac: mac.map(str::to_string),
+        };
+        let eth = Some("52:54:00:12:34:56");
         let got = group_ifaces([
-            ("lo".to_string(), ip("127.0.0.1")),
-            ("eth0".to_string(), ip("fe80::1")),
-            ("eth0".to_string(), ip("2001:db8::5")),
-            ("eth0".to_string(), ip("192.168.1.5")),
-            ("docker0".to_string(), ip("172.17.0.1")),
-            ("br-3f2a".to_string(), ip("172.18.0.1")),
-            (
-                "vEthernet (WSL (Hyper-V firewall))".to_string(),
-                ip("172.20.0.1"),
-            ),
-            ("wg0".to_string(), ip("10.8.0.2")),
-            ("Wi-Fi".to_string(), ip("169.254.3.4")),
+            a("lo", "127.0.0.1", 8, Some("00:00:00:00:00:00")),
+            a("eth0", "fe80::1", 64, eth),
+            a("eth0", "2001:db8::5", 64, eth),
+            a("eth0", "192.168.1.5", 24, eth),
+            a("docker0", "172.17.0.1", 16, Some("02:42:ac:11:00:01")),
+            a("br-3f2a", "172.18.0.1", 16, None),
+            a("vEthernet (WSL (Hyper-V firewall))", "172.20.0.1", 20, None),
+            a("wg0", "10.8.0.2", 32, None),
+            a("Wi-Fi", "169.254.3.4", 16, Some("aa:bb:cc:dd:ee:ff")),
         ]);
         assert_eq!(
             got,
             vec![
                 NetIface {
                     name: "eth0".into(),
-                    addrs: vec!["192.168.1.5".into(), "2001:db8::5".into()]
+                    addrs: vec!["192.168.1.5".into(), "2001:db8::5".into()],
+                    mac: Some("52:54:00:12:34:56".into()),
+                    nets: vec!["192.168.1.5/24".into()],
                 },
                 NetIface {
                     name: "wg0".into(),
-                    addrs: vec!["10.8.0.2".into()]
+                    addrs: vec!["10.8.0.2".into()],
+                    mac: None,
+                    nets: vec!["10.8.0.2/32".into()],
                 },
             ]
         );
@@ -957,11 +1014,9 @@ mod tests {
         assert!(old.ifaces.is_empty());
         assert!(!serde_json::to_string(&old).unwrap().contains("ifaces"));
         // This computer: at least the call works and never lists loopback.
-        assert!(
-            group_ifaces(interface_addrs())
-                .iter()
-                .all(|i| i.name != "lo")
-        );
+        let here = net_interfaces();
+        assert!(here.iter().all(|i| i.name != "lo"));
+        assert!(here.iter().flat_map(|i| &i.nets).all(|n| n.contains('/')));
     }
 
     #[test]

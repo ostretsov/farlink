@@ -172,6 +172,25 @@ impl Api {
         v["updating"].as_u64().context("unexpected server answer")
     }
 
+    /// Show or hide the "Locate" tray icon on every computer (administrator only).
+    pub fn set_locate(&self, on: bool) -> Result<()> {
+        ureq::post(&self.url("/api/locate"))
+            .header("Authorization", &self.auth())
+            .send_json(json!({ "on": on }))
+            .map_err(api_error)?;
+        Ok(())
+    }
+
+    /// Wake a sleeping computer (Wake-on-LAN through another computer in its
+    /// LAN). Returns the names of the computers sending the signal.
+    pub fn wake(&self, machine_id: &str) -> Result<Vec<String>> {
+        let v = self.post_reading_error(&format!("/api/machines/{}/wake", url_encode(machine_id)))?;
+        Ok(v["via"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+            .unwrap_or_default())
+    }
+
     /// POST without a body; a refusal shows the server's own explanation.
     fn post_reading_error(&self, path: &str) -> Result<serde_json::Value> {
         let mut r = ureq::post(&self.url(path))

@@ -130,10 +130,16 @@ async fn fake_host_installed(
         },
     )
     .await;
-    match next_json::<AgentMsg>(&mut ws).await {
-        AgentMsg::Registered { machine_id, secret, .. } => (ws, machine_id, secret),
+    let (machine_id, secret) = match next_json::<AgentMsg>(&mut ws).await {
+        AgentMsg::Registered { machine_id, secret, .. } => (machine_id, secret),
         other => panic!("not registered: {other:?}"),
+    };
+    // Right after: whether to show the "Locate" icon.
+    match next_json::<AgentMsg>(&mut ws).await {
+        AgentMsg::Locate { on } => assert_eq!(on, s.relay.locate_on()),
+        other => panic!("expected locate: {other:?}"),
     }
+    (ws, machine_id, secret)
 }
 
 /// Fake host answers an OpenSession by opening its session socket.
@@ -506,7 +512,7 @@ async fn admin_forces_helper_updates_and_sees_how_they_went() {
     assert_eq!(post(&s, "/api/machines/update-all", &s.admin).await.1["updating"], 0);
 
     // The helper could not install it: the administrator sees why.
-    send(&mut agent, &AgentMsg::UpdateFailed { version: "99.0.0".into(), error: "checksum mismatch".into() }).await;
+    send(&mut agent, &AgentMsg::UpdateFailed { version: "99.0.0".into(), error: "checksum mismatch".into(), log: String::new() }).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let m = machine(&overview(&s).await);
     assert!(!m.updating);
@@ -2128,4 +2134,350 @@ fn every_program_answers_the_update_try_run() {
     for exe in [env!("CARGO_BIN_EXE_farlink-host"), env!("CARGO_BIN_EXE_farlink"), env!("CARGO_BIN_EXE_farlink-server")] {
         farlink::update::starts_and_answers(std::path::Path::new(exe), farlink::VERSION).unwrap_or_else(|e| panic!("{exe}: {e:#}"));
     }
+}
+
+/// POST with a JSON body as `token`: (status, answer).
+async fn post_json(s: &TestServer, path: &str, token: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let (url, token) = (format!("{}{path}", s.url), token.to_string());
+    blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut r = agent.post(&url).header("Authorization", &format!("Bearer {token}")).send_json(body).unwrap();
+        (r.status().as_u16(), r.body_mut().read_json().unwrap_or_default())
+    })
+    .await
+}
+
+/// Waits until `check` holds for the overview (the relay handles agent
+/// messages on its own time).
+async fn overview_until(s: &TestServer, what: &str, check: impl Fn(&Overview) -> bool) -> Overview {
+    for _ in 0..100 {
+        let o = s.overview().await;
+        if check(&o) {
+            return o;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// No message from the relay for a moment (only pictures-free JSON counts).
+async fn quiet(ws: &mut Ws) {
+    if let Ok(Some(Ok(Message::Text(t)))) = tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+        panic!("unexpected message: {t}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locate_icon_follows_the_admin_and_a_click_highlights_that_computer() {
+    let s = start_server().await;
+    // Off at first: fake_host checks the relay said so right after registering.
+    let (mut front, front_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "FRONTDESK").await;
+    let (mut back, back_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "BACKOFFICE").await;
+    let located = |o: &Overview, id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().located;
+    let o = s.overview().await;
+    assert!(!o.locate);
+
+    // A click while Locate is off (an old icon) highlights nothing.
+    send(&mut front, &AgentMsg::Located).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(located(&s.overview().await, &front_id), None);
+
+    // Only the administrator switches it.
+    assert_eq!(post_json(&s, "/api/locate", "not-a-session", serde_json::json!({"on": true})).await.0, 401);
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Olga", "login": "olga", "password": "olga-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    assert!(created["install_url"].is_string());
+    let url = s.url.clone();
+    let olga = blocking(move || farlink::net::Api::login(&url, "olga", "olga-pass-1").unwrap()).await;
+    assert_eq!(post_json(&s, "/api/locate", &olga, serde_json::json!({"on": true})).await.0, 401);
+    quiet(&mut front).await;
+
+    // On: every connected helper is told to show the icon.
+    let api = s.api();
+    blocking(move || api.set_locate(true).unwrap()).await;
+    for ws in [&mut front, &mut back] {
+        assert!(matches!(next_json::<AgentMsg>(ws).await, AgentMsg::Locate { on: true }));
+    }
+    assert!(s.overview().await.locate);
+    // A person never sees the switch.
+    let api = farlink::net::Api { server: s.url.clone(), token: olga.clone() };
+    assert!(!blocking(move || api.overview().unwrap()).await.locate);
+    // A helper connecting later is told too (fake_host checks it gets "on").
+    let (_late, _, _) = fake_host_with(&s, &s.relay.enroll_token(), "LATECOMER").await;
+
+    // Someone at the front desk clicks it: only that computer is highlighted.
+    send(&mut front, &AgentMsg::Located).await;
+    let o = overview_until(&s, "front desk highlighted", |o| located(o, &front_id).is_some()).await;
+    assert!(located(&o, &front_id).unwrap() < farlink::proto::LOCATE_SHOWN_SECS);
+    assert_eq!(located(&o, &back_id), None);
+    // It goes out to the apps as a plain number of seconds.
+    let raw = serde_json::to_value(o.machines.iter().find(|m| m.machine.id == front_id).unwrap()).unwrap();
+    assert!(raw["located"].is_u64(), "{raw}");
+    let raw = serde_json::to_value(o.machines.iter().find(|m| m.machine.id == back_id).unwrap()).unwrap();
+    assert!(raw.get("located").is_none(), "left out when not located: {raw}");
+
+    // Off: the icons go away and so does the highlight.
+    let api = s.api();
+    blocking(move || api.set_locate(false).unwrap()).await;
+    for ws in [&mut front, &mut back] {
+        assert!(matches!(next_json::<AgentMsg>(ws).await, AgentMsg::Locate { on: false }));
+    }
+    let o = s.overview().await;
+    assert!(!o.locate);
+    assert_eq!(located(&o, &front_id), None);
+    assert!(!s.relay.locate_on());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_helper_updates_are_logged_on_the_relay() {
+    let s = start_server().await;
+    let (mut agent, id, secret) = fake_host(&s).await;
+    let log_id = farlink::server::update_log_id(&id, "99.0.0");
+    let read_log = |s: &TestServer, log_id: &str| {
+        let (base, admin) = (s.url.clone(), s.admin.clone());
+        let path = format!("{base}/api/install-logs/{log_id}");
+        blocking(move || {
+            let (status, body, _) = get_as(&path, &admin);
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            String::from_utf8(body).unwrap()
+        })
+    };
+
+    // A helper that tells the whole story.
+    send(
+        &mut agent,
+        &AgentMsg::UpdateFailed {
+            version: "99.0.0".into(),
+            error: "version 99.0.0 can't run on this computer".into(),
+            log: "Update of farlink-host failed\nerror:\n  it stopped at once (exit code: 0xc0000135): a DLL it needs is missing\n".into(),
+        },
+    )
+    .await;
+    let mut logs = Vec::new();
+    for _ in 0..100 {
+        logs = install_logs(&s).await;
+        if !logs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let l = logs.iter().find(|l| l["id"] == log_id.as_str()).expect("update log listed");
+    assert_eq!(l["machine_id"], id.as_str(), "belongs to the computer: /logs#machine=<id> shows it");
+    assert_eq!(l["outcome"], "failed");
+    assert_eq!(l["sources"], serde_json::json!(["update"]));
+    assert_eq!(l["hostname"], "SRV2016");
+    let text = read_log(&s, &log_id).await;
+    assert!(text.starts_with("Farlink update log"), "{text}");
+    assert!(text.contains("Result:   update failed"), "{text}");
+    assert!(text.contains("· update · failed") && text.contains("a DLL it needs is missing"), "{text}");
+    // The list still shows the short reason.
+    let o = s.overview().await;
+    let m = o.machines.iter().find(|m| m.machine.id == id).unwrap();
+    assert_eq!(m.update_error.as_deref(), Some("version 99.0.0 can't run on this computer"));
+
+    // An older helper sends only the reason: logged as that, into the same log.
+    send(&mut agent, &serde_json::json!({"t": "update_failed", "version": "99.0.0", "error": "checksum mismatch"})).await;
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = read_log(&s, &log_id).await;
+        if text.contains("checksum mismatch") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(text.contains("sends no details") && text.contains("checksum mismatch"), "{text}");
+    assert_eq!(text.matches("· update · failed").count(), 2, "both tries in one log: {text}");
+    assert_eq!(install_logs(&s).await.len(), 1);
+
+    // It works in the end: the helper is back with 99.0.0 and the log says so.
+    drop(agent);
+    let (mut ws, _) = connect_async(s.ws("/ws/agent")).await.unwrap();
+    send(
+        &mut ws,
+        &AgentMsg::Register {
+            enroll_token: None,
+            machine_id: Some(id.clone()),
+            secret: Some(secret),
+            hostname: "SRV2016".into(),
+            os: "Windows Server 2016".into(),
+            version: "99.0.0".into(),
+            target: "x86_64-pc-windows-gnu".into(),
+            monitors: vec![],
+            install_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(next_json::<AgentMsg>(&mut ws).await, AgentMsg::Registered { .. }));
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = read_log(&s, &log_id).await;
+        if text.contains("Result:   updated") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(text.contains("Result:   updated"), "{text}");
+    assert!(text.contains(&format!("Now running 99.0.0 (was {})", farlink::VERSION)), "{text}");
+    assert_eq!(install_logs(&s).await[0]["outcome"], "ok");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_helper_reports_why_its_update_failed() {
+    let s = start_server().await;
+    // Published: a "new version" that can't start here.
+    let rel = s.relay.cfg.releases_dir.join(farlink::util::current_target());
+    std::fs::create_dir_all(&rel).unwrap();
+    std::fs::write(rel.join("farlink-host"), "#!/bin/sh\necho 'error while loading shared libraries: libfoo.so.1' >&2\nexit 127\n").unwrap();
+    std::fs::write(s.relay.cfg.releases_dir.join("version.txt"), "99.0.0\n").unwrap();
+
+    let e = farlink::host::run_update(&s.url, true).await.expect_err("must fail");
+    assert_eq!(e.version.as_deref(), Some("99.0.0"));
+    assert!(e.error.contains("can't run on this computer"), "{}", e.error);
+    for want in [
+        "Update of farlink-host failed",
+        &format!("running:   {}", farlink::VERSION),
+        "wanted:    99.0.0",
+        "the administrator (Update)",
+        "caused by: it stopped at once",
+        "libfoo.so.1",
+        "files in ",
+    ] {
+        assert!(e.log.contains(want), "{want:?} missing from:\n{}", e.log);
+    }
+    // The test program itself was left alone, and nothing is left next to it.
+    let exe = std::env::current_exe().unwrap();
+    let staged = exe.with_file_name(format!("{}.new", exe.file_name().unwrap().to_string_lossy()));
+    assert!(!staged.exists());
+
+    // Nothing newer and not forced: no update, no error.
+    std::fs::write(s.relay.cfg.releases_dir.join("version.txt"), format!("{}\n", farlink::VERSION)).unwrap();
+    assert!(matches!(farlink::host::run_update(&s.url, false).await, Ok(None)));
+}
+
+/// A heartbeat telling the relay about one network card.
+async fn heartbeat_with_card(ws: &mut Ws, mac: Option<&str>, net: &str) {
+    let ip = net.split('/').next().unwrap();
+    let stats = farlink::sysstat::SystemStats {
+        ifaces: vec![farlink::sysstat::NetIface {
+            name: "Ethernet".into(),
+            addrs: vec![ip.into()],
+            mac: mac.map(str::to_string),
+            nets: vec![net.into()],
+        }],
+        ..Default::default()
+    };
+    send(ws, &AgentMsg::Heartbeat { monitors: farlink::desktop::TestPattern::dual().monitors, stats: Some(stats) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sleeping_computers_are_woken_by_a_neighbour_in_their_network() {
+    let s = start_server().await;
+    let (mut desk, desk_id, desk_secret) = fake_host_with(&s, &s.relay.enroll_token(), "DESK").await;
+    let (mut srv, _, _) = fake_host_with(&s, &s.relay.enroll_token(), "SRV").await;
+    let (mut far, _, _) = fake_host_with(&s, &s.relay.enroll_token(), "FAR").await;
+    let (mut old, old_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "OLD").await;
+    heartbeat_with_card(&mut desk, Some("AA:BB:CC:DD:EE:01"), "192.168.1.20/24").await;
+    heartbeat_with_card(&mut srv, Some("aa:bb:cc:dd:ee:02"), "192.168.1.5/24").await;
+    heartbeat_with_card(&mut far, Some("aa:bb:cc:dd:ee:03"), "10.9.0.5/24").await;
+    // An older helper reports no card: it can't be woken, nor wake others.
+    send(&mut old, &AgentMsg::Heartbeat { monitors: vec![], stats: Some(Default::default()) }).await;
+    let view = |o: &Overview, id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().clone();
+    overview_until(&s, "cards known", |o| o.machines.iter().filter(|m| m.stats.as_ref().is_some_and(|s| !s.ifaces.is_empty())).count() == 3).await;
+    // Online computers are not woken.
+    assert!(!view(&s.overview().await, &desk_id).can_wake);
+    let (code, body) = post_json(&s, &format!("/api/machines/{desk_id}/wake"), &s.admin, serde_json::json!({})).await;
+    assert_eq!(code, 400);
+    assert!(body["error"].as_str().unwrap().contains("already online"), "{body}");
+
+    // The desk goes to sleep: its card is remembered.
+    desk.close(None).await.unwrap();
+    drop(desk);
+    drop(old);
+    let o = overview_until(&s, "desk offline", |o| !view(o, &desk_id).online && !view(o, &old_id).online).await;
+    assert!(view(&o, &desk_id).can_wake);
+    assert!(!view(&o, &desk_id).waking);
+    assert!(!view(&o, &old_id).can_wake, "no card known");
+    let (code, body) = post_json(&s, &format!("/api/machines/{old_id}/wake"), &s.admin, serde_json::json!({})).await;
+    assert_eq!(code, 400);
+    assert!(body["error"].as_str().unwrap().contains("network card"), "{body}");
+
+    // Only signed-in people: no sign-in, or a person it doesn't belong to, can't.
+    let path = format!("/api/machines/{desk_id}/wake");
+    assert_eq!(post_json(&s, &path, "not-a-session", serde_json::json!({})).await.0, 401);
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let anna_user: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna = mine_token(&s).await;
+    assert_eq!(post_json(&s, &path, &anna, serde_json::json!({})).await.0, 403);
+    quiet(&mut srv).await;
+    quiet(&mut far).await;
+
+    // The administrator wakes it: only the neighbour in the same network sends
+    // (the one elsewhere behind the same router is not needed).
+    let api = s.api();
+    let id = desk_id.clone();
+    let via = blocking(move || api.wake(&id).unwrap()).await;
+    assert_eq!(via, ["SRV"]);
+    match next_json::<AgentMsg>(&mut srv).await {
+        AgentMsg::Wake { macs, to } => {
+            assert_eq!(macs, ["aa:bb:cc:dd:ee:01"]);
+            assert_eq!(to, ["192.168.1.255"]);
+        }
+        other => panic!("expected wake: {other:?}"),
+    }
+    quiet(&mut far).await;
+    assert!(view(&s.overview().await, &desk_id).waking);
+
+    // Once it is Anna's, she may wake it too. With the server gone, the
+    // computer behind the same router (same public address) is asked instead.
+    let anna_id = anna_user["id"].as_str().unwrap().to_string();
+    assert_eq!(post_json(&s, &format!("/api/machines/{desk_id}/owner"), &s.admin, serde_json::json!({"user_id": anna_id})).await.0, 200);
+    srv.close(None).await.unwrap();
+    drop(srv);
+    overview_until(&s, "server offline", |o| o.machines.iter().filter(|m| m.online).count() == 1).await;
+    let (code, body) = post_json(&s, &path, &anna, serde_json::json!({})).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["via"], serde_json::json!(["FAR"]));
+    assert!(matches!(next_json::<AgentMsg>(&mut far).await, AgentMsg::Wake { .. }));
+
+    // It wakes up: no longer "waking"; its card stays saved with the computer.
+    let (mut back, _) = connect_async(s.ws("/ws/agent")).await.unwrap();
+    send(
+        &mut back,
+        &AgentMsg::Register {
+            enroll_token: None,
+            machine_id: Some(desk_id.clone()),
+            secret: Some(desk_secret),
+            hostname: "DESK".into(),
+            os: "Windows Server 2016".into(),
+            version: farlink::VERSION.into(),
+            target: "x86_64-pc-windows-gnu".into(),
+            monitors: farlink::desktop::TestPattern::dual().monitors,
+            install_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(next_json::<AgentMsg>(&mut back).await, AgentMsg::Registered { .. }));
+    let o = overview_until(&s, "desk back", |o| view(o, &desk_id).online).await;
+    assert!(!view(&o, &desk_id).waking && !view(&o, &desk_id).can_wake);
+    let saved = std::fs::read_to_string(s._dir.join("state.json")).unwrap();
+    assert!(saved.contains("aa:bb:cc:dd:ee:01") && saved.contains("192.168.1.20/24"), "saved with the computer");
 }

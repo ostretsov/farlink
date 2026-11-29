@@ -416,7 +416,14 @@ pub enum AgentMsg {
     },
     /// host -> relay: installing an update did not work (a successful update
     /// restarts the helper, which then registers with its new version).
-    UpdateFailed { version: String, error: String },
+    /// `log`: the whole story (`update::failure_report`), kept by the relay
+    /// with the computer's logs; older helpers send only `error`.
+    UpdateFailed {
+        version: String,
+        error: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        log: String,
+    },
     /// host -> relay: monitors changed / still alive, with CPU, memory and
     /// disks (older helpers send no `stats`).
     Heartbeat {
@@ -435,7 +442,26 @@ pub enum AgentMsg {
     },
     /// host -> relay: the answer to [`AgentMsg::PreviewRequest`].
     Preview { req: u32, shots: Vec<PreviewShot> },
+    /// relay -> host: show (`on`) or hide the "Locate" tray icon. Sent right
+    /// after [`AgentMsg::Registered`] and whenever the administrator switches
+    /// it; older relays never send it (no icon), older helpers ignore it.
+    Locate { on: bool },
+    /// host -> relay: the person at this computer clicked the "Locate" icon:
+    /// the computer is highlighted in the list for [`LOCATE_SHOWN_SECS`].
+    Located,
+    /// relay -> host: send the Wake-on-LAN packet for another computer in
+    /// this LAN (`crate::wake::send`): its network cards `macs`, plus its
+    /// networks' broadcast addresses `to`. Older helpers ignore it (the relay
+    /// only asks helpers that report their networks).
+    Wake {
+        macs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to: Vec<String>,
+    },
 }
+
+/// How long a computer stays highlighted after its "Locate" icon was clicked.
+pub const LOCATE_SHOWN_SECS: u64 = 30;
 
 /// Longest side of a preview picture.
 pub const PREVIEW_MAX: u32 = 480;

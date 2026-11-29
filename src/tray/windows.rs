@@ -150,7 +150,12 @@ fn add_icon(hwnd: HWND, icon: HICON) -> bool {
 /// A colour icon from the drawn picture (BGRA rows, with an all-zero mask:
 /// the alpha channel decides what shows).
 fn make_icon(size: u32) -> HICON {
-    let mut bgra = icon::rgba(size);
+    icon_from_rgba(icon::rgba(size), size)
+}
+
+/// A Windows icon from straight RGBA rows of `size`×`size`.
+pub(crate) fn icon_from_rgba(rgba: Vec<u8>, size: u32) -> HICON {
+    let mut bgra = rgba;
     for p in bgra.chunks_mut(4) {
         p.swap(0, 2);
     }

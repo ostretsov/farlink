@@ -5,6 +5,9 @@ let data = null;
 let grantMachine = null;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Hover text of the "Wake up" buttons.
+const WAKE_HINT = 'Sends a Wake-on-LAN signal through another Farlink computer that is on in the same network. '
+  + 'Works when Wake-on-LAN is switched on in the BIOS and the network card settings, over a cable (rarely over Wi-Fi)';
 
 async function api(method, path, body) {
   const r = await fetch(path, {
@@ -83,9 +86,13 @@ function render() {
   $('updAll').textContent = 'Update ' + outdated + ' out of date';
   $('updAll').title = 'Install ' + (data.release_version || '') + ' on every connected computer with an older helper';
   $('mcount').textContent = data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
-  $('machines').innerHTML = ms.map((m) => `<tr ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
+  if (document.activeElement !== $('locate')) $('locate').checked = !!data.locate;
+  $('locateBox').classList.toggle('on', !!data.locate);
+  $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
     <td><span class="dot ${m.online ? 'on' : ''}"></span><b>${esc(m.name)}</b>
       ${m.sessions ? '<span class="tag ctrl">in use</span>' : ''}
+      ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
+      ${!m.online && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
       <div class="muted">${m.online ? '' : 'seen ' + ago(data.now - m.last_seen) + ' · '}${esc(m.hostname)}</div>
       ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
       ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
@@ -93,6 +100,7 @@ function render() {
     ${admin ? `<td>${ownerSelect(m)}</td>` : ''}
     <td>${versionCell(m, admin)}</td>
     <td><div class="actions">
+      ${!m.online && m.can_wake ? `<button class="small" onclick="wake('${m.id}')" title="${WAKE_HINT}">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
       <a class="btn small primary" href="/view/${m.id}" target="_blank" ${m.online ? '' : 'style="opacity:.5"'}>Control</a>
       <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank">View</a>
       ${admin ? `<button class="small more" title="More" onclick="rowMenu(event, '${m.id}')">⋯</button>` : ''}</div></td></tr>`).join('')
@@ -169,7 +177,10 @@ function versionCell(m, admin) {
   if (admin && m.online && rel && m.version !== rel && !m.updating) {
     html += ` <button class="small" onclick="updateMachine('${m.id}')" title="Install ${esc(rel)} now; the helper restarts">${m.update_error ? 'Try again' : 'Update'}</button>`;
   }
-  if (m.update_error && !m.updating) html += `<div class="muted">${esc(m.update_error)}</div>`;
+  if (m.update_error && !m.updating) {
+    html += `<div class="muted">${esc(m.update_error)}</div>`;
+    if (admin) html += `<a class="small" href="/logs#machine=${encodeURIComponent(m.id)}">Update log</a>`;
+  }
   return html;
 }
 async function updateMachine(id) {
@@ -179,11 +190,49 @@ async function updateMachine(id) {
   } catch (e) { toast(e.message); }
   refresh();
 }
+// Wake-on-LAN through another computer that is on in the same network.
+async function wake(id) {
+  try {
+    const r = await api('POST', '/api/machines/' + id + '/wake');
+    toast('Wake signal sent via ' + r.via.join(', ') + ': it should come online within a minute');
+  } catch (e) { toast(e.message); }
+  refresh();
+}
 async function updateAll() {
   try {
     const r = await api('POST', '/api/machines/update-all');
     toast(r.updating ? 'Updating ' + r.updating + (r.updating === 1 ? ' computer…' : ' computers…') : 'Everything is up to date');
   } catch (e) { toast(e.message); }
+  refresh();
+}
+
+// "Locate": computers whose tray icon was clicked stay highlighted until then
+// (ms, this browser's clock; the server says how many seconds ago).
+const LOCATE_SECS = 30;
+const locatedUntil = {};
+let locateTimer = null;
+function isLocated(id) { return (locatedUntil[id] || 0) > Date.now(); }
+function noteLocated() {
+  const now = Date.now();
+  const fresh = [];
+  for (const m of data.machines) {
+    if (m.located == null || m.located >= LOCATE_SECS) continue;
+    if (!isLocated(m.id)) fresh.push(m);
+    locatedUntil[m.id] = now + (LOCATE_SECS - m.located) * 1000;
+  }
+  for (const id of Object.keys(locatedUntil)) if (locatedUntil[id] <= now) delete locatedUntil[id];
+  // Take the highlight away the moment its time is up, not at the next refresh.
+  clearTimeout(locateTimer);
+  const next = Math.min(...Object.values(locatedUntil));
+  if (isFinite(next)) locateTimer = setTimeout(() => { noteLocated(); render(); }, next - now + 50);
+  return fresh;
+}
+async function setLocate(on) {
+  try {
+    await api('POST', '/api/locate', { on });
+    toast(on ? 'Locate is on: Windows computers show the icon in their tray' : 'Locate is off: the icon is gone from every computer');
+  } catch (e) { toast(e.message); }
+  $('locate').blur();
   refresh();
 }
 
@@ -234,7 +283,14 @@ async function refresh() {
   try {
     data = await api('GET', '/api/overview');
     $('dash').classList.remove('hidden'); $('logout').classList.remove('hidden'); $('login').classList.add('hidden');
+    const fresh = noteLocated();
     render();
+    if (fresh.length) {
+      const m = fresh[0];
+      toast('Located: ' + m.name + (m.stats && m.stats.user ? ' (' + m.stats.user + ')' : ''));
+      const row = $('pc-' + m.id);
+      if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
   } catch (e) { /* shown by api() */ }
 }
 
@@ -314,7 +370,7 @@ function rowMenu(ev, id) {
     ['Temporary link…', () => openGrant(id)],
     ['Rename…', () => rename(id)],
     ['Notes…', () => openNotes(id)],
-    ['Installation log', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
+    ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],
   ];
   for (const [label, fn, cls] of items) {

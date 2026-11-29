@@ -38,7 +38,7 @@
   </div>
 
   <div class="card">
-    <h2><span id="mtitle">Computers</span> <small id="mcount"></small><span class="spacer"></span><button id="updAll" class="small hidden" onclick="updateAll()"></button> <input id="filter" placeholder="Search" oninput="render()"></h2>
+    <h2><span id="mtitle">Computers</span> <small id="mcount"></small><span class="spacer"></span><button id="updAll" class="small hidden" onclick="updateAll()"></button> <label id="locateBox" class="locate-switch admin-only hidden" title="Show a Locate icon in the tray of every Windows computer. When someone clicks it, their computer is highlighted here for 30 seconds, so you can find the one they are using."><input type="checkbox" id="locate" onchange="setLocate(this.checked)"> Locate</label> <input id="filter" placeholder="Search" oninput="render()"></h2>
     <table><thead><tr><th>Name</th><th>System</th><th>Load and disks</th><th class="admin-only">Belongs to</th><th>Version</th><th></th></tr></thead><tbody id="machines"></tbody></table>
   </div>
 

@@ -14,6 +14,8 @@ use linux as imp;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::icon_from_rgba;
+#[cfg(windows)]
 use windows as imp;
 
 use eframe::egui;

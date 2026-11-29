@@ -1,4 +1,4 @@
-// Installation logs (administrator): list, read, download one or all.
+// Installation and update logs (administrator): list, read, download one or all.
 // `/logs#machine=<id>` shows only the logs of that computer.
 const token = localStorage.getItem('farlink_token') || '';
 const $ = (id) => document.getElementById(id);
@@ -24,7 +24,13 @@ function when(secs) {
   return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+function isUpdate(l) { return String(l.id).startsWith('update-') && (l.sources || []).every((s) => s === 'update'); }
+
 function result(l) {
+  if (isUpdate(l)) {
+    if (l.outcome === 'ok') return '<span class="tag ctrl" title="An update failed before; a later one worked">Update · fixed</span>';
+    return '<span class="tag bad">Update failed</span>';
+  }
   if (l.outcome === 'ok') return '<span class="tag ctrl">Installed</span>';
   if (l.outcome === 'failed') return '<span class="tag bad">Failed</span>';
   if (l.outcome === 'started') return '<span class="tag view" title="The installer started but never said how it ended (closed early?)">No result</span>';

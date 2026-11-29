@@ -33,6 +33,10 @@ pub struct Machine {
     /// Administrator's notes about this computer (free text).
     #[serde(default)]
     pub notes: String,
+    /// Network cards and LAN, from the last time it was online: what
+    /// Wake-on-LAN needs once it sleeps (helpers from 0.1.30 on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<crate::wake::WakeInfo>,
 }
 
 /// Longest notes text for one computer, in characters.
@@ -135,6 +139,10 @@ pub struct Store {
     /// sha256(user session token) -> (user id, expiry)
     #[serde(default)]
     pub user_sessions: BTreeMap<String, (String, u64)>,
+    /// "Locate" is on: every helper shows its tray icon, and a click on it
+    /// highlights that computer in the list.
+    #[serde(default)]
+    pub locate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +279,7 @@ impl Store {
                 last_seen: now,
                 owner,
                 notes: String::new(),
+                wake: None,
             },
         );
         Ok((id, secret, name))
@@ -596,6 +605,13 @@ mod tests {
             target: "x86_64-pc-windows-gnu".into(),
             monitors: vec![],
         }
+    }
+
+    #[test]
+    fn locate_is_off_in_state_saved_before_it_existed() {
+        let old = serde_json::json!({"admin_hash": "x", "enroll_token": "t"});
+        let s: Store = serde_json::from_value(old).unwrap();
+        assert!(!s.locate);
     }
 
     #[test]

@@ -60,8 +60,12 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     }
     let mut backoff = Duration::from_secs(2);
     let mut last_update_check = Instant::now();
+    // The "Locate" icon stays while the relay is out of reach; the relay says
+    // again on every connection whether it should be there.
+    let (mut locate, mut locate_clicks) = crate::locate::LocateIcon::new();
     loop {
-        match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check).await {
+        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks };
+        match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check, &mut agent).await {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => backoff = Duration::from_secs(2),
             Err(e) => log::warn!("relay connection: {e:#}"),
@@ -71,12 +75,19 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     }
 }
 
+/// What outlives one relay connection.
+struct Agent<'a> {
+    locate: &'a mut crate::locate::LocateIcon,
+    locate_clicks: &'a mut tokio::sync::mpsc::UnboundedReceiver<Instant>,
+}
+
 /// One connection to the relay. `Ok(Some(code))` means exit the program.
 async fn agent_connection(
     cfg_path: &PathBuf,
     cfg: &mut HostConfig,
     opts: &HostOptions,
     last_update_check: &mut Instant,
+    agent: &mut Agent<'_>,
 ) -> Result<Option<i32>> {
     let url = ws_url(&cfg.server_url, "/ws/agent");
     let (ws, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
@@ -127,6 +138,11 @@ async fn agent_connection(
                 let Some(reply) = reply else { continue };
                 sink.send(Message::Text(serde_json::to_string(&reply)?.into())).await?;
             }
+            Some(at) = agent.locate_clicks.recv() => {
+                if crate::locate::click_still_useful(at, Instant::now()) {
+                    sink.send(Message::Text(serde_json::to_string(&AgentMsg::Located)?.into())).await?;
+                }
+            }
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(None) };
                 let text = match msg? {
@@ -164,21 +180,35 @@ async fn agent_connection(
                     AgentMsg::PreviewRequest { req, full } => {
                         let _ = preview_tx.send((req, full));
                     }
+                    AgentMsg::Locate { on } => agent.locate.set(on),
+                    AgentMsg::Wake { macs, to } => {
+                        // Another computer in this LAN is asleep: send its magic packet.
+                        tokio::task::spawn_blocking(move || {
+                            if demo {
+                                log::info!("demo: would wake {}", macs.join(", "));
+                                return;
+                            }
+                            let nets: Vec<String> = crate::sysstat::net_interfaces().into_iter().flat_map(|i| i.nets).collect();
+                            match crate::wake::send(&macs, &to, &nets) {
+                                Ok(n) => log::info!("sent {n} wake packets for {}", macs.join(", ")),
+                                Err(e) => log::warn!("could not send the wake packet for {}: {e}", macs.join(", ")),
+                            }
+                        });
+                    }
                     AgentMsg::UpdateAvailable { version, force } => {
                         if !force && (opts.no_update || !crate::version::is_newer(&version, crate::VERSION)) {
                             continue;
                         }
                         let result = if opts.no_update {
-                            Err("updates are switched off on this computer".to_string())
+                            Err(UpdateError::new(Some(version.clone()), "updates are switched off on this computer".into(), String::new()))
                         } else {
                             run_update(&cfg.server_url, force).await
                         };
                         match result {
                             Ok(Some(code)) => return Ok(Some(code)),
                             Ok(None) => {}
-                            Err(error) => {
-                                log::warn!("update to {version} failed: {error}");
-                                let msg = AgentMsg::UpdateFailed { version, error };
+                            Err(e) => {
+                                let msg = e.message(version);
                                 sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
                             }
                         }
@@ -197,8 +227,13 @@ async fn agent_connection(
                 sink.send(Message::Text(serde_json::to_string(&hb)?.into())).await?;
                 if !opts.no_update && last_update_check.elapsed() > UPDATE_CHECK {
                     *last_update_check = Instant::now();
-                    if let Some(code) = try_update(&cfg.server_url).await {
-                        return Ok(Some(code));
+                    match run_update(&cfg.server_url, false).await {
+                        Ok(Some(code)) => return Ok(Some(code)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            let msg = e.message(String::new());
+                            sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+                        }
                     }
                 }
             }
@@ -289,27 +324,63 @@ pub fn screenshot_shot(desk: &mut dyn Desktop, index: u8) -> Result<Option<Previ
     }))
 }
 
-/// Regular update check: logs failures, returns the exit code if updated.
-async fn try_update(server: &str) -> Option<i32> {
-    match run_update(server, false).await {
-        Ok(code) => code,
-        Err(e) => {
-            log::warn!("update failed: {e}");
-            None
+/// An update that did not work, as told to the relay.
+#[derive(Debug)]
+pub struct UpdateError {
+    /// The version it tried to install, when known.
+    pub version: Option<String>,
+    /// One line for the list ("update failed: …").
+    pub error: String,
+    /// The whole story for the relay's logs.
+    pub log: String,
+}
+
+impl UpdateError {
+    fn new(version: Option<String>, error: String, log: String) -> UpdateError {
+        log::warn!("update{} failed: {error}", version.as_deref().map(|v| format!(" to {v}")).unwrap_or_default());
+        UpdateError { version, error, log }
+    }
+
+    /// [`AgentMsg::UpdateFailed`]; `asked` = the version the relay asked for.
+    pub fn message(self, asked: String) -> AgentMsg {
+        AgentMsg::UpdateFailed {
+            version: self.version.filter(|v| !v.is_empty()).unwrap_or(asked),
+            error: self.error,
+            log: self.log,
         }
     }
 }
 
 /// Update to the published version (`force`: even if not newer). Returns
 /// [`EXIT_UPDATED`] after installing it.
-async fn run_update(server: &str, force: bool) -> Result<Option<i32>, String> {
+pub async fn run_update(server: &str, force: bool) -> Result<Option<i32>, UpdateError> {
     let server = server.to_string();
     let job = tokio::task::spawn_blocking(move || {
-        if force {
-            crate::update::install_published(&server, "farlink-host").map(Some)
-        } else {
-            crate::update::update_self(&server, "farlink-host")
-        }
+        let app = "farlink-host";
+        let target = current_target();
+        let mut wanted = None;
+        let result = (|| {
+            let Some(info) = crate::update::published(&server, app, target)? else {
+                if force {
+                    bail!("the server has no {app} for {target}");
+                }
+                return Ok(None);
+            };
+            wanted = Some(info.version.clone());
+            if info.version == crate::VERSION
+                || (!force && !crate::version::is_newer(&info.version, crate::VERSION))
+            {
+                if force {
+                    bail!("already running {}", info.version);
+                }
+                return Ok(None);
+            }
+            crate::update::install(&server, app, &info).map(Some)
+        })();
+        result.map_err(|e| {
+            let log = crate::update::failure_report(&server, app, wanted.as_deref(), force, &e);
+            UpdateError::new(wanted, format!("{e:#}"), log)
+        })
     });
     match job.await {
         Ok(Ok(Some(v))) => {
@@ -317,8 +388,8 @@ async fn run_update(server: &str, force: bool) -> Result<Option<i32>, String> {
             Ok(Some(EXIT_UPDATED))
         }
         Ok(Ok(None)) => Ok(None),
-        Ok(Err(e)) => Err(format!("{e:#}")),
-        Err(e) => Err(format!("{e}")),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(UpdateError::new(None, format!("{e}"), String::new())),
     }
 }
 

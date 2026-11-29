@@ -50,6 +50,9 @@ struct AgentConn {
     version: String,
     /// Load, memory and disks from the latest heartbeat (memory only).
     stats: Option<crate::sysstat::SystemStats>,
+    /// Where it connected from (`guard::client_key`), to tell which computers
+    /// sit behind the same router (Wake-on-LAN).
+    public: Option<String>,
 }
 
 struct Pending {
@@ -103,6 +106,11 @@ pub struct Relay {
     preview_cache: Mutex<HashMap<String, (Instant, Preview)>>,
     /// Updates the administrator asked for, per machine (not saved).
     forced_updates: Mutex<HashMap<String, ForcedUpdate>>,
+    /// When the person at a computer last clicked its "Locate" icon (not saved).
+    located: Mutex<HashMap<String, Instant>>,
+    /// When someone last asked to wake a computer (not saved; cleared when it
+    /// comes online).
+    waking: Mutex<HashMap<String, Instant>>,
     /// Failed sign-ins per address and name (password guessing brake).
     login_guard: Mutex<crate::guard::LoginGuard>,
     /// Password checks running at once: they are slow on purpose, so a flood
@@ -126,6 +134,21 @@ struct ForcedUpdate {
     /// What went wrong, as reported by the helper.
     error: Option<String>,
 }
+
+/// The log a computer's failed updates to `version` go to (`InstallLogs` id).
+pub fn update_log_id(machine_id: &str, version: &str) -> String {
+    let v: String = version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(24)
+        .collect();
+    let v = if v.is_empty() { "latest".to_string() } else { v };
+    let m: String = machine_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
+    format!("update-{m}-{v}")
+}
+
+/// At most this many helpers send the packets for one "Wake".
+const MAX_WAKE_SENDERS: usize = 4;
 
 /// After this long without the helper coming back, "updating" is no longer shown.
 const FORCED_UPDATE_WAIT: Duration = Duration::from_secs(180);
@@ -201,6 +224,8 @@ impl Relay {
             preview_seq: AtomicU32::new(1),
             preview_cache: Mutex::new(HashMap::new()),
             forced_updates: Mutex::new(HashMap::new()),
+            located: Mutex::new(HashMap::new()),
+            waking: Mutex::new(HashMap::new()),
             login_guard: Mutex::new(crate::guard::LoginGuard::default()),
             login_slots: tokio::sync::Semaphore::new(LOGIN_SLOTS),
         };
@@ -371,6 +396,115 @@ impl Relay {
             .count()
     }
 
+    /// Is "Locate" on?
+    pub fn locate_on(&self) -> bool {
+        self.read_store(|s| s.locate)
+    }
+
+    /// Switches "Locate" on or off and tells every connected helper.
+    pub fn set_locate(&self, on: bool) {
+        self.with_store(|s| s.locate = on);
+        if !on {
+            self.located.lock().unwrap().clear();
+        }
+        for a in self.agents.lock().unwrap().values() {
+            let _ = a.tx.send(AgentMsg::Locate { on });
+        }
+    }
+
+    /// The person at this computer clicked its "Locate" icon.
+    fn located(&self, machine_id: &str) {
+        if self.read_store(|s| s.locate) {
+            log::info!("{machine_id}: Locate icon clicked");
+            self.located
+                .lock()
+                .unwrap()
+                .insert(machine_id.to_string(), Instant::now());
+        }
+    }
+
+    /// Seconds since this computer's "Locate" icon was clicked, while it is
+    /// still highlighted.
+    fn located_secs(&self, machine_id: &str) -> Option<u64> {
+        let mut located = self.located.lock().unwrap();
+        located.retain(|_, at| at.elapsed().as_secs() < crate::proto::LOCATE_SHOWN_SECS);
+        located.get(machine_id).map(|at| at.elapsed().as_secs())
+    }
+
+    /// Wake a sleeping computer: online helpers in its LAN send the
+    /// Wake-on-LAN packet (`crate::wake`). Helpers in the same IPv4 network
+    /// are asked first; only when there are none, those behind the same
+    /// router. Returns the names of the computers that were asked.
+    pub fn wake(&self, machine_id: &str) -> Result<Vec<String>, String> {
+        let info = self
+            .read_store(|s| s.machines.get(machine_id).map(|m| m.wake.clone()))
+            .ok_or("Unknown computer")?
+            .ok_or(
+                "Farlink does not know this computer's network card yet: its helper must be \
+                 updated and online once before it can be woken",
+            )?;
+        if self.is_online(machine_id) {
+            return Err("This computer is already online".into());
+        }
+        let msg = AgentMsg::Wake {
+            macs: info.macs.clone(),
+            to: info.broadcasts(),
+        };
+        let senders: Vec<String> = {
+            let agents = self.agents.lock().unwrap();
+            let mut near: Vec<(crate::wake::Reach, &String, &AgentConn)> = agents
+                .iter()
+                .filter(|(id, _)| id.as_str() != machine_id)
+                .filter_map(|(id, a)| {
+                    // Only helpers that report their networks know the message.
+                    let nets = crate::wake::own_nets(a.stats.as_ref()?);
+                    if nets.is_empty() {
+                        return None;
+                    }
+                    Some((crate::wake::reach(&info, &nets, a.public.as_deref())?, id, a))
+                })
+                .collect();
+            near.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+            let best = near.first().map(|n| n.0);
+            near.iter()
+                .filter(|n| Some(n.0) == best)
+                .take(MAX_WAKE_SENDERS)
+                .filter(|(_, _, a)| a.tx.send(msg.clone()).is_ok())
+                .map(|(_, id, _)| (*id).clone())
+                .collect()
+        };
+        if senders.is_empty() {
+            return Err(
+                "No computer in its network is online to send the wake signal \
+                 (one of the computers in the same LAN must be on and have an updated helper)"
+                    .into(),
+            );
+        }
+        self.waking
+            .lock()
+            .unwrap()
+            .insert(machine_id.to_string(), Instant::now());
+        let names: Vec<String> = self.read_store(|s| {
+            senders
+                .iter()
+                .map(|id| s.machines.get(id).map_or_else(|| id.clone(), |m| m.name.clone()))
+                .collect()
+        });
+        log::info!("waking {machine_id} via {}", names.join(", "));
+        Ok(names)
+    }
+
+    /// Was this offline computer asked to wake up a moment ago?
+    fn is_waking(&self, machine_id: &str, online: bool) -> bool {
+        let mut waking = self.waking.lock().unwrap();
+        waking.retain(|_, at| at.elapsed().as_secs() < crate::wake::WAKE_WAIT_SECS);
+        if online {
+            waking.remove(machine_id);
+            return false;
+        }
+        waking.contains_key(machine_id)
+    }
+
     /// (`updating`, last error) of an update the administrator asked for.
     fn forced_update_state(&self, machine_id: &str, online: bool) -> (bool, Option<String>) {
         match self.forced_updates.lock().unwrap().get(machine_id) {
@@ -379,6 +513,56 @@ impl Relay {
                 f.error.clone(),
             ),
             None => (false, None),
+        }
+    }
+
+    /// Writes a helper's failed update into the computer's logs (one log per
+    /// computer and version, so repeated tries add to it: `/logs`).
+    pub fn log_update_failure(&self, machine_id: &str, version: &str, error: &str, log: &str) {
+        let Some((hostname, os, person)) = self.read_store(|s| {
+            s.machines.get(machine_id).map(|m| {
+                let person = m.owner.as_ref().and_then(|o| s.users.get(o)).map(|u| u.name.clone());
+                (m.hostname.clone(), m.os.clone(), person.unwrap_or_default())
+            })
+        }) else {
+            return;
+        };
+        let id = update_log_id(machine_id, version);
+        let text = if log.trim().is_empty() {
+            format!("Update to {} failed\n(this helper sends no details)\n\nerror:\n  {error}\n", if version.is_empty() { "the published version" } else { version })
+        } else {
+            log.to_string()
+        };
+        let part = crate::install_log::Part {
+            source: "update",
+            outcome: "failed",
+            hostname: &hostname,
+            os: &os,
+            text: &text,
+        };
+        match self.install_logs.append(&id, "", &person, &part, now_secs()) {
+            Ok(_) => {
+                self.install_logs.link(&id, machine_id);
+            }
+            Err(e) => log::warn!("saving the update log of {machine_id}: {e:#}"),
+        }
+    }
+
+    /// A helper is back with `version` (it was `before`): if updating to it
+    /// had failed earlier, its log says that it worked in the end.
+    fn log_update_success(&self, machine_id: &str, before: &str, version: &str) {
+        let id = update_log_id(machine_id, version);
+        if before == version || self.install_logs.read(&id).is_none() {
+            return;
+        }
+        let part = crate::install_log::Part {
+            source: "update",
+            outcome: "ok",
+            text: &format!("Now running {version} (was {before})\n"),
+            ..Default::default()
+        };
+        if let Err(e) = self.install_logs.append(&id, "", "", &part, now_secs()) {
+            log::warn!("saving the update log of {machine_id}: {e:#}");
         }
     }
 
@@ -671,7 +855,9 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/preview", get(api_preview))
         .route("/api/machines/{id}/screenshot/{index}", get(api_screenshot))
         .route("/api/machines/{id}/update", post(api_update_machine))
+        .route("/api/machines/{id}/wake", post(api_wake))
         .route("/api/machines/update-all", post(api_update_all))
+        .route("/api/locate", post(api_locate))
         .route("/api/users", post(api_create_user))
         .route("/api/users/{id}", delete(api_delete_user))
         .route("/api/users/{id}/password", post(api_user_password))
@@ -1477,6 +1663,17 @@ pub struct MachineView {
     /// CPU and memory use of the last 10 minutes, oldest first (while online).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load: Vec<crate::sysstat::LoadPoint>,
+    /// Seconds since the person at this computer clicked its "Locate" icon;
+    /// only within [`crate::proto::LOCATE_SHOWN_SECS`] (then: highlight it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub located: Option<u64>,
+    /// Offline, and its network card is known: "Wake" may work.
+    #[serde(default)]
+    pub can_wake: bool,
+    /// Someone asked to wake it in the last [`crate::wake::WAKE_WAIT_SECS`]
+    /// and it is not online yet.
+    #[serde(default)]
+    pub waking: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1561,6 +1758,9 @@ pub struct Overview {
     /// `install::TCP_WARM_SYSCTL`).
     #[serde(default)]
     pub slow_after_pause_fix: Option<String>,
+    /// "Locate" is on: the helpers show their tray icon (admin only).
+    #[serde(default)]
+    pub locate: bool,
 }
 
 fn admin_role() -> String {
@@ -1587,6 +1787,7 @@ pub fn overview_for(r: &Relay, who: &Who) -> Overview {
         o.install_url.clear();
         o.install_created = 0;
         o.slow_after_pause_fix = None;
+        o.locate = false;
         o.role = "user".into();
         if !o.server_update.last_check_ok && o.server_update.last_check.is_some() {
             o.server_update.last_check_result = "failed".into();
@@ -1641,6 +1842,9 @@ pub fn overview(r: &Relay) -> Overview {
                     } else {
                         Vec::new()
                     },
+                    located: r.located_secs(&m.id),
+                    can_wake: !online && m.wake.is_some(),
+                    waking: r.is_waking(&m.id, online),
                 }
             })
             .collect();
@@ -1704,6 +1908,7 @@ pub fn overview(r: &Relay) -> Overview {
         server_update: r.update_status(),
         slow_after_pause_fix: (crate::install::tcp_stays_warm() == Some(false))
             .then(|| crate::install::TCP_WARM_FIX.to_string()),
+        locate: r.read_store(|s| s.locate),
     }
 }
 
@@ -1906,6 +2111,25 @@ async fn api_update_machine(
     }
 }
 
+/// Wake a sleeping computer (Wake-on-LAN): the administrator, or the person
+/// it belongs to. Temporary links have no sign-in, so never.
+async fn api_wake(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(who) = who(&r, &headers) else {
+        return unauthorized();
+    };
+    if !r.read_store(|s| s.can_access(&who, &id)) {
+        return (StatusCode::FORBIDDEN, "not your computer").into_response();
+    }
+    match r.wake(&id) {
+        Ok(via) => Json(json!({"ok": true, "via": via})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
 /// Update every online helper that is older than the published version.
 async fn api_update_all(State(r): State<Shared>, headers: HeaderMap) -> Response {
     if !is_admin(&r, &headers) {
@@ -1915,6 +2139,24 @@ async fn api_update_all(State(r): State<Shared>, headers: HeaderMap) -> Response
         return bad("No version is published for computers yet");
     }
     Json(json!({"ok": true, "updating": r.force_update_all()})).into_response()
+}
+
+#[derive(Deserialize)]
+struct LocateReq {
+    on: bool,
+}
+
+/// Shows (or hides) the "Locate" tray icon on every computer (admin).
+async fn api_locate(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<LocateReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    r.set_locate(req.on);
+    Json(json!({"ok": true, "locate": req.on})).into_response()
 }
 
 async fn api_remove_machine(
@@ -2054,14 +2296,20 @@ async fn api_guest_info(State(r): State<Shared>, Path(token): Path<String>) -> R
 
 // ------------------------------------------------------------------ WebSockets
 
-async fn ws_agent(State(r): State<Shared>, ws: WebSocketUpgrade) -> Response {
+async fn ws_agent(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let public = Some(client_key(&ext, &headers)).filter(|k| k != "unknown");
     // Room for a full-size screenshot (PNG up to `codec::SCREENSHOT_PNG_MAX`, base64).
     ws.max_message_size(24 << 20)
         .max_frame_size(24 << 20)
-        .on_upgrade(move |socket| agent_loop(r, socket))
+        .on_upgrade(move |socket| agent_loop(r, socket, public))
 }
 
-async fn agent_loop(r: Shared, socket: WebSocket) {
+async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
     let (mut sink, mut stream) = socket.split();
     let first = match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
         Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<AgentMsg>(t.as_str()).ok(),
@@ -2082,6 +2330,9 @@ async fn agent_loop(r: Shared, socket: WebSocket) {
         return;
     };
     let enrolling = enroll_token.is_some() && machine_id.is_none();
+    let version_before = machine_id
+        .as_deref()
+        .and_then(|m| r.read_store(|s| s.machines.get(m).map(|m| m.version.clone())));
     let info = HostInfo {
         hostname,
         os,
@@ -2137,11 +2388,16 @@ async fn agent_loop(r: Shared, socket: WebSocket) {
             conn: conn.clone(),
             version: version.clone(),
             stats: None,
+            public: public.clone(),
         },
     ) {
         drop(old); // an older connection of the same machine; it will notice and stop
     }
     log::info!("'{name}' online ({version})");
+    if let Some(before) = version_before {
+        let (r2, machine, v) = (r.clone(), id.clone(), version.clone());
+        tokio::task::spawn_blocking(move || r2.log_update_success(&machine, &before, &v));
+    }
     {
         // Back with the version it was asked to install: the update worked.
         let mut forced = r.forced_updates.lock().unwrap();
@@ -2149,6 +2405,9 @@ async fn agent_loop(r: Shared, socket: WebSocket) {
             forced.remove(&id);
         }
     }
+    let _ = tx.send(AgentMsg::Locate {
+        on: r.read_store(|s| s.locate),
+    });
     if let Some(v) = r.release_version()
         && crate::version::is_newer(&v, &version)
     {
@@ -2169,15 +2428,26 @@ async fn agent_loop(r: Shared, socket: WebSocket) {
             msg = stream.next() => match msg {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<AgentMsg>(t.as_str()) {
                     Ok(AgentMsg::Preview { req, shots }) => r.preview_arrived(&id, req, shots),
-                    Ok(AgentMsg::UpdateFailed { version, error }) => r.update_failed(&id, version, error),
+                    Ok(AgentMsg::UpdateFailed { version, error, log }) => {
+                        let r2 = r.clone();
+                        let (machine, v, e) = (id.clone(), version.clone(), error.clone());
+                        tokio::task::spawn_blocking(move || r2.log_update_failure(&machine, &v, &e, &log));
+                        r.update_failed(&id, version, error);
+                    }
+                    Ok(AgentMsg::Located) => r.located(&id),
                     Ok(AgentMsg::Heartbeat { monitors, stats }) => {
                         if let Some(s) = &stats {
                             r.load.lock().unwrap().entry(id.clone()).or_default().push(now_secs(), s);
                         }
+                        let wake = stats.as_ref().and_then(|s| crate::wake::WakeInfo::from_stats(s, public.clone()));
                         if stats.is_some()
                             && let Some(a) = r.agents.lock().unwrap().get_mut(&id).filter(|a| a.conn == conn)
                         {
                             a.stats = stats;
+                        }
+                        // Saved only when it changed (heartbeats come every 30 s).
+                        if wake.is_some() && r.read_store(|s| s.machines.get(&id).is_some_and(|m| m.wake != wake)) {
+                            r.with_store(|s| if let Some(m) = s.machines.get_mut(&id) { m.wake = wake; });
                         }
                         let changed = r.read_store(|s| s.machines.get(&id).is_some_and(|m| m.monitors != monitors));
                         if changed {
@@ -2482,6 +2752,46 @@ async fn viewer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_logs_are_one_per_computer_and_version_with_safe_names() {
+        let id = update_log_id("0a1b2c3d4e5f6071", "0.1.30");
+        assert_eq!(id, "update-0a1b2c3d4e5f6071-0-1-30");
+        assert!(crate::install_log::valid_id(&id));
+        assert_ne!(id, update_log_id("0a1b2c3d4e5f6071", "0.1.31"));
+        assert_eq!(update_log_id("m1", ""), "update-m1-latest");
+        let odd = update_log_id("../x", "1.0/../../etc");
+        assert!(crate::install_log::valid_id(&odd), "{odd}");
+        assert!(!odd.contains('/') && !odd.contains('.'));
+    }
+
+    #[test]
+    fn located_computers_are_highlighted_while_locate_is_on() {
+        let dir = crate::util::unique_temp_dir("farlink-locate");
+        let cfg = ServerConfig { data_dir: dir.clone(), releases_dir: dir.join("releases"), ..Default::default() };
+        let (r, _) = Relay::new(cfg).unwrap();
+        r.located("m1");
+        assert_eq!(r.located_secs("m1"), None, "off: a click does nothing");
+        r.set_locate(true);
+        assert!(r.locate_on());
+        r.located("m1");
+        assert_eq!(r.located_secs("m1"), Some(0));
+        assert_eq!(r.located_secs("m2"), None);
+        // Its time is up: no longer highlighted, and forgotten.
+        let long_ago = Instant::now() - Duration::from_secs(crate::proto::LOCATE_SHOWN_SECS + 1);
+        r.located.lock().unwrap().insert("m1".into(), long_ago);
+        assert_eq!(r.located_secs("m1"), None);
+        assert!(r.located.lock().unwrap().is_empty());
+        // Switching off forgets every click, and is saved.
+        r.located("m1");
+        r.set_locate(false);
+        assert_eq!(r.located_secs("m1"), None);
+        let saved: Store = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert!(!saved.locate);
+        r.set_locate(true);
+        let saved: Store = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert!(saved.locate, "kept over a restart");
+    }
 
     #[test]
     fn copied_text_only_flows_in_control_sessions() {
