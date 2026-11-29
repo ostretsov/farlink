@@ -7,6 +7,7 @@ use crate::codec::Frame;
 use crate::net::{Api, ConnState, SessionHandle, ShellText, Target, TransferState, decode_preview, demo_preview, parse_link};
 use crate::proto::{InputEvent, MonitorInfo, MouseButton, SessionMsg, monitor_fingerprint};
 use crate::quality::{Codec, ColorDepth, Preset, Quality};
+use crate::grants::{TAG_COLORS, Tag, tag_rgb};
 use crate::server::{MachineSummary, MachineView, Overview};
 use crate::tray::{Tray, TrayEvent, TrayStatus};
 use crate::util::{human_duration, normalize_server_url, now_secs};
@@ -1148,6 +1149,130 @@ struct NotesEdit {
     saved: String,
 }
 
+/// The "Tags" dialog: make, rename, recolour and remove tags. `editing`
+/// = the tag in the form (None = a new one).
+struct TagsEdit {
+    editing: Option<String>,
+    name: String,
+    color: &'static str,
+    /// Opened from a computer's menu: a new tag is put on it too.
+    for_machine: Option<String>,
+    focus: bool,
+    /// "Delete" was clicked once for this tag: the next click removes it.
+    confirm_delete: Option<String>,
+}
+
+impl TagsEdit {
+    fn new(for_machine: Option<String>) -> TagsEdit {
+        TagsEdit { editing: None, name: String::new(), color: TAG_COLORS[6].0, for_machine, focus: true, confirm_delete: None }
+    }
+}
+
+/// A change to the administrator's tags, sent to the relay.
+#[derive(Clone, Debug, PartialEq)]
+enum TagOp {
+    /// Replace a computer's tags.
+    Set { machine: String, tags: Vec<String> },
+    /// A new tag, also put on `put_on` when given.
+    Create { name: String, color: String, put_on: Option<String> },
+    Edit { id: String, name: String, color: String },
+    Delete { id: String },
+}
+
+/// Shows a tag change in the list at once (the relay confirms on the next
+/// refresh). A new tag gets the id `new_id`.
+fn apply_tag_op(o: &mut Overview, op: &TagOp, new_id: &str) {
+    match op {
+        TagOp::Set { machine, tags } => {
+            if let Some(m) = o.machines.iter_mut().find(|m| m.machine.id == *machine) {
+                m.machine.tags = tags.clone();
+            }
+        }
+        TagOp::Create { name, color, put_on } => {
+            o.tags.push(Tag { id: new_id.to_string(), name: name.clone(), color: color.clone() });
+            o.tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if let Some(m) = o.machines.iter_mut().find(|m| Some(&m.machine.id) == put_on.as_ref()) {
+                m.machine.tags.push(new_id.to_string());
+            }
+        }
+        TagOp::Edit { id, name, color } => {
+            if let Some(t) = o.tags.iter_mut().find(|t| t.id == *id) {
+                t.name = name.clone();
+                t.color = color.clone();
+            }
+            o.tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        }
+        TagOp::Delete { id } => {
+            o.tags.retain(|t| t.id != *id);
+            for m in &mut o.machines {
+                m.machine.tags.retain(|t| t != id);
+            }
+        }
+    }
+}
+
+/// Whether a computer has every tag picked in the filter above the list.
+fn matches_tags(m: &MachineView, filter: &HashSet<String>) -> bool {
+    filter.iter().all(|t| m.machine.tags.contains(t))
+}
+
+/// The tags of a computer, in the overview's order (by name).
+fn tags_of<'a>(m: &MachineSummary, tags: &'a [Tag]) -> Vec<&'a Tag> {
+    tags.iter().filter(|t| m.tags.contains(&t.id)).collect()
+}
+
+fn tag_color(t: &Tag) -> Color32 {
+    let [r, g, b] = tag_rgb(&t.color);
+    Color32::from_rgb(r, g, b)
+}
+
+/// Text drawn on a filled tag: dark on light colours (amber), else white.
+fn text_on(c: Color32) -> Color32 {
+    let lum = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    if lum > 150.0 { Color32::from_rgb(20, 20, 24) } else { Color32::WHITE }
+}
+
+/// A tag's colour made lighter, for its name on the dark list.
+fn tag_text(c: Color32) -> Color32 {
+    let l = |v: u8| v + ((255 - v) as f32 * 0.35) as u8;
+    Color32::from_rgb(l(c.r()), l(c.g()), l(c.b()))
+}
+
+/// A tag as a clickable chip: filled when `on`.
+fn tag_button(ui: &mut egui::Ui, t: &Tag, on: bool) -> egui::Response {
+    let c = tag_color(t);
+    let text = RichText::new(&t.name).size(12.0).color(if on { text_on(c) } else { tag_text(c) });
+    ui.add(
+        egui::Button::new(text)
+            .fill(if on { c } else { c.gamma_multiply(0.18) })
+            .stroke(Stroke::new(1.0, c.gamma_multiply(0.8)))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 22.0)),
+    )
+}
+
+/// Paints tag chips in one line from `pos`; the ones that do not fit in
+/// `max_w` become "+N".
+fn paint_tags(p: &egui::Painter, pos: Pos2, tags: &[&Tag], max_w: f32) {
+    let font = FontId::proportional(11.0);
+    let mut x = pos.x;
+    for (i, t) in tags.iter().enumerate() {
+        let c = tag_color(t);
+        let g = p.layout_no_wrap(t.name.clone(), font.clone(), tag_text(c));
+        let w = g.size().x + 12.0;
+        let rest = tags.len() - i - 1;
+        if x + w > pos.x + max_w - if rest > 0 { 30.0 } else { 0.0 } {
+            p.text(Pos2::new(x, pos.y + 8.0), Align2::LEFT_CENTER, format!("+{}", tags.len() - i), font, MUTED);
+            return;
+        }
+        let r = Rect::from_min_size(Pos2::new(x, pos.y), Vec2::new(w, 16.0));
+        p.rect_filled(r, CornerRadius::same(8), c.gamma_multiply(0.22));
+        p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, c.gamma_multiply(0.7)), StrokeKind::Inside);
+        p.galley(Pos2::new(x + 6.0, r.center().y - g.size().y / 2.0), g, tag_text(c));
+        x += w + 5.0;
+    }
+}
+
 struct Renaming {
     machine_id: String,
     text: String,
@@ -1192,6 +1317,12 @@ pub struct ViewerApp {
     job_notes: Option<Job<()>>,
     /// The open "Notes" window (from the list's right-click menu).
     notes_edit: Option<NotesEdit>,
+    /// The open "Tags" dialog.
+    tags_edit: Option<TagsEdit>,
+    /// Tag changes on their way to the relay: what to tell when done.
+    job_tags: Vec<Job<String>>,
+    /// Tags picked above the list: only computers with all of them are shown.
+    tag_filter: HashSet<String>,
     /// "Update" / "Update all" of helpers: what to tell the administrator.
     job_update: Option<Job<String>>,
     /// Switching "Locate" on or off: the new state.
@@ -1253,6 +1384,7 @@ pub fn sample_overview() -> Overview {
             last_seen: now - seen,
             owner: None,
             notes: String::new(),
+            tags: Vec::new(),
         },
         online,
         sessions: 0,
@@ -1367,7 +1499,21 @@ pub fn sample_overview() -> Overview {
         },
         slow_after_pause_fix: None,
         locate: locate_shot,
+        tags: vec![
+            Tag { id: "demo-tag-office".into(), name: "Office".into(), color: "blue".into() },
+            Tag { id: "demo-tag-servers".into(), name: "Servers".into(), color: "red".into() },
+            Tag { id: "demo-tag-wol".into(), name: "WoL".into(), color: "teal".into() },
+        ],
     };
+    for (id, tags) in [
+        ("demo-office", &["demo-tag-office", "demo-tag-wol"][..]),
+        ("demo-srv", &["demo-tag-servers"][..]),
+        ("demo-front", &["demo-tag-office", "demo-tag-wol"][..]),
+    ] {
+        if let Some(m) = o.machines.iter_mut().find(|m| m.machine.id == id) {
+            m.machine.tags = tags.iter().map(|t| t.to_string()).collect();
+        }
+    }
     for (i, mv) in o.machines.iter_mut().enumerate() {
         if let Some(s) = &mv.stats {
             let mem = s.mem_used as f32 * 100.0 / s.mem_total.max(1) as f32;
@@ -1407,6 +1553,9 @@ impl ViewerApp {
             job_rename: None,
             job_notes: None,
             notes_edit: None,
+            tags_edit: None,
+            job_tags: Vec::new(),
+            tag_filter: HashSet::new(),
             job_update: None,
             job_locate: None,
             job_wake: None,
@@ -1452,6 +1601,9 @@ impl ViewerApp {
                 // Hidden switch for checking the rename dialog's look.
                 if std::env::var_os("FARLINK_SHOT_RENAME").is_some() {
                     app.renaming = Some(Renaming { machine_id: "demo-office".into(), text: "Office PC".into(), focus: true });
+                }
+                if std::env::var_os("FARLINK_SHOT_TAGS").is_some() {
+                    app.tags_edit = Some(TagsEdit::new(Some("demo-anna".into())));
                 }
             }
         }
@@ -1609,6 +1761,39 @@ impl ViewerApp {
         self.job_wake = Some(spawn_job(ctx, move || api.wake(&id).map(|via| (name, via))));
     }
 
+    /// Shows a tag change at once and sends it to the relay (sample
+    /// computers: only shown).
+    fn start_tag_op(&mut self, ctx: &egui::Context, op: TagOp) {
+        let api = self.api();
+        let Some(o) = self.overview.as_mut() else { return };
+        if self.demo {
+            apply_tag_op(o, &op, &format!("demo-tag-{}", crate::util::random_token(4)));
+            return;
+        }
+        let Some(api) = api else { return };
+        // A new tag shows once the relay gave it its id (next refresh).
+        let put_on_tags = match &op {
+            TagOp::Create { put_on: Some(id), .. } => o.machines.iter().find(|m| m.machine.id == *id).map(|m| m.machine.tags.clone()),
+            _ => None,
+        };
+        if !matches!(op, TagOp::Create { .. }) {
+            apply_tag_op(o, &op, "");
+        }
+        self.job_tags.push(spawn_job(ctx, move || match op {
+            TagOp::Set { machine, tags } => api.set_machine_tags(&machine, &tags).map(|()| String::new()),
+            TagOp::Create { name, color, put_on } => {
+                let tag = api.create_tag(&name, &color)?;
+                if let (Some(id), Some(mut tags)) = (put_on, put_on_tags) {
+                    tags.push(tag.id);
+                    api.set_machine_tags(&id, &tags)?;
+                }
+                Ok(format!("Tag \"{}\" made", tag.name))
+            }
+            TagOp::Edit { id, name, color } => api.edit_tag(&id, &name, &color).map(|()| "Tag saved".into()),
+            TagOp::Delete { id } => api.delete_tag(&id).map(|()| "Tag removed".into()),
+        }));
+    }
+
     fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
     }
@@ -1743,6 +1928,8 @@ impl ViewerApp {
                         }
                     }
                     self.note_located(&o);
+                    // Tags removed elsewhere leave the filter.
+                    self.tag_filter.retain(|id| o.tags.iter().any(|t| t.id == *id));
                     self.overview = Some(o);
                     self.overview_err = None;
                 }
@@ -1788,6 +1975,24 @@ impl ViewerApp {
                 Ok(()) => self.toast("Notes saved"),
                 Err(e) => self.toast(format!("Saving notes failed: {e}")),
             }
+            self.refresh(ctx);
+        }
+        let mut tag_done = Vec::new();
+        self.job_tags.retain(|j| match j.lock().unwrap().take() {
+            Some(r) => {
+                tag_done.push(r);
+                false
+            }
+            None => true,
+        });
+        for r in &tag_done {
+            match r {
+                Ok(text) if !text.is_empty() => self.toast(text.clone()),
+                Ok(_) => {}
+                Err(e) => self.toast(format!("Changing tags failed: {e}")),
+            }
+        }
+        if !tag_done.is_empty() {
             self.refresh(ctx);
         }
         if let Some(r) = take_job(&mut self.job_update) {
@@ -2052,10 +2257,42 @@ impl ViewerApp {
                     return;
                 };
                 let q = self.search.to_lowercase();
+                let is_admin = ov.role == "admin";
+                // Tag filter: click tags to show only computers with all of them.
+                let mut open_tags = false;
+                if is_admin {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for t in &ov.tags {
+                            let on = self.tag_filter.contains(&t.id);
+                            let n = ov.machines.iter().filter(|m| m.machine.tags.contains(&t.id)).count();
+                            let hint = format!("{n} computer{} · click to show only computers with this tag{}", if n == 1 { "" } else { "s" }, if self.tag_filter.is_empty() { "" } else { " (and the other picked ones)" });
+                            if tag_button(ui, t, on).on_hover_text(hint).clicked() && !self.tag_filter.remove(&t.id) {
+                                self.tag_filter.insert(t.id.clone());
+                            }
+                        }
+                        if !self.tag_filter.is_empty() && ui.add(egui::Link::new(RichText::new("Clear").size(12.0).color(MUTED))).clicked() {
+                            self.tag_filter.clear();
+                        }
+                        let text = if ov.tags.is_empty() { "+ Tags" } else { "Edit tags" };
+                        open_tags = ui
+                            .add(egui::Link::new(RichText::new(text).size(12.0).color(MUTED)))
+                            .on_hover_text("Make tags with your own names and colours, then put them on computers from their right-click menu")
+                            .clicked();
+                    });
+                    ui.add_space(2.0);
+                }
+                let tag_filter = &self.tag_filter;
+                let shown = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).count();
                 let online = ov.machines.iter().filter(|m| m.online).count();
                 let mut locate_to = None;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{online} ONLINE OF {}", ov.machines.len())).size(11.0).color(MUTED));
+                    let count = if shown == ov.machines.len() {
+                        format!("{online} ONLINE OF {}", ov.machines.len())
+                    } else {
+                        format!("{shown} SHOWN · {online} ONLINE OF {}", ov.machines.len())
+                    };
+                    ui.label(RichText::new(count).size(11.0).color(MUTED));
                     if ov.role == "admin" {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut on = ov.locate;
@@ -2086,17 +2323,19 @@ impl ViewerApp {
                 let mut rename_start: Option<(String, String)> = None;
                 let mut notes_start: Option<NotesEdit> = None;
                 let mut mute_toggle: Option<String> = None;
+                let mut tag_op: Option<TagOp> = None;
+                let mut new_tag_for: Option<String> = None;
                 let mut wake: Option<(String, String)> = None;
                 let can_rename = ov.role == "admin";
                 let scroll_to = self.scroll_to.take();
                 let mut any_located = false;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for m in ov.machines.iter().filter(|m| matches_search(m, &q)) {
+                    for m in ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)) {
                         let selected = self.selected.as_deref() == Some(m.machine.id.as_str());
                         let in_session = self.sessions.iter().any(|s| s.machine_id.as_deref() == Some(m.machine.id.as_str()));
                         let located = self.is_located(&m.machine.id);
                         any_located |= located;
-                        let mut resp = machine_row(ui, m, selected, in_session, located, ov.now);
+                        let mut resp = machine_row(ui, m, &tags_of(&m.machine, &ov.tags), selected, in_session, located, ov.now);
                         if scroll_to.as_deref() == Some(m.machine.id.as_str()) {
                             resp.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -2144,8 +2383,31 @@ impl ViewerApp {
                                     });
                                     ui.close();
                                 }
+                                ui.menu_button("Tags", |ui| {
+                                    for t in &ov.tags {
+                                        let mut on = m.machine.tags.contains(&t.id);
+                                        let text = RichText::new(&t.name).color(tag_text(tag_color(t)));
+                                        if ui.checkbox(&mut on, text).changed() {
+                                            let mut tags: Vec<String> = m.machine.tags.iter().filter(|x| **x != t.id).cloned().collect();
+                                            if on {
+                                                tags.push(t.id.clone());
+                                            }
+                                            tag_op = Some(TagOp::Set { machine: m.machine.id.clone(), tags });
+                                        }
+                                    }
+                                    if !ov.tags.is_empty() {
+                                        ui.separator();
+                                    }
+                                    if ui.button("New tag...").clicked() {
+                                        new_tag_for = Some(m.machine.id.clone());
+                                        ui.close();
+                                    }
+                                });
                             }
                         });
+                    }
+                    if !ov.machines.is_empty() && shown == 0 {
+                        ui.label(RichText::new("No computer matches the search and the picked tags.").color(MUTED));
                     }
                     if ov.machines.is_empty() {
                         ui.label(
@@ -2162,6 +2424,9 @@ impl ViewerApp {
                 }
                 if notes_start.is_some() {
                     self.notes_edit = notes_start;
+                }
+                if open_tags || new_tag_for.is_some() {
+                    self.tags_edit = Some(TagsEdit::new(new_tag_for));
                 }
                 if let Some(id) = mute_toggle {
                     // Open connections follow on their next frame.
@@ -2184,6 +2449,9 @@ impl ViewerApp {
                 }
                 if let Some(on) = locate_to {
                     self.start_locate(ui.ctx(), on);
+                }
+                if let Some(op) = tag_op {
+                    self.start_tag_op(ui.ctx(), op);
                 }
                 if any_located {
                     // The highlight pulses, and goes when its time is up.
@@ -2294,6 +2562,126 @@ impl ViewerApp {
             }
         } else if cancel {
             self.renaming = None;
+        }
+    }
+
+    /// The "Tags" dialog: the tags with Edit / Delete, and a form that
+    /// makes a new one or changes the one being edited (name + colour).
+    fn tags_window(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.tags_edit.as_mut() else { return };
+        let Some(ov) = self.overview.as_ref() else { return };
+        let machine_name = e.for_machine.as_ref().and_then(|id| ov.machines.iter().find(|m| m.machine.id == *id)).map(|m| m.machine.name.clone());
+        let mut op: Option<TagOp> = None;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("farlink-tags")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new("Tags").size(17.0).strong());
+            ui.label(
+                RichText::new("Put tags on computers from their right-click menu; click tags above the list to show only those computers. Only administrators see them.")
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for t in &ov.tags {
+                    ui.horizontal(|ui| {
+                        tag_button(ui, t, true);
+                        let n = ov.machines.iter().filter(|m| m.machine.tags.contains(&t.id)).count();
+                        ui.label(RichText::new(format!("{n} computer{}", if n == 1 { "" } else { "s" })).size(12.0).color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let sure = e.confirm_delete.as_deref() == Some(t.id.as_str());
+                            let del = RichText::new(if sure { "Really delete" } else { "Delete" }).color(DANGER);
+                            if ui.button(del).on_hover_text("Takes the tag off every computer").clicked() {
+                                if sure {
+                                    op = Some(TagOp::Delete { id: t.id.clone() });
+                                    if e.editing.as_deref() == Some(t.id.as_str()) {
+                                        *e = TagsEdit::new(None);
+                                    }
+                                } else {
+                                    e.confirm_delete = Some(t.id.clone());
+                                }
+                            }
+                            if ui.button("Edit").clicked() {
+                                e.editing = Some(t.id.clone());
+                                e.name = t.name.clone();
+                                e.color = TAG_COLORS.iter().find(|(n, _)| *n == t.color).map_or(TAG_COLORS[0].0, |(n, _)| n);
+                                e.focus = true;
+                                e.confirm_delete = None;
+                            }
+                        });
+                    });
+                }
+                if ov.tags.is_empty() {
+                    ui.label(RichText::new("No tags yet.").color(MUTED));
+                }
+            });
+            ui.separator();
+            let editing = e.editing.as_ref().and_then(|id| ov.tags.iter().find(|t| t.id == *id));
+            let title = match (editing, &machine_name) {
+                (Some(t), _) => format!("Change \"{}\"", t.name),
+                (None, Some(m)) => format!("New tag for {m}"),
+                (None, None) => "New tag".into(),
+            };
+            ui.label(RichText::new(title).strong());
+            let edit = ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("Name, e.g. WoL").char_limit(crate::grants::MAX_TAG_NAME).desired_width(f32::INFINITY));
+            if e.focus {
+                edit.request_focus();
+                e.focus = false;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (name, [r, g, b]) in TAG_COLORS {
+                    let c = Color32::from_rgb(r, g, b);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                    ui.painter().circle_filled(rect.center(), 10.0, c);
+                    if e.color == name {
+                        ui.painter().circle_stroke(rect.center(), 11.5, Stroke::new(2.0, TEXT));
+                    } else if resp.hovered() {
+                        ui.painter().circle_stroke(rect.center(), 11.5, Stroke::new(1.0, MUTED));
+                    }
+                    if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        e.color = name;
+                    }
+                }
+            });
+            let name = e.name.trim().to_string();
+            let lower = name.to_lowercase();
+            let taken = ov.tags.iter().any(|t| Some(&t.id) != e.editing.as_ref() && t.name.to_lowercase() == lower);
+            if taken {
+                ui.label(RichText::new("There is a tag with that name already.").color(DANGER).size(12.0));
+            }
+            let valid = !name.is_empty() && !taken;
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label = if editing.is_some() { "Save" } else { "Add tag" };
+                let b = egui::Button::new(RichText::new(label).strong().color(Color32::from_rgb(6, 32, 25))).fill(ACCENT);
+                if (ui.add_enabled(valid, b).clicked() || (enter && valid)) && op.is_none() {
+                    op = Some(match editing {
+                        Some(t) => TagOp::Edit { id: t.id.clone(), name: name.clone(), color: e.color.to_string() },
+                        None => TagOp::Create { name: name.clone(), color: e.color.to_string(), put_on: e.for_machine.take() },
+                    });
+                    let color = e.color;
+                    *e = TagsEdit::new(None);
+                    e.color = color;
+                }
+                if editing.is_some() && ui.button("Cancel").clicked() {
+                    *e = TagsEdit::new(None);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if let Some(op) = op {
+            self.start_tag_op(ctx, op);
+        }
+        if close {
+            self.tags_edit = None;
         }
     }
 
@@ -3811,6 +4199,7 @@ impl eframe::App for ViewerApp {
         self.central(ui);
         self.rename_dialog(&ctx);
         self.notes_window(&ctx);
+        self.tags_window(&ctx);
         self.monitor_windows(&ctx);
         self.screenshot_step(&ctx);
     }
@@ -4040,12 +4429,13 @@ fn update_located(until: &mut HashMap<String, Instant>, o: &Overview, now: Insta
     new
 }
 
-fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: bool, located: bool, now: u64) -> egui::Response {
+fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool, in_session: bool, located: bool, now: u64) -> egui::Response {
     let stats = m.stats.as_ref().filter(|_| m.online);
     let notes = m.machine.notes.lines().map(str::trim).find(|l| !l.is_empty());
     let who = stats.and_then(crate::sysstat::user_line);
     let extra = stats.map_or(0, |s| 1 + usize::from(!s.disks.is_empty())) + usize::from(notes.is_some()) + usize::from(who.is_some());
-    let height = 54.0 + 17.0 * extra as f32;
+    let tag_line = if tags.is_empty() { 0.0 } else { 21.0 };
+    let height = 54.0 + 17.0 * extra as f32 + tag_line;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let p = ui.painter();
     let fill = if selected {
@@ -4099,6 +4489,10 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: b
     };
     one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, rect.max.x - x - 10.0);
     let mut y = rect.min.y + 54.0;
+    if !tags.is_empty() {
+        paint_tags(p, Pos2::new(x, y - 2.0), tags, rect.max.x - x - 10.0);
+        y += tag_line;
+    }
     if let Some(w) = &who {
         one_line(p, Pos2::new(x, y), w, 12.0, MUTED, rect.max.x - x - 10.0);
         y += 17.0;
@@ -5171,6 +5565,57 @@ mod tests {
         let o = sample_overview();
         assert!(o.machines.iter().any(|m| m.machine.monitors.len() == 2));
         assert!(o.machines.iter().any(|m| !m.online));
+    }
+
+    #[test]
+    fn sample_tags_exist_and_are_sorted() {
+        let o = sample_overview();
+        for m in &o.machines {
+            assert!(m.machine.tags.iter().all(|id| o.tags.iter().any(|t| t.id == *id)), "{} has an unknown tag", m.machine.name);
+            assert_eq!(tags_of(&m.machine, &o.tags).len(), m.machine.tags.len());
+        }
+        let names: Vec<_> = o.tags.iter().map(|t| t.name.to_lowercase()).collect();
+        assert!(names.is_sorted());
+        assert!(o.tags.iter().all(|t| TAG_COLORS.iter().any(|(n, _)| *n == t.color)));
+    }
+
+    #[test]
+    fn the_tag_filter_shows_computers_with_every_picked_tag() {
+        let o = sample_overview();
+        let shown = |filter: &[&str]| -> Vec<String> {
+            let f: HashSet<String> = filter.iter().map(|t| t.to_string()).collect();
+            o.machines.iter().filter(|m| matches_tags(m, &f)).map(|m| m.machine.id.clone()).collect()
+        };
+        assert_eq!(shown(&[]).len(), o.machines.len(), "nothing picked: all");
+        assert_eq!(shown(&["demo-tag-wol"]), ["demo-office", "demo-front"]);
+        assert_eq!(shown(&["demo-tag-wol", "demo-tag-office"]), ["demo-office", "demo-front"]);
+        assert_eq!(shown(&["demo-tag-wol", "demo-tag-servers"]), Vec::<String>::new(), "all picked tags, not any");
+    }
+
+    #[test]
+    fn tag_changes_show_in_the_list_at_once() {
+        let mut o = sample_overview();
+        let tags = |o: &Overview, id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().machine.tags.clone();
+        apply_tag_op(&mut o, &TagOp::Set { machine: "demo-anna".into(), tags: vec!["demo-tag-wol".into()] }, "");
+        assert_eq!(tags(&o, "demo-anna"), ["demo-tag-wol"]);
+        let op = TagOp::Create { name: "Accounting".into(), color: "amber".into(), put_on: Some("demo-anna".into()) };
+        apply_tag_op(&mut o, &op, "new");
+        assert_eq!(o.tags[0].name, "Accounting", "kept sorted");
+        assert_eq!(tags(&o, "demo-anna"), ["demo-tag-wol", "new"]);
+        apply_tag_op(&mut o, &TagOp::Edit { id: "new".into(), name: "Zebra".into(), color: "pink".into() }, "");
+        assert_eq!((o.tags.last().unwrap().name.as_str(), o.tags.last().unwrap().color.as_str()), ("Zebra", "pink"));
+        apply_tag_op(&mut o, &TagOp::Delete { id: "demo-tag-wol".into() }, "");
+        assert!(o.tags.iter().all(|t| t.id != "demo-tag-wol"));
+        assert!(o.machines.iter().all(|m| !m.machine.tags.contains(&"demo-tag-wol".to_string())), "gone from every computer");
+        assert_eq!(tags(&o, "demo-anna"), ["new"]);
+    }
+
+    #[test]
+    fn tag_text_stays_readable() {
+        let amber = tag_color(&Tag { id: String::new(), name: String::new(), color: "amber".into() });
+        let blue = tag_color(&Tag { id: String::new(), name: String::new(), color: "indigo".into() });
+        assert_eq!(text_on(amber), Color32::from_rgb(20, 20, 24), "dark on amber");
+        assert_eq!(text_on(blue), Color32::WHITE);
     }
 
     #[test]

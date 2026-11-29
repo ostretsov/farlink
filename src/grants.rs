@@ -40,10 +40,48 @@ pub struct Machine {
     /// Wake-on-LAN needs once it sleeps (helpers from 0.1.30 on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<crate::wake::WakeInfo>,
+    /// Ids of the administrator's tags on this computer ([`Store::tags`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// Longest notes text for one computer, in characters.
 pub const MAX_NOTES: usize = 4000;
+
+/// A label the administrator puts on computers ("Office", "Servers"...),
+/// shown in the lists and used to filter them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tag {
+    pub id: String,
+    pub name: String,
+    /// One of the names in [`TAG_COLORS`].
+    pub color: String,
+}
+
+/// The colours a tag can have: name and RGB. The web admin has the same
+/// list (`TAG_COLORS` in `web/admin.js`): keep them in step.
+pub const TAG_COLORS: [(&str, [u8; 3]); 10] = [
+    ("grey", [139, 141, 152]),
+    ("red", [229, 72, 77]),
+    ("orange", [247, 107, 21]),
+    ("amber", [255, 197, 61]),
+    ("green", [48, 164, 108]),
+    ("teal", [18, 165, 148]),
+    ("blue", [0, 144, 255]),
+    ("indigo", [62, 99, 221]),
+    ("purple", [142, 78, 198]),
+    ("pink", [214, 64, 159]),
+];
+
+/// RGB of a tag colour; unknown names (a newer server's) are grey.
+pub fn tag_rgb(color: &str) -> [u8; 3] {
+    TAG_COLORS.iter().find(|(n, _)| *n == color).map_or(TAG_COLORS[0].1, |(_, c)| *c)
+}
+
+/// Longest tag name, in characters.
+pub const MAX_TAG_NAME: usize = 30;
+/// Most tags the administrator can make.
+pub const MAX_TAGS: usize = 100;
 
 /// A person with access to their own computers only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +184,9 @@ pub struct Store {
     /// highlights that computer in the list.
     #[serde(default)]
     pub locate: bool,
+    /// tag id -> tag
+    #[serde(default)]
+    pub tags: BTreeMap<String, Tag>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +324,7 @@ impl Store {
                 owner,
                 notes: String::new(),
                 wake: None,
+                tags: Vec::new(),
             },
         );
         Ok((id, secret, name))
@@ -523,6 +565,79 @@ impl Store {
         Ok(())
     }
 
+    /// Every tag, sorted by name.
+    pub fn sorted_tags(&self) -> Vec<Tag> {
+        let mut t: Vec<Tag> = self.tags.values().cloned().collect();
+        t.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        t
+    }
+
+    /// The trimmed name and colour of a tag, if both are allowed and no
+    /// other tag (`except`) has that name already.
+    fn check_tag(&self, name: &str, color: &str, except: Option<&str>) -> Result<String, StoreError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > MAX_TAG_NAME || name.chars().any(char::is_control) {
+            return Err(StoreError::InvalidRequest(format!("a tag name must be 1-{MAX_TAG_NAME} characters")));
+        }
+        if !TAG_COLORS.iter().any(|(n, _)| *n == color) {
+            return Err(StoreError::InvalidRequest("unknown tag colour".into()));
+        }
+        let lower = name.to_lowercase();
+        if self.tags.values().any(|t| Some(t.id.as_str()) != except && t.name.to_lowercase() == lower) {
+            return Err(StoreError::InvalidRequest(format!("there is a tag \"{name}\" already")));
+        }
+        Ok(name.to_string())
+    }
+
+    /// Make a new tag (on no computer yet).
+    pub fn create_tag(&mut self, name: &str, color: &str) -> Result<Tag, StoreError> {
+        let name = self.check_tag(name, color, None)?;
+        if self.tags.len() >= MAX_TAGS {
+            return Err(StoreError::InvalidRequest(format!("there can be at most {MAX_TAGS} tags")));
+        }
+        let tag = Tag { id: random_token(6), name, color: color.to_string() };
+        self.tags.insert(tag.id.clone(), tag.clone());
+        Ok(tag)
+    }
+
+    /// Rename a tag or change its colour.
+    pub fn edit_tag(&mut self, id: &str, name: &str, color: &str) -> Result<(), StoreError> {
+        if !self.tags.contains_key(id) {
+            return Err(StoreError::InvalidRequest("that tag was removed".into()));
+        }
+        let name = self.check_tag(name, color, Some(id))?;
+        let t = self.tags.get_mut(id).unwrap();
+        t.name = name;
+        t.color = color.to_string();
+        Ok(())
+    }
+
+    /// Remove a tag, and take it off every computer.
+    pub fn delete_tag(&mut self, id: &str) -> Result<(), StoreError> {
+        if self.tags.remove(id).is_none() {
+            return Err(StoreError::InvalidRequest("that tag was removed".into()));
+        }
+        for m in self.machines.values_mut() {
+            m.tags.retain(|t| t != id);
+        }
+        Ok(())
+    }
+
+    /// Replace the tags of a computer (each listed once, all must exist).
+    pub fn set_machine_tags(&mut self, id: &str, tags: &[String]) -> Result<(), StoreError> {
+        if let Some(t) = tags.iter().find(|t| !self.tags.contains_key(*t)) {
+            return Err(StoreError::InvalidRequest(format!("unknown tag {t}")));
+        }
+        let m = self.machines.get_mut(id).ok_or(StoreError::UnknownMachine)?;
+        m.tags.clear();
+        for t in tags {
+            if !m.tags.contains(t) {
+                m.tags.push(t.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Remove a machine and withdraw all its links. Returns withdrawn tokens.
     pub fn remove_machine(&mut self, id: &str) -> Result<Vec<String>, StoreError> {
         self.machines.remove(id).ok_or(StoreError::UnknownMachine)?;
@@ -634,6 +749,33 @@ mod tests {
             "changing password signs everyone out"
         );
         assert!(s.login("new", 0).is_some());
+    }
+
+    #[test]
+    fn tags_are_made_put_on_computers_and_removed_everywhere() {
+        let mut s = Store::new("pw", 0);
+        let tok = s.enroll_token.clone();
+        let (pc, _, _) = s.register(Some(&tok), None, None, info("pc"), 0).unwrap();
+        let office = s.create_tag("  Office ", "blue").unwrap();
+        assert_eq!(office.name, "Office");
+        assert!(s.create_tag("office", "red").is_err(), "names are unique, any case");
+        assert!(s.create_tag("x", "beige").is_err(), "only the palette");
+        assert!(s.create_tag("", "red").is_err());
+        assert!(s.create_tag(&"x".repeat(MAX_TAG_NAME + 1), "red").is_err());
+        let servers = s.create_tag("Servers", "red").unwrap();
+        assert_eq!(s.sorted_tags().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Office", "Servers"]);
+        s.set_machine_tags(&pc, &[servers.id.clone(), office.id.clone(), servers.id.clone()]).unwrap();
+        assert_eq!(s.machines[&pc].tags, [servers.id.clone(), office.id.clone()], "each once");
+        assert!(s.set_machine_tags(&pc, &["nope".into()]).is_err());
+        assert!(s.set_machine_tags("nope", &[]).is_err());
+        assert!(s.edit_tag(&office.id, "Servers", "blue").is_err(), "taken by the other tag");
+        s.edit_tag(&office.id, "Front office", "green").unwrap();
+        assert_eq!(s.tags[&office.id].color, "green");
+        s.edit_tag(&office.id, "front OFFICE", "green").unwrap();
+        s.delete_tag(&servers.id).unwrap();
+        assert_eq!(s.machines[&pc].tags, [office.id.clone()]);
+        assert!(s.delete_tag(&servers.id).is_err());
+        assert_eq!(tag_rgb("from-a-newer-server"), TAG_COLORS[0].1);
     }
 
     #[test]

@@ -39,6 +39,7 @@
 
   <div class="card">
     <h2><span id="mtitle">Computers</span> <small id="mcount"></small><span class="spacer"></span><button id="updAll" class="small hidden" onclick="updateAll()"></button> <label id="locateBox" class="locate-switch admin-only hidden" title="Show a Locate icon in the tray of every Windows computer. When someone clicks it, their computer is highlighted here for 30 seconds, so you can find the one they are using."><input type="checkbox" id="locate" onchange="setLocate(this.checked)"> Locate</label> <input id="filter" placeholder="Search" oninput="render()"></h2>
+    <div id="tagbar" class="tagbar hidden"></div>
     <table><thead><tr><th>Name</th><th>System</th><th>Load and disks</th><th class="admin-only">Belongs to</th><th>Version</th><th></th></tr></thead><tbody id="machines"></tbody></table>
   </div>
 
@@ -71,6 +72,20 @@
     <p class="muted">Only administrators see them; the Farlink app shows the same notes.</p>
     <textarea id="nText" rows="7" maxlength="4000" placeholder="Where it is, who uses it, anything to remember…"></textarea>
     <div class="row" style="margin-top:20px"><button class="primary">Save</button><button type="button" onclick="notesDlg.close()">Cancel</button></div>
+  </form>
+</dialog>
+
+<dialog id="tagsDlg">
+  <form method="dialog" onsubmit="saveTag(event)">
+    <h2 style="margin-top:0" id="tTitle">Tags</h2>
+    <p class="muted">Click tags above the list to show only those computers. Only administrators see them; the Farlink app shows the same tags.</p>
+    <div id="tList" class="taglist"></div>
+    <h3 id="tFormTitle">New tag</h3>
+    <input id="tName" maxlength="30" placeholder="Name, e.g. WoL">
+    <div id="tColors" class="swatches"></div>
+    <div class="row" style="margin-top:20px"><button class="primary" id="tSave">Add tag</button>
+      <button type="button" id="tCancel" class="hidden" onclick="cancelTagEdit()">Cancel</button>
+      <span class="spacer"></span><button type="button" onclick="tagsDlg.close()">Close</button></div>
   </form>
 </dialog>
 

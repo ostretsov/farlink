@@ -9,6 +9,12 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const WAKE_HINT = 'Sends a Wake-on-LAN signal through another Farlink computer that is on in the same network. '
   + 'Works when Wake-on-LAN is switched on in the BIOS and the network card settings, over a cable (rarely over Wi-Fi)';
 
+// Tag colours: the same list as `TAG_COLORS` in grants.rs (keep them in step).
+const TAG_COLORS = { grey: '#8b8d98', red: '#e5484d', orange: '#f76b15', amber: '#ffc53d', green: '#30a46c', teal: '#12a594',
+  blue: '#0090ff', indigo: '#3e63dd', purple: '#8e4ec6', pink: '#d6409f' };
+// Tags picked above the list: only computers with all of them are shown (this page only).
+const tagFilter = new Set();
+
 async function api(method, path, body) {
   const r = await fetch(path, {
     method,
@@ -80,12 +86,23 @@ function render() {
   $('installAge').textContent = made ? 'made ' + ago(data.now - made) : '';
   $('installAge').title = made ? new Date(made * 1000).toLocaleString() : '';
   const q = $('filter').value.toLowerCase();
-  const ms = data.machines.filter((m) => !q || (m.name + m.hostname + m.os + (m.owner_name || '') + (m.notes || '') + whoLines(m).join(' ')).toLowerCase().includes(q));
+  const tags = data.tags || [];
+  for (const id of [...tagFilter]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
+  const tagNames = (m) => tagsOf(m).map((t) => t.name).join(' ');
+  const ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.owner_name || '') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
+    && [...tagFilter].every((id) => (m.tags || []).includes(id)));
+  $('tagbar').classList.toggle('hidden', !admin);
+  $('tagbar').innerHTML = tags.map((t) => {
+    const n = data.machines.filter((m) => (m.tags || []).includes(t.id)).length;
+    return `<button class="pctag ${tagFilter.has(t.id) ? 'on' : ''}" style="--c:${tagColor(t)}" onclick="toggleTagFilter('${t.id}')"
+      title="${n} computer${n === 1 ? '' : 's'} · click to show only computers with this tag">${esc(t.name)}</button>`;
+  }).join('') + (tagFilter.size ? '<button class="linkish" onclick="tagFilter.clear(); render()">Clear</button>' : '')
+    + `<button class="linkish" onclick="openTags(null)" title="Make tags with your own names and colours, then put them on computers from their ⋯ menu">${tags.length ? 'Edit tags' : '+ Tags'}</button>`;
   const outdated = data.machines.filter((m) => m.online && !m.up_to_date && !m.updating).length;
   $('updAll').classList.toggle('hidden', !admin || !outdated);
   $('updAll').textContent = 'Update ' + outdated + ' out of date';
   $('updAll').title = 'Install ' + (data.release_version || '') + ' on every connected computer with an older helper';
-  $('mcount').textContent = data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
+  $('mcount').textContent = (ms.length < data.machines.length ? ms.length + ' shown · ' : '') + data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
   if (document.activeElement !== $('locate')) $('locate').checked = !!data.locate;
   $('locateBox').classList.toggle('on', !!data.locate);
   $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
@@ -94,6 +111,7 @@ function render() {
       ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
       ${!m.online && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
       <div class="muted">${m.online ? '' : (m.asleep ? 'asleep · seen ' : 'seen ') + ago(data.now - m.last_seen) + ' · '}${esc(m.hostname)}</div>
+      ${tagsOf(m).length ? `<div class="pctags">${tagsOf(m).map((t) => `<span class="pctag" style="--c:${tagColor(t)}">${esc(t.name)}</span>`).join('')}</div>` : ''}
       ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
       ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
     <td>${esc(m.os)}</td><td>${loadCell(m)}</td>
@@ -104,7 +122,7 @@ function render() {
       <a class="btn small primary" href="/view/${m.id}" target="_blank" ${m.online ? '' : 'style="opacity:.5"'}>Control</a>
       <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank">View</a>
       ${admin ? `<button class="small more" title="More" onclick="rowMenu(event, '${m.id}')">⋯</button>` : ''}</div></td></tr>`).join('')
-    || `<tr><td colspan="6" class="muted">${admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
+    || `<tr><td colspan="6" class="muted">${data.machines.length ? 'No computer matches the search and the picked tags.' : admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
 
   if (!admin) return;
 
@@ -359,6 +377,83 @@ async function saveNotes(e) {
     $('notesDlg').close(); toast('Notes saved'); refresh();
   } catch (err) { toast(err.message); }
 }
+// Tags (administrator only): `data.tags` sorted by name, `m.tags` = ids.
+function tagColor(t) { return TAG_COLORS[t.color] || TAG_COLORS.grey; }
+function tagsOf(m) { return (data.tags || []).filter((t) => (m.tags || []).includes(t.id)); }
+function toggleTagFilter(id) { if (!tagFilter.delete(id)) tagFilter.add(id); render(); }
+// The Tags dialog: for one computer (`tagsMachine`, ticks put tags on it) or
+// just to manage them; the form below makes a new tag or changes `tagEditing`.
+let tagsMachine = null, tagEditing = null, tagColorPick = 'blue', tagConfirm = null;
+function openTags(machine) {
+  closeMenu();
+  tagsMachine = machine; tagEditing = null; tagConfirm = null;
+  $('tName').value = '';
+  renderTags();
+  if (!$('tagsDlg').open) $('tagsDlg').showModal();
+  $('tName').focus();
+}
+function renderTags() {
+  const m = tagsMachine && data.machines.find((x) => x.id === tagsMachine);
+  $('tTitle').textContent = m ? 'Tags of ' + m.name : 'Tags';
+  const tags = data.tags || [];
+  $('tList').innerHTML = tags.map((t) => {
+    const n = data.machines.filter((x) => (x.tags || []).includes(t.id)).length;
+    return `<div class="tagrow">
+      ${m ? `<input type="checkbox" ${(m.tags || []).includes(t.id) ? 'checked' : ''} onchange="toggleMachineTag('${t.id}', this.checked)">` : ''}
+      <span class="pctag on" style="--c:${tagColor(t)}">${esc(t.name)}</span><span class="muted">${n} computer${n === 1 ? '' : 's'}</span>
+      <span class="spacer"></span>
+      <button type="button" class="small" onclick="editTag('${t.id}')">Edit</button>
+      <button type="button" class="small danger" title="Takes the tag off every computer" onclick="deleteTag('${t.id}')">${tagConfirm === t.id ? 'Really delete' : 'Delete'}</button></div>`;
+  }).join('') || '<p class="muted">No tags yet.</p>';
+  const editing = tags.find((t) => t.id === tagEditing);
+  $('tFormTitle').textContent = editing ? 'Change “' + editing.name + '”' : m ? 'New tag for ' + m.name : 'New tag';
+  $('tSave').textContent = editing ? 'Save' : 'Add tag';
+  $('tCancel').classList.toggle('hidden', !editing);
+  $('tColors').innerHTML = Object.entries(TAG_COLORS).map(([name, c]) =>
+    `<button type="button" class="swatch ${tagColorPick === name ? 'on' : ''}" style="background:${c}" title="${name}" onclick="tagColorPick='${name}'; renderTags()"></button>`).join('');
+}
+function editTag(id) {
+  const t = data.tags.find((x) => x.id === id);
+  tagEditing = id; tagConfirm = null; tagColorPick = TAG_COLORS[t.color] ? t.color : 'grey';
+  $('tName').value = t.name; renderTags(); $('tName').focus();
+}
+function cancelTagEdit() { tagEditing = null; $('tName').value = ''; renderTags(); }
+async function saveTag(e) {
+  e.preventDefault();
+  const name = $('tName').value.trim();
+  if (!name) return;
+  try {
+    if (tagEditing) {
+      await api('POST', '/api/tags/' + tagEditing, { name, color: tagColorPick });
+      toast('Tag saved');
+    } else {
+      const tag = await api('POST', '/api/tags', { name, color: tagColorPick });
+      const m = tagsMachine && data.machines.find((x) => x.id === tagsMachine);
+      if (m) await api('POST', '/api/machines/' + m.id + '/tags', { tags: (m.tags || []).concat(tag.id) });
+      toast('Tag “' + tag.name + '” made');
+    }
+    tagEditing = null; $('tName').value = '';
+    await refresh(); renderTags();
+  } catch (err) { toast(err.message); }
+}
+async function deleteTag(id) {
+  if (tagConfirm !== id) { tagConfirm = id; renderTags(); return; }
+  try {
+    await api('DELETE', '/api/tags/' + id);
+    if (tagEditing === id) cancelTagEdit();
+    tagConfirm = null; toast('Tag removed');
+    await refresh(); renderTags();
+  } catch (err) { toast(err.message); }
+}
+async function toggleMachineTag(id, on) {
+  const m = data.machines.find((x) => x.id === tagsMachine);
+  if (!m) return;
+  const tags = (m.tags || []).filter((t) => t !== id).concat(on ? [id] : []);
+  try {
+    await api('POST', '/api/machines/' + m.id + '/tags', { tags });
+    m.tags = tags; render(); renderTags();
+  } catch (err) { toast(err.message); refresh(); }
+}
 // "⋯" / right-click menu on a computer row (administrator only).
 function closeMenu() { document.querySelectorAll('.ctxmenu').forEach((el) => el.remove()); }
 function rowMenu(ev, id) {
@@ -371,6 +466,7 @@ function rowMenu(ev, id) {
     ['Temporary link…', () => openGrant(id)],
     ['Rename…', () => rename(id)],
     ['Notes…', () => openNotes(id)],
+    ['Tags…', () => openTags(id)],
     ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],
   ];

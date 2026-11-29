@@ -772,6 +772,76 @@ async fn only_the_admin_renames_and_everyone_sees_the_new_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tags_are_the_admins_and_follow_the_computers() {
+    let s = start_server().await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna_token = created["install_url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let (_agent, pc, _) = fake_host_with(&s, &anna_token, "ANNA-PC").await;
+
+    // The administrator makes tags and puts two on the computer.
+    let api = s.api();
+    let id = pc.clone();
+    let (wol, office, dup, bad_color) = blocking(move || {
+        let wol = api.create_tag("WoL", "teal").unwrap();
+        let office = api.create_tag("Office", "blue").unwrap();
+        api.set_machine_tags(&id, &[wol.id.clone(), office.id.clone()]).unwrap();
+        (wol, office, api.create_tag("wol", "red").is_err(), api.create_tag("x", "beige").is_err())
+    })
+    .await;
+    assert!(dup && bad_color, "unique names, palette colours only");
+    let o = s.overview().await;
+    assert_eq!(o.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Office", "WoL"], "sorted by name");
+    assert_eq!(o.machines[0].machine.tags, [wol.id.clone(), office.id.clone()]);
+
+    // Anna sees her computer, but neither the tags nor any way to change them.
+    let url = s.url.clone();
+    let anna = blocking(move || farlink::net::Api::login(&url, "anna", "anna-pass-1").unwrap()).await;
+    let api = farlink::net::Api { server: s.url.clone(), token: anna };
+    let (id, tag) = (pc.clone(), wol.id.clone());
+    let (mine, refused) = blocking(move || {
+        let refused = [
+            api.create_tag("Mine", "red").is_err(),
+            api.edit_tag(&tag, "Mine", "red").is_err(),
+            api.delete_tag(&tag).is_err(),
+            api.set_machine_tags(&id, &[]).is_err(),
+        ];
+        (api.overview().unwrap(), refused)
+    })
+    .await;
+    assert_eq!(mine.machines.len(), 1);
+    assert!(mine.machines[0].machine.tags.is_empty() && mine.tags.is_empty(), "tags are the administrator's");
+    assert_eq!(refused, [true; 4], "only the administrator changes tags");
+
+    // Renamed and recoloured; removing a tag takes it off the computer; it survives a restart of the relay's state.
+    let api = s.api();
+    let (w, o_id, id) = (wol.id.clone(), office.id.clone(), pc.clone());
+    let unknown = blocking(move || {
+        api.edit_tag(&w, "Wake-on-LAN", "green").unwrap();
+        api.delete_tag(&o_id).unwrap();
+        api.set_machine_tags(&id, &["nope".into()]).is_err()
+    })
+    .await;
+    assert!(unknown, "only existing tags");
+    let o = s.overview().await;
+    assert_eq!(o.tags.len(), 1);
+    assert_eq!((o.tags[0].name.as_str(), o.tags[0].color.as_str()), ("Wake-on-LAN", "green"));
+    assert_eq!(o.machines[0].machine.tags, [wol.id.clone()]);
+    let saved = std::fs::read_to_string(s._dir.join("state.json")).unwrap();
+    let store: farlink::grants::Store = serde_json::from_str(&saved).unwrap();
+    assert_eq!(store.machines[&pc].tags, [wol.id]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notes_are_the_admins_and_heartbeats_bring_load_and_disks() {
     let s = start_server().await;
     let (base, admin) = (s.url.clone(), s.admin.clone());

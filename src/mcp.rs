@@ -863,8 +863,8 @@ fn tool_list() -> Vec<Value> {
         tool(
             "list_computers",
             "List computers",
-            "The computers on this Farlink relay: name, online or not, operating system, who is signed in, network addresses, screens and load.",
-            json!({ "search": { "type": "string", "description": "Only computers whose name, hostname, OS, user or address contains this" } }),
+            "The computers on this Farlink relay: name, online or not, operating system, who is signed in, network addresses, screens, load and the administrator's tags.",
+            json!({ "search": { "type": "string", "description": "Only computers whose name, hostname, OS, user, address or tag contains this" } }),
             &[],
             true,
         ),
@@ -1184,6 +1184,11 @@ pub fn find_machine<'a>(machines: &'a [MachineView], query: &str) -> Result<&'a 
 }
 
 /// The computers as text for the model, online ones first.
+/// Names of a computer's tags (the administrator's only), sorted.
+fn tag_names<'a>(ov: &'a Overview, m: &crate::server::MachineSummary) -> Vec<&'a str> {
+    ov.tags.iter().filter(|t| m.tags.contains(&t.id)).map(|t| t.name.as_str()).collect()
+}
+
 pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
     let q = search
         .map(|s| s.trim().to_lowercase())
@@ -1203,7 +1208,8 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
                 .as_ref()
                 .map(|s| s.addrs().collect())
                 .unwrap_or_default();
-            [&m.machine.name, &m.machine.hostname, &m.machine.os, &user]
+            let tags = tag_names(ov, &m.machine).join(" ");
+            [&m.machine.name, &m.machine.hostname, &m.machine.os, &user, &tags]
                 .iter()
                 .any(|f| f.to_lowercase().contains(q))
                 || addrs.iter().any(|a| a.contains(q.as_str()))
@@ -1274,6 +1280,10 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         }
         if let Some(o) = &m.owner_name {
             out.push_str(&format!("  belongs to: {o}\n"));
+        }
+        let tags = tag_names(ov, mc);
+        if !tags.is_empty() {
+            out.push_str(&format!("  tags: {}\n", tags.join(", ")));
         }
         let notes = mc.notes.trim();
         if !notes.is_empty() {
@@ -1611,6 +1621,7 @@ mod tests {
                 last_seen: 100,
                 owner: None,
                 notes: String::new(),
+                tags: Vec::new(),
             },
             online,
             sessions: 0,
@@ -1779,6 +1790,11 @@ mod tests {
         assert!(list_computers(&ov, None).contains("No computers yet"));
         let mut pc = machine("m1", "Office PC", "DESKTOP-1", true);
         pc.machine.notes = "Reception\nfront desk".into();
+        ov.tags = vec![
+            crate::grants::Tag { id: "t1".into(), name: "Office".into(), color: "blue".into() },
+            crate::grants::Tag { id: "t2".into(), name: "WoL".into(), color: "teal".into() },
+        ];
+        pc.machine.tags = vec!["t2".into(), "t1".into()];
         pc.stats = Some(crate::sysstat::SystemStats {
             cpu: 12.0,
             cores: 8,
@@ -1805,6 +1821,7 @@ mod tests {
             "192.168.1.20",
             "1: 1600×900 (main), 2: 1280×1024",
             "notes: Reception / front desk",
+            "tags: Office, WoL",
             "CPU 12% of 8 cores",
             "last seen 2 h ago",
         ] {
@@ -1815,6 +1832,8 @@ mod tests {
             only.contains("Office PC") && !only.contains("Attic"),
             "{only}"
         );
+        let wol = list_computers(&ov, Some("wol"));
+        assert!(wol.contains("Office PC") && !wol.contains("Attic"), "by tag: {wol}");
         assert_eq!(list_computers(&ov, Some("zzz")), "No computer matches.");
     }
 

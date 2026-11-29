@@ -155,6 +155,42 @@ impl Api {
         Ok(())
     }
 
+    /// Replace a computer's tags (administrator only).
+    pub fn set_machine_tags(&self, machine_id: &str, tags: &[String]) -> Result<()> {
+        ureq::post(&self.url(&format!("/api/machines/{}/tags", url_encode(machine_id))))
+            .header("Authorization", &self.auth())
+            .send_json(json!({ "tags": tags }))
+            .map_err(api_error)?;
+        Ok(())
+    }
+
+    /// Make a new tag (administrator only).
+    pub fn create_tag(&self, name: &str, color: &str) -> Result<crate::grants::Tag> {
+        let mut r = ureq::post(&self.url("/api/tags"))
+            .header("Authorization", &self.auth())
+            .send_json(json!({ "name": name, "color": color }))
+            .map_err(api_error)?;
+        Ok(r.body_mut().read_json()?)
+    }
+
+    /// Rename or recolour a tag (administrator only).
+    pub fn edit_tag(&self, id: &str, name: &str, color: &str) -> Result<()> {
+        ureq::post(&self.url(&format!("/api/tags/{}", url_encode(id))))
+            .header("Authorization", &self.auth())
+            .send_json(json!({ "name": name, "color": color }))
+            .map_err(api_error)?;
+        Ok(())
+    }
+
+    /// Remove a tag from the server and every computer (administrator only).
+    pub fn delete_tag(&self, id: &str) -> Result<()> {
+        ureq::delete(&self.url(&format!("/api/tags/{}", url_encode(id))))
+            .header("Authorization", &self.auth())
+            .call()
+            .map_err(api_error)?;
+        Ok(())
+    }
+
     /// Make a computer's helper install the published version now
     /// (administrator only). Returns that version.
     pub fn update_machine(&self, machine_id: &str) -> Result<String> {

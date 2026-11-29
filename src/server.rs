@@ -856,6 +856,9 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/overview", get(api_overview))
         .route("/api/machines/{id}/rename", post(api_rename))
         .route("/api/machines/{id}/notes", post(api_notes))
+        .route("/api/machines/{id}/tags", post(api_machine_tags))
+        .route("/api/tags", post(api_create_tag))
+        .route("/api/tags/{id}", post(api_edit_tag).delete(api_delete_tag))
         .route("/api/machines/{id}", delete(api_remove_machine))
         .route("/api/machines/{id}/owner", post(api_set_owner))
         .route("/api/machines/{id}/preview", get(api_preview))
@@ -1700,6 +1703,9 @@ pub struct MachineSummary {
     /// Administrator's notes (empty for people).
     #[serde(default)]
     pub notes: String,
+    /// Ids of the administrator's tags ([`Overview::tags`]; empty for people).
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl From<&Machine> for MachineSummary {
@@ -1714,6 +1720,7 @@ impl From<&Machine> for MachineSummary {
             last_seen: m.last_seen,
             owner: m.owner.clone(),
             notes: m.notes.clone(),
+            tags: m.tags.clone(),
         }
     }
 }
@@ -1771,6 +1778,9 @@ pub struct Overview {
     /// "Locate" is on: the helpers show their tray icon (admin only).
     #[serde(default)]
     pub locate: bool,
+    /// The administrator's tags, sorted by name (admin only).
+    #[serde(default)]
+    pub tags: Vec<crate::grants::Tag>,
 }
 
 fn admin_role() -> String {
@@ -1784,8 +1794,12 @@ pub fn overview_for(r: &Relay, who: &Who) -> Overview {
     if let Who::User(uid) = who {
         o.machines
             .retain(|m| m.machine.owner.as_deref() == Some(uid.as_str()));
-        // Notes are the administrator's own.
-        o.machines.iter_mut().for_each(|m| m.machine.notes.clear());
+        // Notes and tags are the administrator's own.
+        o.machines.iter_mut().for_each(|m| {
+            m.machine.notes.clear();
+            m.machine.tags.clear();
+        });
+        o.tags.clear();
         let mine: Vec<String> = o.machines.iter().map(|m| m.machine.id.clone()).collect();
         o.sessions.retain(|s| {
             s["machine_id"]
@@ -1920,6 +1934,7 @@ pub fn overview(r: &Relay) -> Overview {
         slow_after_pause_fix: (crate::install::tcp_stays_warm() == Some(false))
             .then(|| crate::install::TCP_WARM_FIX.to_string()),
         locate: r.read_store(|s| s.locate),
+        tags: r.read_store(|s| s.sorted_tags()),
     }
 }
 
@@ -2066,6 +2081,71 @@ async fn api_notes(
         return unauthorized();
     }
     match r.with_store(|s| s.set_notes(&id, &req.notes)) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TagReq {
+    name: String,
+    color: String,
+}
+
+/// Make a new tag (admin): answers the tag with its id.
+async fn api_create_tag(State(r): State<Shared>, headers: HeaderMap, Json(req): Json<TagReq>) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.with_store(|s| s.create_tag(&req.name, &req.color)) {
+        Ok(tag) => Json(tag).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// Rename or recolour a tag (admin).
+async fn api_edit_tag(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TagReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.with_store(|s| s.edit_tag(&id, &req.name, &req.color)) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// Remove a tag from the server and every computer (admin).
+async fn api_delete_tag(State(r): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.with_store(|s| s.delete_tag(&id)) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MachineTagsReq {
+    tags: Vec<String>,
+}
+
+/// Replace a computer's tags (admin).
+async fn api_machine_tags(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MachineTagsReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.with_store(|s| s.set_machine_tags(&id, &req.tags)) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => bad(e),
     }

@@ -98,3 +98,20 @@ tr.located td { background: rgba(160, 104, 255, .12); animation: located 1.6s ea
 tr.located td:first-child { box-shadow: inset 3px 0 0 #a068ff; }
 @keyframes located { 50% { background: rgba(160, 104, 255, .24); } }
 @media (prefers-reduced-motion: reduce) { tr.located td { animation: none; } }
+/* Tags: the administrator's own labels on computers (colour in --c) */
+.pctag { display: inline-block; padding: 1px 9px; border-radius: 124px; font-size: 14px; line-height: 1.5; color: color-mix(in srgb, var(--c) 65%, white);
+  border: 1px solid color-mix(in srgb, var(--c) 75%, transparent); background: color-mix(in srgb, var(--c) 20%, transparent); }
+.pctag.on { background: var(--c); color: #fff; }
+.pctag.on[style*="#ffc53d"] { color: #141418; }
+button.pctag { cursor: pointer; font: inherit; font-size: 14px; }
+button.pctag:hover { border-color: var(--c); filter: brightness(1.15); }
+.pctags { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 2px; }
+.tagbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: -5px 0 10px; }
+button.linkish { background: none; border: 0; padding: 2px 6px; color: var(--muted); font-size: 15px; }
+button.linkish:hover { color: var(--text); }
+.taglist { max-height: 300px; overflow: auto; display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.tagrow { display: flex; align-items: center; gap: 10px; }
+.tagrow input[type=checkbox] { width: auto; accent-color: var(--accent); }
+.swatches { display: flex; gap: 8px; margin-top: 12px; }
+.swatch { width: 26px; height: 26px; border-radius: 50%; padding: 0; border: 2px solid transparent; }
+.swatch.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--panel); }
