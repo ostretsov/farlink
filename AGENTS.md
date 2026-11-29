@@ -132,7 +132,7 @@ cargo run --bin farlink-host -- run --demo --verbose --server http://127.0.0.1:8
 push/PR (Linux + Windows); release builds for Linux x86_64, Linux ARM64 (on Ubuntu 22.04 runners, so the programs need only glibc 2.35; `packaging/deb.sh` refuses newer), Windows x86_64 only on tags and
 manual "Run workflow" (so pushing main + tag together doesn't build twice); pushing a tag
 `vX.Y.Z` (must equal `version` in `Cargo.toml`) creates a GitHub Release with the programs, the ready
-`farlink-X.Y.Z.tar.gz` (dist layout) and `SHA256SUMS.txt`. The release waits for `try-windows`: the Windows programs must start on a clean Windows.
+`farlink-X.Y.Z.tar.gz` (dist layout) and `SHA256SUMS.txt`. Only the newest 3 GitHub Releases are kept (the `release` job deletes older ones; tags stay); job artifacts are kept 3 days. The release waits for `try-windows`: the Windows programs must start on a clean Windows.
 
 Releasing: bump `version` in `Cargo.toml` → `cargo build` (updates Cargo.lock) → commit →
 `git tag v0.2.0 && git push origin main v0.2.0`.

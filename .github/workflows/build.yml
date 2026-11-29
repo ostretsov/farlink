@@ -6,6 +6,8 @@
 # * Pushing a version tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`):
 #   tests, builds, then a GitHub Release with the programs, the ready `dist/`
 #   archive and checksums. The tag must match `version` in Cargo.toml.
+#   Only the newest 3 releases are kept (older ones are deleted, their tags
+#   stay); files passed between jobs are kept 3 days.
 #   (Release builds only run here, so pushing main + tag together doesn't
 #   build the same commit twice.)
 
@@ -91,6 +93,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: x86_64-unknown-linux-gnu
+          retention-days: 3  # only passed between jobs; the release keeps the files
           path: |
             target/x86_64-unknown-linux-gnu/release/farlink
             target/x86_64-unknown-linux-gnu/release/farlink-host
@@ -114,6 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: aarch64-unknown-linux-gnu
+          retention-days: 3  # only passed between jobs; the release keeps the files
           path: |
             target/aarch64-unknown-linux-gnu/release/farlink
             target/aarch64-unknown-linux-gnu/release/farlink-host
@@ -158,6 +162,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: x86_64-pc-windows-gnu
+          retention-days: 3  # only passed between jobs; the release keeps the files
           path: |
             target/x86_64-pc-windows-gnu/release/farlink.exe
             target/x86_64-pc-windows-gnu/release/farlink-host.exe
@@ -232,6 +237,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: farlink-dist
+          retention-days: 3  # only passed between jobs; the release keeps the files
           path: upload/*
 
   release:
@@ -258,3 +264,17 @@ jobs:
             it then offers newer packages from your server itself.
             **Update every computer:** `sudo /opt/farlink-server/farlink-server publish <version> ./releases --config /etc/farlink-server/config.json`
             in the unpacked folder; computers update themselves in the background.
+      # Servers only ever ask for the latest release, and computers download
+      # from their own server, so older releases are just clutter. The git
+      # tags stay (history and source); only the release pages and files go.
+      - name: Keep only the newest 3 releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release list --limit 1000 --json tagName,createdAt,isDraft \
+            --jq '[.[] | select(.isDraft | not)] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
+          while read -r tag; do
+            echo "Deleting release $tag (its tag stays)"
+            gh release delete "$tag" --yes
+          done
