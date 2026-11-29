@@ -154,6 +154,20 @@ impl InstallLogs {
         part: &Part,
         now: u64,
     ) -> anyhow::Result<LogInfo> {
+        self.append_for(id, token, person, part, now, None)
+    }
+
+    /// `append`, also linking the log to computer `machine_id` in the same
+    /// save, so nobody listing the logs sees it unlinked in between.
+    pub fn append_for(
+        &self,
+        id: &str,
+        token: &str,
+        person: &str,
+        part: &Part,
+        now: u64,
+        machine_id: Option<&str>,
+    ) -> anyhow::Result<LogInfo> {
         anyhow::ensure!(valid_id(id), "invalid install id");
         let _guard = self.lock.lock().unwrap();
         std::fs::create_dir_all(&self.dir)?;
@@ -170,6 +184,9 @@ impl InstallLogs {
             }
         };
         info.updated = now;
+        if let Some(m) = machine_id {
+            info.machine_id = Some(m.to_string());
+        }
         let hostname = field(part.hostname, 80);
         if !hostname.is_empty() {
             info.hostname = hostname;

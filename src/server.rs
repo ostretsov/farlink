@@ -540,11 +540,8 @@ impl Relay {
             os: &os,
             text: &text,
         };
-        match self.install_logs.append(&id, "", &person, &part, now_secs()) {
-            Ok(_) => {
-                self.install_logs.link(&id, machine_id);
-            }
-            Err(e) => log::warn!("saving the update log of {machine_id}: {e:#}"),
+        if let Err(e) = self.install_logs.append_for(&id, "", &person, &part, now_secs(), Some(machine_id)) {
+            log::warn!("saving the update log of {machine_id}: {e:#}");
         }
     }
 
