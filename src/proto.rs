@@ -458,7 +458,19 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         to: Vec<String>,
     },
+    /// host -> relay: this computer is about to go to sleep (Windows said so).
+    /// The relay shows it as asleep (a wake signal makes sense) and closes the
+    /// connection; older relays ignore it and notice the silence instead.
+    Sleeping,
 }
+
+/// The relay pings every helper's control connection this often (and a helper
+/// pings the relay the same way), so a connection that went quiet without
+/// closing (sleep, power cut, unplugged cable) is noticed in time.
+pub const AGENT_PING_SECS: u64 = 15;
+/// Nothing at all heard on a control connection for this many pings (45 s):
+/// it is dead, whatever the operating system thinks.
+pub const AGENT_SILENT_PINGS: u32 = 3;
 
 /// How long a computer stays highlighted after its "Locate" icon was clicked.
 pub const LOCATE_SHOWN_SECS: u64 = 30;

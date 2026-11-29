@@ -469,6 +469,7 @@ pub fn server_linux_plan(
         update_from_github: github.map(str::to_string),
         stun_port: crate::stun::DEFAULT_PORT,
         extra_stun_servers: crate::config::default_extra_stun(),
+        agent_ping: None,
     };
     let mut steps = vec![
         Step::Mkdir("/opt/farlink-server".into()),

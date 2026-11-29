@@ -1265,6 +1265,7 @@ pub fn sample_overview() -> Overview {
         located: None,
         can_wake: !online,
         waking: false,
+        asleep: false,
     };
     const G: u64 = 1 << 30;
     let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
@@ -1333,7 +1334,10 @@ pub fn sample_overview() -> Overview {
                 0,
             ),
             anna,
-            m("demo-front", "Front desk", "FRONTDESK", "Windows 10 Pro", vec![mon(0, 0, 1366, 768)], false, 3 * 3600),
+            MachineView {
+                asleep: true,
+                ..m("demo-front", "Front desk", "FRONTDESK", "Windows 10 Pro", vec![mon(0, 0, 1366, 768)], false, 3 * 3600)
+            },
         ],
         grants: vec![],
         sessions: vec![],
@@ -2385,7 +2389,13 @@ impl ViewerApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&m.name).size(24.0).strong());
                     // Same dot as in the list: green online, grey offline.
-                    let (c, t) = if mv.online { (OK, "Online") } else { (Color32::from_rgb(89, 97, 109), "Offline") };
+                    let (c, t) = if mv.online {
+                        (OK, "Online")
+                    } else if mv.asleep {
+                        (Color32::from_rgb(89, 97, 109), "Asleep")
+                    } else {
+                        (Color32::from_rgb(89, 97, 109), "Offline")
+                    };
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 5.5, c);
                     resp.on_hover_text(t);
@@ -2394,7 +2404,8 @@ impl ViewerApp {
                     String::new()
                 } else {
                     let now = self.overview.as_ref().map_or(now_secs(), |o| o.now);
-                    format!(" · last seen {} ago", human_duration(now.saturating_sub(m.last_seen)))
+                    let what = if mv.asleep { "went to sleep" } else { "last seen" };
+                    format!(" · {what} {} ago", human_duration(now.saturating_sub(m.last_seen)))
                 };
                 ui.label(RichText::new(format!("{} · {} · helper {}{seen}", m.hostname, m.os, m.version)).color(MUTED));
                 if let Some(owner) = &mv.owner_name {
@@ -2462,13 +2473,18 @@ impl ViewerApp {
                     if mv.waking || self.job_wake.is_some() {
                         ui.spinner();
                         ui.label(RichText::new("Waking up: the wake signal was sent, waiting for it to come online...").color(ACCENT));
+                    } else if mv.asleep {
+                        ui.label(RichText::new("Asleep: it said it was going to sleep.").color(MUTED));
                     } else {
                         ui.label(RichText::new("Asleep, switched off or not connected to the internet.").color(MUTED));
                     }
                 } else {
-                    ui.label(
-                        RichText::new("This computer is switched off or not connected to the internet.").color(MUTED),
-                    )
+                    let text = if mv.asleep {
+                        "This computer went to sleep."
+                    } else {
+                        "This computer is switched off or not connected to the internet."
+                    };
+                    ui.label(RichText::new(text).color(MUTED))
                     .on_hover_text("To wake it from here, its helper must be updated and online once (Farlink then knows its network card)");
                 }
             });
@@ -4072,7 +4088,13 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, selected: bool, in_session: b
     let sub = if m.online {
         format!("{owner}{}", m.machine.os)
     } else {
-        let state = if m.waking { "waking up" } else { "offline" };
+        let state = if m.waking {
+            "waking up"
+        } else if m.asleep {
+            "asleep"
+        } else {
+            "offline"
+        };
         format!("{state} · {} ago · {}", human_duration(now.saturating_sub(m.machine.last_seen)), m.machine.os)
     };
     one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, rect.max.x - x - 10.0);

@@ -7,6 +7,7 @@ use crate::codec::{Frame, MonitorEncoder, prepare};
 use crate::config::{HostConfig, save_json};
 use crate::desktop::{Desktop, TestPattern, open_desktop};
 use crate::proto::{AgentMsg, MonitorInfo, PREVIEW_MAX, PreviewShot, SessionMsg};
+use crate::power::PowerEvent;
 use crate::quality::Quality;
 use crate::update::EXIT_UPDATED;
 use crate::util::{current_target, hostname, os_label, url_encode, ws_url};
@@ -63,15 +64,19 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     // The "Locate" icon stays while the relay is out of reach; the relay says
     // again on every connection whether it should be there.
     let (mut locate, mut locate_clicks) = crate::locate::LocateIcon::new();
+    let mut power = crate::power::watch();
     loop {
-        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks };
+        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power };
         match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check, &mut agent).await {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => backoff = Duration::from_secs(2),
             Err(e) => log::warn!("relay connection: {e:#}"),
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        // Waking up from sleep: try again now instead of after the long wait.
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => backoff = (backoff * 2).min(Duration::from_secs(60)),
+            Some(PowerEvent::Resume) = power.recv() => backoff = Duration::from_secs(2),
+        }
     }
 }
 
@@ -79,7 +84,12 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
 struct Agent<'a> {
     locate: &'a mut crate::locate::LocateIcon,
     locate_clicks: &'a mut tokio::sync::mpsc::UnboundedReceiver<Instant>,
+    power: &'a mut tokio::sync::mpsc::UnboundedReceiver<PowerEvent>,
 }
+
+/// After telling the relay the computer is going to sleep, the helper stays
+/// away this long at most (in case it never did go to sleep).
+const ASLEEP_WAIT: Duration = Duration::from_secs(120);
 
 /// One connection to the relay. `Ok(Some(code))` means exit the program.
 async fn agent_connection(
@@ -132,8 +142,44 @@ async fn agent_connection(
     // load and disks as soon as it is online.
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let sampler = Arc::new(std::sync::Mutex::new(crate::sysstat::Sampler::default()));
+    // After sleep or a network change the connection can be dead without
+    // anything saying so: ping the relay and give up when it stays silent.
+    let ping_every = Duration::from_secs(crate::proto::AGENT_PING_SECS);
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if heard.elapsed() >= ping_every * crate::proto::AGENT_SILENT_PINGS {
+                    bail!("the relay stopped answering");
+                }
+                sink.send(Message::Ping(Default::default())).await?;
+            }
+            Some(ev) = agent.power.recv() => match ev {
+                PowerEvent::Suspend(done) => {
+                    let bye = Message::Text(serde_json::to_string(&AgentMsg::Sleeping)?.into());
+                    let sent = tokio::time::timeout(crate::power::GOODBYE_WAIT, sink.send(bye)).await;
+                    let _ = done.send(());
+                    log::info!("going to sleep{}", if matches!(sent, Ok(Ok(()))) { "" } else { " (the relay was not told)" });
+                    // No reconnecting while the computer falls asleep: that
+                    // would show it online again.
+                    let wait = tokio::time::sleep(ASLEEP_WAIT);
+                    tokio::pin!(wait);
+                    loop {
+                        tokio::select! {
+                            _ = &mut wait => break,
+                            Some(ev) = agent.power.recv() => if matches!(ev, PowerEvent::Resume) { break },
+                        }
+                    }
+                    log::info!("awake again");
+                    return Ok(None);
+                }
+                PowerEvent::Resume => {
+                    log::info!("awake again: connecting anew");
+                    return Ok(None);
+                }
+            },
             reply = reply_rx.recv() => {
                 let Some(reply) = reply else { continue };
                 sink.send(Message::Text(serde_json::to_string(&reply)?.into())).await?;
@@ -145,6 +191,7 @@ async fn agent_connection(
             }
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(None) };
+                heard = Instant::now();
                 let text = match msg? {
                     Message::Text(t) => t.to_string(),
                     Message::Close(_) => return Ok(None),
@@ -204,6 +251,7 @@ async fn agent_connection(
                         } else {
                             run_update(&cfg.server_url, force).await
                         };
+                        heard = Instant::now(); // nothing was read meanwhile
                         match result {
                             Ok(Some(code)) => return Ok(Some(code)),
                             Ok(None) => {}
@@ -227,7 +275,9 @@ async fn agent_connection(
                 sink.send(Message::Text(serde_json::to_string(&hb)?.into())).await?;
                 if !opts.no_update && last_update_check.elapsed() > UPDATE_CHECK {
                     *last_update_check = Instant::now();
-                    match run_update(&cfg.server_url, false).await {
+                    let result = run_update(&cfg.server_url, false).await;
+                    heard = Instant::now(); // nothing was read meanwhile
+                    match result {
                         Ok(Some(code)) => return Ok(Some(code)),
                         Ok(None) => {}
                         Err(e) => {

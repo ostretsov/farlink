@@ -934,6 +934,7 @@ async fn https_with_certificate_files() {
         update_from_github: None,
         stun_port: 0,
         extra_stun_servers: Vec::new(),
+        agent_ping: None,
     };
     let (relay, _) = Relay::new(cfg).unwrap();
     let tls_listener = farlink::tls::listen(listener, &tls, &dir).unwrap();
@@ -2391,7 +2392,6 @@ async fn sleeping_computers_are_woken_by_a_neighbour_in_their_network() {
     heartbeat_with_card(&mut far, Some("aa:bb:cc:dd:ee:03"), "10.9.0.5/24").await;
     // An older helper reports no card: it can't be woken, nor wake others.
     send(&mut old, &AgentMsg::Heartbeat { monitors: vec![], stats: Some(Default::default()) }).await;
-    let view = |o: &Overview, id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().clone();
     overview_until(&s, "cards known", |o| o.machines.iter().filter(|m| m.stats.as_ref().is_some_and(|s| !s.ifaces.is_empty())).count() == 3).await;
     // Online computers are not woken.
     assert!(!view(&s.overview().await, &desk_id).can_wake);
@@ -2480,4 +2480,56 @@ async fn sleeping_computers_are_woken_by_a_neighbour_in_their_network() {
     assert!(!view(&o, &desk_id).waking && !view(&o, &desk_id).can_wake);
     let saved = std::fs::read_to_string(s._dir.join("state.json")).unwrap();
     assert!(saved.contains("aa:bb:cc:dd:ee:01") && saved.contains("192.168.1.20/24"), "saved with the computer");
+}
+
+fn view(o: &Overview, id: &str) -> farlink::server::MachineView {
+    o.machines.iter().find(|m| m.machine.id == id).unwrap().clone()
+}
+
+/// A helper whose connection goes quiet without closing (a computer that fell
+/// asleep, lost power or its cable) is offline after a few unanswered pings;
+/// one that answers stays online even without heartbeats.
+#[tokio::test]
+async fn silent_helper_counts_as_offline() {
+    let s = start_server_with(|c| c.agent_ping = Some(Duration::from_millis(150))).await;
+    let (quiet_ws, quiet_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "QUIET").await;
+    let (mut alive, alive_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "ALIVE").await;
+    // Reading is what answers the relay's pings (the WebSocket library does it).
+    let reader = tokio::spawn(async move { while let Some(Ok(_)) = alive.next().await {} });
+    let o = overview_until(&s, "the quiet one offline", |o| !view(o, &quiet_id).online).await;
+    assert!(!view(&o, &quiet_id).asleep, "it never said it was going to sleep");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(view(&s.overview().await, &alive_id).online, "answering pings keeps it online");
+    reader.abort();
+    drop(quiet_ws);
+}
+
+/// "Going to sleep" from the helper: offline at once and shown as asleep,
+/// until it registers again.
+#[tokio::test]
+async fn helper_going_to_sleep_shows_as_asleep() {
+    let s = start_server().await;
+    let (mut ws, id, secret) = fake_host(&s).await;
+    send(&mut ws, &AgentMsg::Sleeping).await;
+    let o = overview_until(&s, "asleep", |o| !view(o, &id).online).await;
+    assert!(view(&o, &id).asleep);
+    let (mut back, _) = connect_async(s.ws("/ws/agent")).await.unwrap();
+    send(
+        &mut back,
+        &AgentMsg::Register {
+            enroll_token: None,
+            machine_id: Some(id.clone()),
+            secret: Some(secret),
+            hostname: "SRV2016".into(),
+            os: "Windows Server 2016".into(),
+            version: farlink::VERSION.into(),
+            target: "x86_64-pc-windows-gnu".into(),
+            monitors: farlink::desktop::TestPattern::dual().monitors,
+            install_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(next_json::<AgentMsg>(&mut back).await, AgentMsg::Registered { .. }));
+    let o = overview_until(&s, "awake", |o| view(o, &id).online).await;
+    assert!(!view(&o, &id).asleep);
 }

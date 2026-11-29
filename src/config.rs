@@ -300,6 +300,11 @@ pub struct ServerConfig {
     /// These servers see the public addresses of viewers and helpers.
     #[serde(default = "default_extra_stun")]
     pub extra_stun_servers: Vec<String>,
+    /// How often helpers' control connections are pinged (they count as gone
+    /// after three silent pings). Not a setting: `None` =
+    /// [`crate::proto::AGENT_PING_SECS`]; tests make it short.
+    #[serde(skip)]
+    pub agent_ping: Option<std::time::Duration>,
 }
 
 fn default_stun_port() -> u16 {
@@ -347,6 +352,7 @@ impl Default for ServerConfig {
             update_from_github: None,
             stun_port: crate::stun::DEFAULT_PORT,
             extra_stun_servers: default_extra_stun(),
+            agent_ping: None,
         }
     }
 }

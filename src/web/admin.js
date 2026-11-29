@@ -93,7 +93,7 @@ function render() {
       ${m.sessions ? '<span class="tag ctrl">in use</span>' : ''}
       ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
       ${!m.online && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
-      <div class="muted">${m.online ? '' : 'seen ' + ago(data.now - m.last_seen) + ' · '}${esc(m.hostname)}</div>
+      <div class="muted">${m.online ? '' : (m.asleep ? 'asleep · seen ' : 'seen ') + ago(data.now - m.last_seen) + ' · '}${esc(m.hostname)}</div>
       ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
       ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
     <td>${esc(m.os)}</td><td>${loadCell(m)}</td>

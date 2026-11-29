@@ -23,7 +23,7 @@ use axum::routing::{delete, get, post};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -111,6 +111,9 @@ pub struct Relay {
     /// When someone last asked to wake a computer (not saved; cleared when it
     /// comes online).
     waking: Mutex<HashMap<String, Instant>>,
+    /// Computers whose helper said it was going to sleep (not saved; cleared
+    /// when it connects again).
+    asleep: Mutex<HashSet<String>>,
     /// Failed sign-ins per address and name (password guessing brake).
     login_guard: Mutex<crate::guard::LoginGuard>,
     /// Password checks running at once: they are slow on purpose, so a flood
@@ -226,6 +229,7 @@ impl Relay {
             forced_updates: Mutex::new(HashMap::new()),
             located: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashMap::new()),
+            asleep: Mutex::new(HashSet::new()),
             login_guard: Mutex::new(crate::guard::LoginGuard::default()),
             login_slots: tokio::sync::Semaphore::new(LOGIN_SLOTS),
         };
@@ -1671,6 +1675,10 @@ pub struct MachineView {
     /// and it is not online yet.
     #[serde(default)]
     pub waking: bool,
+    /// Offline because its helper said the computer was going to sleep
+    /// (since `last_seen`).
+    #[serde(default)]
+    pub asleep: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1842,6 +1850,7 @@ pub fn overview(r: &Relay) -> Overview {
                     located: r.located_secs(&m.id),
                     can_wake: !online && m.wake.is_some(),
                     waking: r.is_waking(&m.id, online),
+                    asleep: !online && r.asleep.lock().unwrap().contains(&m.id),
                 }
             })
             .collect();
@@ -2390,6 +2399,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
     ) {
         drop(old); // an older connection of the same machine; it will notice and stop
     }
+    r.asleep.lock().unwrap().remove(&id);
     log::info!("'{name}' online ({version})");
     if let Some(before) = version_before {
         let (r2, machine, v) = (r.clone(), id.clone(), version.clone());
@@ -2413,16 +2423,40 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
             force: false,
         });
     }
+    // A sleeping or unplugged computer leaves its connection open but silent:
+    // only our own pings show that nobody is there any more.
+    let ping_every = r.cfg.agent_ping.unwrap_or(Duration::from_secs(crate::proto::AGENT_PING_SECS));
+    let silent_limit = ping_every * crate::proto::AGENT_SILENT_PINGS;
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
+    // Once the network buffers are full, a send to a dead peer would wait forever.
+    let send_limit = Duration::from_secs(10);
+    let mut why = "closed";
     loop {
         tokio::select! {
             out = rx.recv() => match out {
                 Some(m) => {
                     let stop = matches!(m, AgentMsg::Rejected { .. });
-                    if sink.send(Message::Text(serde_json::to_string(&m).unwrap().into())).await.is_err() || stop { break; }
+                    let text = Message::Text(serde_json::to_string(&m).unwrap().into());
+                    if !matches!(tokio::time::timeout(send_limit, sink.send(text)).await, Ok(Ok(()))) || stop { break; }
                 }
                 None => break,
             },
-            msg = stream.next() => match msg {
+            _ = ping.tick() => {
+                if heard.elapsed() >= silent_limit {
+                    why = "stopped answering";
+                    break;
+                }
+                if !matches!(tokio::time::timeout(send_limit, sink.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            msg = stream.next() => {
+                if matches!(msg, Some(Ok(_))) {
+                    heard = Instant::now();
+                }
+                match msg {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<AgentMsg>(t.as_str()) {
                     Ok(AgentMsg::Preview { req, shots }) => r.preview_arrived(&id, req, shots),
                     Ok(AgentMsg::UpdateFailed { version, error, log }) => {
@@ -2432,6 +2466,13 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                         r.update_failed(&id, version, error);
                     }
                     Ok(AgentMsg::Located) => r.located(&id),
+                    Ok(AgentMsg::Sleeping) => {
+                        if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
+                            r.asleep.lock().unwrap().insert(id.clone());
+                        }
+                        why = "going to sleep";
+                        break;
+                    }
                     Ok(AgentMsg::Heartbeat { monitors, stats }) => {
                         if let Some(s) = &stats {
                             r.load.lock().unwrap().entry(id.clone()).or_default().push(now_secs(), s);
@@ -2457,6 +2498,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                 },
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {}
+                }
             }
         }
     }
@@ -2471,7 +2513,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
             m.last_seen = now_secs();
         }
     });
-    log::info!("'{name}' offline");
+    log::info!("'{name}' offline ({why})");
 }
 
 async fn ws_host_session(

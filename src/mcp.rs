@@ -1225,7 +1225,7 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         } else {
             format!(
                 "{}, last seen {} ago{}",
-                if m.waking { "waking up" } else { "offline" },
+                if m.waking { "waking up" } else if m.asleep { "asleep" } else { "offline" },
                 crate::util::human_duration(ov.now.saturating_sub(mc.last_seen)),
                 if m.can_wake { " (wake_computer can wake it)" } else { "" }
             )
@@ -1622,6 +1622,7 @@ mod tests {
             load: Vec::new(),
             can_wake: false,
             waking: false,
+            asleep: false,
         }
     }
 
