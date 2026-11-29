@@ -14,6 +14,34 @@ const TAG_COLORS = { grey: '#8b8d98', red: '#e5484d', orange: '#f76b15', amber: 
   blue: '#0090ff', indigo: '#3e63dd', purple: '#8e4ec6', pink: '#d6409f' };
 // Tags picked above the list: only computers with all of them are shown (this page only).
 const tagFilter = new Set();
+let sortActivity = localStorage.getItem('farlink_sort_activity') === '1';
+
+// Mouse and keyboard use of the last 5 minutes (src/activity.rs: same numbers and colours).
+const MOUSE_WEIGHT = 5, FULL_SCORE = 1000;
+function activityScore(a) { return a.keys + MOUSE_WEIGHT * Math.max(0, a.mouse); }
+function activityColor(a) {
+  const s = activityScore(a);
+  const l = s <= 0 ? 0 : Math.min(1, Math.log(1 + s) / Math.log(1 + FULL_SCORE));
+  const lerp = (x, y) => Math.round(x + (y - x) * l);
+  return `rgb(${lerp(14, 240)}, ${lerp(14, 40)}, ${lerp(16, 36)})`;
+}
+function activityText(a) {
+  if (activityScore(a) <= 0) return 'No mouse or keyboard use in the last 5 min';
+  return `Mouse moved ${a.mouse.toFixed(1)} screens · ${a.keys} key${a.keys === 1 ? '' : 's'} in the last 5 min`;
+}
+function activityIcon(m) {
+  return m.online && m.activity ? `<span class="act" style="background:${activityColor(m.activity)}" title="${activityText(m.activity)}"></span>` : '';
+}
+function setSortActivity(on) {
+  sortActivity = on;
+  localStorage.setItem('farlink_sort_activity', on ? '1' : '0');
+  render();
+}
+// Busiest first, then the other online computers, then the rest (each kept in the relay's order).
+function byActivity(ms) {
+  const score = (m) => (m.online ? (m.activity ? activityScore(m.activity) : -0.5) : -1);
+  return ms.map((m, i) => [m, i]).sort((x, y) => score(y[0]) - score(x[0]) || x[1] - y[1]).map((x) => x[0]);
+}
 
 async function api(method, path, body) {
   const r = await fetch(path, {
@@ -89,8 +117,11 @@ function render() {
   const tags = data.tags || [];
   for (const id of [...tagFilter]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
   const tagNames = (m) => tagsOf(m).map((t) => t.name).join(' ');
-  const ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.owner_name || '') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
+  let ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.owner_name || '') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
     && [...tagFilter].every((id) => (m.tags || []).includes(id)));
+  if (admin && sortActivity) ms = byActivity(ms);
+  $('sortAct').checked = sortActivity;
+  $('sortActBox').classList.toggle('on', sortActivity);
   $('tagbar').classList.toggle('hidden', !admin);
   $('tagbar').innerHTML = tags.map((t) => {
     const n = data.machines.filter((m) => (m.tags || []).includes(t.id)).length;
@@ -114,7 +145,7 @@ function render() {
       ${tagsOf(m).length ? `<div class="pctags">${tagsOf(m).map((t) => `<span class="pctag" style="--c:${tagColor(t)}">${esc(t.name)}</span>`).join('')}</div>` : ''}
       ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
       ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
-    <td>${esc(m.os)}</td><td>${loadCell(m)}</td>
+    <td>${activityIcon(m)}${esc(m.os)}</td><td>${loadCell(m)}</td>
     ${admin ? `<td>${ownerSelect(m)}</td>` : ''}
     <td>${versionCell(m, admin)}</td>
     <td><div class="actions">

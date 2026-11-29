@@ -2604,3 +2604,75 @@ async fn helper_going_to_sleep_shows_as_asleep() {
     let o = overview_until(&s, "awake", |o| view(o, &id).online).await;
     assert!(!view(&o, &id).asleep);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activity_reaches_the_admin_only_while_the_helper_is_connected() {
+    use farlink::activity::Activity;
+    let s = start_server().await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna_token = created["install_url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let (mut busy, busy_id, _) = fake_host_with(&s, &anna_token, "BUSY-PC").await;
+    let (mut quiet_pc, quiet_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "QUIET-PC").await;
+    let activity = |o: &Overview, id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().activity;
+
+    // Nothing known before the first message (older helpers never send one),
+    // and then it is left out of the JSON.
+    let o = s.overview().await;
+    assert_eq!(activity(&o, &busy_id), None);
+    let raw = serde_json::to_value(&o.machines[0]).unwrap();
+    assert!(raw.get("activity").is_none(), "{raw}");
+
+    // Each helper says how busy its person is; the latest one counts.
+    send(&mut quiet_pc, &AgentMsg::Activity { mouse: 0.0, keys: 0 }).await;
+    send(&mut busy, &AgentMsg::Activity { mouse: 3.0, keys: 10 }).await;
+    send(&mut busy, &AgentMsg::Activity { mouse: 12.5, keys: 300 }).await;
+    let o = overview_until(&s, "both activities", |o| {
+        activity(o, &busy_id) == Some(Activity { mouse: 12.5, keys: 300 }) && activity(o, &quiet_id).is_some()
+    })
+    .await;
+    assert_eq!(activity(&o, &quiet_id), Some(Activity::default()), "online, nobody at it: black");
+    assert!(activity(&o, &busy_id).unwrap().score() > activity(&o, &quiet_id).unwrap().score());
+
+    // Anna sees her computer but not how busy it is: that is the administrator's.
+    let api = farlink::net::Api { server: s.url.clone(), token: mine_token(&s).await };
+    let theirs = blocking(move || api.overview().unwrap()).await;
+    assert_eq!(theirs.machines.len(), 1);
+    assert_eq!(theirs.machines[0].activity, None);
+
+    // Offline: forgotten (the relay keeps it in memory, per connection).
+    drop(busy);
+    let o = overview_until(&s, "busy offline", |o| !o.machines.iter().find(|m| m.machine.id == busy_id).unwrap().online).await;
+    assert_eq!(activity(&o, &busy_id), None);
+    assert!(activity(&o, &quiet_id).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_helper_reports_its_persons_mouse_and_keyboard_use() {
+    let s = start_server().await;
+    let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-host");
+    let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };
+    tokio::spawn(run_agent(cfg_dir.join("host.json"), cfg, HostOptions { demo: true, no_update: true }));
+    // The demo computer's pretend user moves the mouse and types; the helper
+    // tells the relay every few seconds.
+    let wait = farlink::activity::SEND_EVERY * 3;
+    let start = std::time::Instant::now();
+    let activity = loop {
+        let o = s.overview().await;
+        if let Some(a) = o.machines.iter().find(|m| m.online).and_then(|m| m.activity).filter(|a| a.score() > 0.0) {
+            break a;
+        }
+        assert!(start.elapsed() < wait, "no activity from the helper within {wait:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(activity.mouse > 0.0, "{activity:?}");
+}

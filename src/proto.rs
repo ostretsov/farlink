@@ -458,6 +458,10 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         to: Vec<String>,
     },
+    /// host -> relay: mouse and keyboard use of the person at this computer
+    /// in the last 5 minutes (`crate::activity`), every few seconds when it
+    /// changed. Older relays ignore it.
+    Activity { mouse: f32, keys: u32 },
     /// host -> relay: this computer is about to go to sleep (Windows said so).
     /// The relay shows it as asleep (a wake signal makes sense) and closes the
     /// connection; older relays ignore it and notice the silence instead.

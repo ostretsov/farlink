@@ -39,6 +39,8 @@ const WAKE_HINT: &str = "Sends a Wake-on-LAN signal through another Farlink comp
 Works when Wake-on-LAN is switched on in the BIOS and the network card settings, over a cable (rarely over Wi-Fi)";
 /// A computer whose "Locate" icon was just clicked (purple like the icon).
 const LOCATE: Color32 = Color32::from_rgb(160, 104, 255);
+/// "Sort by activity" while on (the red end of `activity::activity_rgb`).
+const ACTIVITY: Color32 = Color32::from_rgb(240, 80, 64);
 
 // ------------------------------------------------------------------ options
 
@@ -1407,12 +1409,15 @@ pub fn sample_overview() -> Overview {
         can_wake: !online,
         waking: false,
         asleep: false,
+        activity: online.then(crate::activity::Activity::default),
     };
     const G: u64 = 1 << 30;
     let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
     let mut anna = m("demo-anna", "Anna's laptop", "ANNA-NB", "Windows 11 Home", vec![mon(0, 0, 1920, 1080)], true, 0);
     anna.machine.owner = Some("demo-user-anna".into());
     anna.owner_name = Some("Anna".into());
+    // Someone is typing on Anna's laptop; the reception mostly uses the mouse.
+    anna.activity = Some(crate::activity::Activity { mouse: 46.0, keys: 640 });
     // Hidden switch for screenshots: Anna just clicked the Locate icon.
     let locate_shot = std::env::var_os("FARLINK_SHOT_LOCATE").is_some();
     if locate_shot {
@@ -1444,6 +1449,7 @@ pub fn sample_overview() -> Overview {
     }
     let mut office = m("demo-office", "Office PC", "OFFICE-PC", "Windows 11 Pro 23H2 (build 22631)", vec![mon(0, 0, 1600, 900), mon(1, 1600, 1280, 1024)], true, 0);
     office.machine.notes = "Reception, printer on USB".into();
+    office.activity = Some(crate::activity::Activity { mouse: 9.5, keys: 12 });
     if let Some(s) = office.stats.as_mut() {
         s.disks = vec![disk("C:", 476, 212)];
         s.user = Some("Reception".into());
@@ -2311,6 +2317,7 @@ impl ViewerApp {
                 let shown = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).count();
                 let online = ov.machines.iter().filter(|m| m.online).count();
                 let mut locate_to = None;
+                let mut sort_activity = self.cfg.sort_by_activity;
                 ui.horizontal(|ui| {
                     let count = if shown == ov.machines.len() {
                         format!("{online} ONLINE OF {}", ov.machines.len())
@@ -2329,6 +2336,12 @@ impl ViewerApp {
                             if resp.changed() {
                                 locate_to = Some(on);
                             }
+                            let text = RichText::new("Sort by activity").size(12.0).color(if sort_activity { ACTIVITY } else { MUTED });
+                            ui.checkbox(&mut sort_activity, text).on_hover_text(
+                                "Busiest computers first: how far the mouse moved and how many keys were pressed \
+                                 in the last 5 minutes by the person at the computer (not through Farlink). \
+                                 The square behind each system icon shows it too: black = nobody, red = very busy.",
+                            );
                         });
                     }
                 });
@@ -2353,9 +2366,8 @@ impl ViewerApp {
                 let can_rename = ov.role == "admin";
                 let scroll_to = self.scroll_to.take();
                 let mut any_located = false;
-                // Sorted by name only (the relay puts online ones first).
                 let mut listed: Vec<&MachineView> = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).collect();
-                listed.sort_by_cached_key(|m| m.machine.name.to_lowercase());
+                sort_machines(&mut listed, sort_activity);
                 let mut menu_open = false;
                 let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for m in listed {
@@ -2366,6 +2378,13 @@ impl ViewerApp {
                         let mut resp = machine_row(ui, m, &tags_of(&m.machine, &ov.tags), selected, in_session, located, ov.now);
                         if scroll_to.as_deref() == Some(m.machine.id.as_str()) {
                             resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        // Pointing at the system icon tells what its colour means.
+                        let icon = Rect::from_min_size(resp.rect.min + Vec2::new(10.0, 11.0), Vec2::splat(32.0));
+                        if let Some(a) = m.activity.filter(|_| m.online)
+                            && resp.hover_pos().is_some_and(|p| icon.contains(p))
+                        {
+                            resp = resp.on_hover_text(a.describe());
                         }
                         if located {
                             resp = resp.on_hover_text("The person at this computer just clicked its Locate icon");
@@ -2475,6 +2494,10 @@ impl ViewerApp {
                 }
                 if let Some(on) = locate_to {
                     self.start_locate(ui.ctx(), on);
+                }
+                if sort_activity != self.cfg.sort_by_activity {
+                    self.cfg.sort_by_activity = sort_activity;
+                    self.save_cfg();
                 }
                 if let Some(op) = tag_op {
                     self.start_tag_op(ui.ctx(), op);
@@ -2797,7 +2820,10 @@ impl ViewerApp {
     fn machine_details(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, mv: &MachineView) {
         let m = &mv.machine;
         ui.horizontal(|ui| {
-            os_glyph(ui, &m.os, 44.0);
+            let glyph = os_glyph(ui, &m.os, 44.0, activity_fill(mv));
+            if let Some(a) = mv.activity.filter(|_| mv.online) {
+                glyph.on_hover_text(a.describe());
+            }
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -4376,38 +4402,100 @@ fn card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-/// Small drawn operating-system mark (simple shapes, no logos).
-fn os_glyph(ui: &mut egui::Ui, os: &str, size: f32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_os_glyph(ui.painter(), r, os);
+/// Small drawn operating-system mark (simple shapes, no logos) on a rounded
+/// tile; `fill` = the tile's colour (the computer's activity), else neutral.
+fn os_glyph(ui: &mut egui::Ui, os: &str, size: f32, fill: Option<Color32>) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_os_glyph(ui.painter(), r, os, fill);
+    resp
 }
 
-fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str) {
+/// An arc of a circle, `a0` to `a1` (radians, clockwise from the right).
+fn paint_arc(p: &egui::Painter, c: Pos2, radius: f32, a0: f32, a1: f32, stroke: Stroke) {
+    let n = ((a1 - a0).abs() * radius / 2.0).ceil().max(4.0) as usize;
+    let points = (0..=n).map(|i| c + Vec2::angled(a0 + (a1 - a0) * i as f32 / n as f32) * radius).collect();
+    p.add(egui::Shape::line(points, stroke));
+}
+
+fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str, fill: Option<Color32>) {
     let size = r.width();
     let o = os.to_lowercase();
-    p.rect_filled(r, CornerRadius::same((size / 4.0) as u8), PANEL2);
-    let inner = r.shrink(size * 0.24);
+    let round = CornerRadius::same((size / 4.0) as u8);
+    p.rect_filled(r, round, fill.unwrap_or(PANEL2));
+    // A faint light top edge and border, so even a black tile stands out.
+    p.rect_stroke(r, round, Stroke::new(1.0, Color32::from_white_alpha(if fill.is_some() { 30 } else { 14 })), StrokeKind::Inside);
+    let inner = r.shrink(size * 0.22);
+    let c = inner.center();
+    let w = inner.width();
     if o.contains("windows") {
-        let c = if o.contains("server") { Color32::from_rgb(130, 165, 230) } else { Color32::from_rgb(70, 150, 240) };
-        let h = inner.width() / 2.0 - 1.0;
+        // Four panes, the top ones lighter (light from above).
+        let (top, bottom) = if o.contains("server") {
+            (Color32::from_rgb(160, 190, 240), Color32::from_rgb(120, 155, 215))
+        } else {
+            (Color32::from_rgb(80, 175, 255), Color32::from_rgb(30, 130, 230))
+        };
+        let gap = (size * 0.05).max(1.5);
+        let h = (w - gap) / 2.0;
         for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let min = inner.min + Vec2::new(dx * (h + 2.0), dy * (h + 2.0));
-            p.rect_filled(Rect::from_min_size(min, Vec2::splat(h)), CornerRadius::same(1), c);
+            let min = inner.min + Vec2::new(dx * (h + gap), dy * (h + gap));
+            let pane = Rect::from_min_size(min, Vec2::splat(h));
+            p.rect_filled(pane.translate(Vec2::new(0.0, 1.0)), CornerRadius::same(1), Color32::from_black_alpha(70));
+            p.rect_filled(pane, CornerRadius::same(1), if dy == 0.0 { top } else { bottom });
         }
-    } else if o.contains("ubuntu") || o.contains("linux") {
-        let c = Color32::from_rgb(233, 95, 50);
-        p.circle_stroke(inner.center(), inner.width() * 0.40, Stroke::new(size * 0.08, c));
+    } else if o.contains("ubuntu") {
+        // Orange disc, white ring in three parts with a "friend" at each gap.
+        let orange = Color32::from_rgb(233, 84, 32);
+        p.circle_filled(c + Vec2::new(0.0, 1.0), w * 0.52, Color32::from_black_alpha(70));
+        p.circle_filled(c, w * 0.52, orange);
+        let ring = w * 0.27;
+        let stroke = Stroke::new(size * 0.065, Color32::WHITE);
         for k in 0..3 {
-            let a = k as f32 * std::f32::consts::TAU / 3.0 - 0.5;
-            p.circle_filled(inner.center() + Vec2::angled(a) * inner.width() * 0.46, size * 0.08, c);
+            let a = k as f32 * std::f32::consts::TAU / 3.0 - std::f32::consts::FRAC_PI_2 + 0.35;
+            paint_arc(p, c, ring, a + 0.55, a + std::f32::consts::TAU / 3.0 - 0.55, stroke);
+            p.circle_filled(c + Vec2::angled(a) * (ring + size * 0.075), size * 0.07, Color32::WHITE);
+        }
+    } else if o.contains("linux") || o.contains("debian") || o.contains("fedora") || o.contains("mint") {
+        // A little penguin: dark body with a light rim, white belly, yellow beak and feet.
+        let yellow = Color32::from_rgb(250, 190, 40);
+        let body = Rect::from_center_size(c, Vec2::new(w * 0.72, w * 0.98));
+        p.rect_filled(body.expand(1.0), CornerRadius::same((w * 0.36) as u8), Color32::from_gray(200));
+        p.rect_filled(body, CornerRadius::same((w * 0.36) as u8), Color32::from_gray(22));
+        let belly = Rect::from_center_size(c + Vec2::new(0.0, w * 0.16), Vec2::new(w * 0.46, w * 0.56));
+        p.rect_filled(belly, CornerRadius::same((w * 0.23) as u8), Color32::from_gray(235));
+        for dx in [-0.11, 0.11] {
+            p.circle_filled(c + Vec2::new(w * dx, -w * 0.26), w * 0.06, Color32::WHITE);
+        }
+        let beak = c + Vec2::new(0.0, -w * 0.14);
+        p.add(egui::Shape::convex_polygon(vec![beak + Vec2::new(-w * 0.09, -w * 0.03), beak + Vec2::new(w * 0.09, -w * 0.03), beak + Vec2::new(0.0, w * 0.07)], yellow, Stroke::NONE));
+        for dx in [-0.18, 0.18] {
+            p.circle_filled(c + Vec2::new(w * dx, w * 0.47), w * 0.1, yellow);
         }
     } else {
-        p.rect_stroke(inner, CornerRadius::same(2), Stroke::new(2.0, MUTED), StrokeKind::Inside);
+        // Any other system: a small monitor on its stand.
+        let screen = Rect::from_min_max(inner.min + Vec2::new(0.0, w * 0.06), inner.max - Vec2::new(0.0, w * 0.3));
+        p.rect_stroke(screen, CornerRadius::same(2), Stroke::new(size * 0.06, Color32::from_gray(200)), StrokeKind::Inside);
+        p.line_segment([Pos2::new(c.x, screen.bottom()), Pos2::new(c.x, inner.bottom() - w * 0.08)], Stroke::new(size * 0.06, Color32::from_gray(200)));
+        p.line_segment([Pos2::new(c.x - w * 0.22, inner.bottom() - w * 0.06), Pos2::new(c.x + w * 0.22, inner.bottom() - w * 0.06)], Stroke::new(size * 0.06, Color32::from_gray(200)));
     }
 }
 
-/// One computer in the list: name, OS, load and disks while online, and
-/// the first line of the administrator's notes.
+/// The computer list's order: by name, or (`by_activity`) the busiest
+/// computers first, then the other online ones, then the rest, each by name.
+fn sort_machines(listed: &mut [&MachineView], by_activity: bool) {
+    listed.sort_by_cached_key(|m| m.machine.name.to_lowercase());
+    if by_activity {
+        let score = |m: &MachineView| m.activity.filter(|_| m.online).map_or(if m.online { -0.5 } else { -1.0 }, |a| a.score());
+        listed.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    }
+}
+
+/// The colour behind a computer's system icon: its activity while online
+/// (black = nobody at it, red = very busy), else none.
+fn activity_fill(m: &MachineView) -> Option<Color32> {
+    let [r, g, b] = m.activity.filter(|_| m.online)?.rgb();
+    Some(Color32::from_rgb(r, g, b))
+}
+
 /// Whether a computer in the list matches the (lower-case) search text:
 /// name, host name, OS, notes and, while it is online, its IP addresses.
 fn matches_search(m: &MachineView, q: &str) -> bool {
@@ -4483,7 +4571,8 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
         p.rect_filled(bar, CornerRadius::same(2), ACCENT);
     }
-    paint_os_glyph(p, Rect::from_min_size(rect.min + Vec2::new(10.0, 11.0), Vec2::splat(32.0)), &m.machine.os);
+    let icon = Rect::from_min_size(rect.min + Vec2::new(10.0, 11.0), Vec2::splat(32.0));
+    paint_os_glyph(p, icon, &m.machine.os, activity_fill(m));
     let name_color = if m.online { TEXT } else { MUTED };
     let text_w = rect.width() - 52.0 - 40.0;
     let x = rect.min.x + 52.0;
@@ -5603,6 +5692,54 @@ mod tests {
         let names: Vec<_> = o.tags.iter().map(|t| t.name.to_lowercase()).collect();
         assert!(names.is_sorted());
         assert!(o.tags.iter().all(|t| TAG_COLORS.iter().any(|(n, _)| *n == t.color)));
+    }
+
+    #[test]
+    fn sort_by_activity_puts_the_busiest_computers_first() {
+        use crate::activity::Activity;
+        let o = sample_overview();
+        let mut ms: Vec<MachineView> = o.machines.clone();
+        // The sample's busy one (Anna) and the reception, plus an offline
+        // computer that last said it was very busy (no longer counts).
+        let front = ms.iter_mut().find(|m| !m.online).unwrap();
+        front.activity = Some(Activity { mouse: 500.0, keys: 5000 });
+        let names = |ms: &[MachineView], by: bool| {
+            let mut listed: Vec<&MachineView> = ms.iter().collect();
+            sort_machines(&mut listed, by);
+            listed.iter().map(|m| m.machine.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&ms, false), ["Accounting server", "Anna's laptop", "Design workstation", "Front desk", "Office PC"]);
+        assert_eq!(
+            names(&ms, true),
+            ["Anna's laptop", "Office PC", "Accounting server", "Design workstation", "Front desk"],
+            "busiest first, then the other online ones by name, offline last"
+        );
+        // An online computer from an older helper (nothing known) comes after
+        // the ones that said nobody is at them, still before offline ones.
+        ms.iter_mut().find(|m| m.machine.name == "Accounting server").unwrap().activity = None;
+        assert_eq!(names(&ms, true), ["Anna's laptop", "Office PC", "Design workstation", "Accounting server", "Front desk"]);
+    }
+
+    #[test]
+    fn the_system_icon_shows_activity_only_while_online() {
+        let o = sample_overview();
+        let anna = o.machines.iter().find(|m| m.machine.id == "demo-anna").unwrap();
+        let ubuntu = o.machines.iter().find(|m| m.machine.id == "demo-ubuntu").unwrap();
+        let fill = activity_fill(anna).unwrap();
+        assert!(fill.r() > 200 && fill.g() < 60, "busy = red: {fill:?}");
+        assert_eq!(activity_fill(ubuntu), Some(Color32::from_rgb(14, 14, 16)), "nobody = black");
+        let mut offline = anna.clone();
+        offline.online = false;
+        assert_eq!(activity_fill(&offline), None);
+    }
+
+    #[test]
+    fn sort_by_activity_is_remembered_and_off_for_older_settings() {
+        let cfg: ViewerConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.sort_by_activity);
+        let cfg = ViewerConfig { sort_by_activity: true, ..Default::default() };
+        let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.sort_by_activity);
     }
 
     #[test]

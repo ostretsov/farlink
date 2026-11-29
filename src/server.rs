@@ -50,6 +50,8 @@ struct AgentConn {
     version: String,
     /// Load, memory and disks from the latest heartbeat (memory only).
     stats: Option<crate::sysstat::SystemStats>,
+    /// Mouse and keyboard use of the last 5 minutes (memory only).
+    activity: Option<crate::activity::Activity>,
     /// Where it connected from (`guard::client_key`), to tell which computers
     /// sit behind the same router (Wake-on-LAN).
     public: Option<String>,
@@ -1687,6 +1689,10 @@ pub struct MachineView {
     /// (since `last_seen`).
     #[serde(default)]
     pub asleep: bool,
+    /// Mouse and keyboard use of the person at it in the last 5 minutes,
+    /// while online (helpers from 0.1.34 on; administrator only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::activity::Activity>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1794,10 +1800,11 @@ pub fn overview_for(r: &Relay, who: &Who) -> Overview {
     if let Who::User(uid) = who {
         o.machines
             .retain(|m| m.machine.owner.as_deref() == Some(uid.as_str()));
-        // Notes and tags are the administrator's own.
+        // Notes, tags and who is busy where are the administrator's own.
         o.machines.iter_mut().for_each(|m| {
             m.machine.notes.clear();
             m.machine.tags.clear();
+            m.activity = None;
         });
         o.tags.clear();
         let mine: Vec<String> = o.machines.iter().map(|m| m.machine.id.clone()).collect();
@@ -1870,6 +1877,11 @@ pub fn overview(r: &Relay) -> Overview {
                     can_wake: !online && m.wake.is_some(),
                     waking: r.is_waking(&m.id, online),
                     asleep: !online && r.asleep.lock().unwrap().contains(&m.id),
+                    activity: if online {
+                        r.agents.lock().unwrap().get(&m.id).and_then(|a| a.activity)
+                    } else {
+                        None
+                    },
                 }
             })
             .collect();
@@ -2479,6 +2491,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
             conn: conn.clone(),
             version: version.clone(),
             stats: None,
+            activity: None,
             public: public.clone(),
         },
     ) {
@@ -2551,6 +2564,11 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                         r.update_failed(&id, version, error);
                     }
                     Ok(AgentMsg::Located) => r.located(&id),
+                    Ok(AgentMsg::Activity { mouse, keys }) => {
+                        if let Some(a) = r.agents.lock().unwrap().get_mut(&id).filter(|a| a.conn == conn) {
+                            a.activity = Some(crate::activity::Activity { mouse: mouse.max(0.0), keys });
+                        }
+                    }
                     Ok(AgentMsg::Sleeping) => {
                         if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
                             r.asleep.lock().unwrap().insert(id.clone());

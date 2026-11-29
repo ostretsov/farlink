@@ -7,6 +7,7 @@
 //! * `farlink-host`   — helper on every remote machine. It can only be
 //!   controlled (never controls others) and only connects out to the relay.
 
+pub mod activity;
 pub mod audio;
 pub mod autostart;
 pub mod clipboard;

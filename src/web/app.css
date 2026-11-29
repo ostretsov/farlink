@@ -93,6 +93,9 @@ textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 .locate-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 16px; font-weight: 400; color: var(--muted); cursor: pointer; white-space: nowrap; }
 .locate-switch.on { color: #a068ff; }
 .locate-switch input { accent-color: #a068ff; margin: 0; }
+.activity-switch.on { color: #f05040; }
+.activity-switch input { accent-color: #f05040; }
+.act { display: inline-block; width: 13px; height: 13px; border-radius: 4px; margin-right: 7px; vertical-align: -2px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18); }
 .tag.locate { color: #c9a6ff; border-color: #6e2fc0; background: rgba(110, 47, 192, .25); }
 tr.located td { background: rgba(160, 104, 255, .12); animation: located 1.6s ease-in-out infinite; }
 tr.located td:first-child { box-shadow: inset 3px 0 0 #a068ff; }

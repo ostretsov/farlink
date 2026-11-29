@@ -155,6 +155,10 @@ pub struct ViewerConfig {
     /// `host:<name>` for temporary links). Everyone else's is.
     #[serde(default)]
     pub muted: std::collections::BTreeSet<String>,
+    /// The computer list puts the busiest computers first (mouse and keyboard
+    /// use of the last 5 minutes, see `crate::activity`), else sorts by name.
+    #[serde(default)]
+    pub sort_by_activity: bool,
 }
 
 impl ViewerConfig {
@@ -245,6 +249,7 @@ impl Default for ViewerConfig {
             files_remote: Default::default(),
             codec_remote: Default::default(),
             muted: Default::default(),
+            sort_by_activity: false,
         }
     }
 }

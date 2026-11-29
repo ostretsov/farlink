@@ -1635,6 +1635,7 @@ mod tests {
             can_wake: false,
             waking: false,
             asleep: false,
+            activity: None,
         }
     }
 

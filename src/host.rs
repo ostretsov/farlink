@@ -65,8 +65,10 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     // again on every connection whether it should be there.
     let (mut locate, mut locate_clicks) = crate::locate::LocateIcon::new();
     let mut power = crate::power::watch();
+    // Mouse and keyboard use of the person here, measured all the time.
+    let activity = crate::activity::Watch::start(opts.demo);
     loop {
-        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power };
+        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power, activity: &activity };
         match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check, &mut agent).await {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => backoff = Duration::from_secs(2),
@@ -85,6 +87,7 @@ struct Agent<'a> {
     locate: &'a mut crate::locate::LocateIcon,
     locate_clicks: &'a mut tokio::sync::mpsc::UnboundedReceiver<Instant>,
     power: &'a mut tokio::sync::mpsc::UnboundedReceiver<PowerEvent>,
+    activity: &'a crate::activity::Watch,
 }
 
 /// After telling the relay the computer is going to sleep, the helper stays
@@ -148,8 +151,19 @@ async fn agent_connection(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = Instant::now();
+    let mut activity_tick = tokio::time::interval(crate::activity::SEND_EVERY);
+    let mut activity_sent = None;
     loop {
         tokio::select! {
+            _ = activity_tick.tick() => {
+                // Sent when it changed (the relay forgets it when we go).
+                let now = agent.activity.current();
+                if let Some(a) = now.filter(|_| now != activity_sent) {
+                    let msg = AgentMsg::Activity { mouse: a.mouse, keys: a.keys };
+                    sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+                    activity_sent = now;
+                }
+            }
             _ = ping.tick() => {
                 if heard.elapsed() >= ping_every * crate::proto::AGENT_SILENT_PINGS {
                     bail!("the relay stopped answering");
@@ -824,6 +838,7 @@ pub fn run_screen(
                         if !view_only {
                             last_input = Some(now);
                             held.note(&event);
+                            crate::activity::note_injected();
                             if let Err(e) = desk.input(&monitors, &event) {
                                 log::debug!("input: {e}");
                             }
@@ -1148,6 +1163,7 @@ impl HeldInput {
 fn release_held(desk: &mut dyn Desktop, monitors: &[MonitorInfo], held: &mut HeldInput) {
     for ev in held.release() {
         log::debug!("letting go of {ev:?}");
+        crate::activity::note_injected();
         if let Err(e) = desk.input(monitors, &ev) {
             log::debug!("input: {e}");
         }
