@@ -2353,7 +2353,9 @@ impl ViewerApp {
                 let can_rename = ov.role == "admin";
                 let scroll_to = self.scroll_to.take();
                 let mut any_located = false;
+                // Sorted by name only (the relay puts online ones first).
                 let mut listed: Vec<&MachineView> = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).collect();
+                listed.sort_by_cached_key(|m| m.machine.name.to_lowercase());
                 let mut menu_open = false;
                 let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for m in listed {
