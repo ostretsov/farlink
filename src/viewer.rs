@@ -720,6 +720,13 @@ fn paint_arrow(p: &egui::Painter, c: Pos2, dir: f32, color: Color32) {
     p.add(egui::Shape::convex_polygon(vec![tip, tip - Vec2::new(5.5 * dir, 4.5), tip - Vec2::new(5.5 * dir, -4.5)], color, Stroke::NONE));
 }
 
+/// An × filling `r` (the clear-search icon).
+fn paint_cross(p: &egui::Painter, r: Rect, color: Color32) {
+    let s = Stroke::new(1.6, color);
+    p.line_segment([r.left_top(), r.right_bottom()], s);
+    p.line_segment([r.right_top(), r.left_bottom()], s);
+}
+
 /// A circular arrow (the refresh icon) inside `r`.
 fn paint_refresh(p: &egui::Painter, r: Rect, color: Color32) {
     let c = r.center();
@@ -2246,7 +2253,22 @@ impl ViewerApp {
             .exact_size(450.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search computers").desired_width(f32::INFINITY));
+                // Room on the right for the × that clears the search (only while there is text).
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search computers")
+                        .margin(Margin { left: 4, right: 26, top: 2, bottom: 2 })
+                        .desired_width(f32::INFINITY),
+                );
+                if !self.search.is_empty() {
+                    let r = edit.rect;
+                    let hit = Rect::from_center_size(Pos2::new(r.right() - 13.0, r.center().y), Vec2::splat(20.0));
+                    let x = ui.interact(hit, egui::Id::new("clear-search"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear the search");
+                    paint_cross(ui.painter(), Rect::from_center_size(hit.center(), Vec2::splat(9.0)), if x.hovered() { TEXT } else { MUTED });
+                    if x.clicked() {
+                        self.search.clear();
+                    }
+                }
                 ui.add_space(6.0);
                 let Some(ov) = &self.overview else {
                     ui.add_space(20.0);
