@@ -135,6 +135,8 @@ Claude Code, Claude Desktop or any other MCP client can work on your computers t
 
 It signs in like the app and goes through the relay's usual checks: a person (`--user anna`) only reaches
 their own computers and never gets the shell. Files are never overwritten (a copy gets "(2)" added).
+A computer's connection closes after 2 minutes without a tool call, so it leaves the *Connected now*
+list (the next call reconnects, in the same shell folder).
 `--read-only` keeps only the tools that look: `list_computers`, `screenshot`, `list_files`, `read_file`,
 `download_file`.
 

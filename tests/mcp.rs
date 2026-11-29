@@ -128,6 +128,7 @@ async fn shell_files_and_screenshots_on_a_real_helper() {
     let s = start_server().await;
     let id = real_helper(&s).await;
     let mut m = s.mcp();
+    let api = s.api();
     blocking(move || {
         let list = ok(&mut m, "list_computers", json!({}));
         assert!(
@@ -182,6 +183,23 @@ async fn shell_files_and_screenshots_on_a_real_helper() {
             json!({"computer": id, "command": "pwd"}),
         );
         assert_eq!(out, format!("{d}\n[exit code 0]\n[folder: {d}]"));
+        // Unused for a while: the connection closes, on the relay too…
+        assert_eq!(m.close_idle(Duration::from_secs(3600)), 0, "just used");
+        assert_eq!(m.close_idle(Duration::ZERO), 1);
+        assert_eq!(m.open_sessions(), 0);
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            api.overview().unwrap().sessions.is_empty()
+        });
+        assert!(gone, "still in the relay's list");
+        // …and the next command opens a new one, in the same folder.
+        let out = ok(
+            &mut m,
+            "run_command",
+            json!({"computer": id, "command": "pwd"}),
+        );
+        assert_eq!(out, format!("{d}\n[exit code 0]\n[folder: {d}]"));
+        assert_eq!(m.open_sessions(), 1);
         // Too slow: stopped, and the next command still runs.
         let out = ok(
             &mut m,

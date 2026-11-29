@@ -43,6 +43,12 @@ const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 3600;
 /// An open connection that does not come up within this long has failed.
 const CONNECT_WAIT: f32 = 20.0;
+/// A computer's connection unused for this long is closed (it shows in the
+/// relay's "Connected now" list and keeps the helper busy); the next tool
+/// call for that computer opens a new one, in the same shell folder.
+pub const SESSION_IDLE: Duration = Duration::from_secs(120);
+/// How often `run` looks for idle connections while no request comes.
+const IDLE_CHECK: Duration = Duration::from_secs(15);
 /// A transfer that moves no bytes for this long has failed.
 const STALL: Duration = Duration::from_secs(60);
 /// `wait_until_still`: time between two looks at the screen…
@@ -117,6 +123,11 @@ pub struct Mcp {
     /// Only look: no input, shell, uploads or new folders.
     read_only: bool,
     sessions: HashMap<String, SessionHandle>,
+    /// When each computer's connection was last used ([`SESSION_IDLE`]).
+    last_used: HashMap<String, Instant>,
+    /// The shell folder of a computer whose idle connection was closed: the
+    /// next `run_command` starts there again.
+    shell_dirs: HashMap<String, String>,
     /// Size of the last screenshot per (machine, monitor index): click
     /// coordinates are in its pixels.
     shot_size: HashMap<(String, u8), (u32, u32)>,
@@ -151,6 +162,8 @@ impl Mcp {
             admin,
             read_only,
             sessions: HashMap::new(),
+            last_used: HashMap::new(),
+            shell_dirs: HashMap::new(),
             shot_size: HashMap::new(),
         }
     }
@@ -293,9 +306,39 @@ impl Mcp {
         find_machine(&ov.machines, query).cloned()
     }
 
+    /// Close the connections unused for `idle` (tool calls run one at a
+    /// time, so none of them is in the middle of something). Returns how many.
+    pub fn close_idle(&mut self, idle: Duration) -> usize {
+        let old: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|id| self.last_used.get(*id).is_none_or(|t| t.elapsed() >= idle))
+            .cloned()
+            .collect();
+        for id in &old {
+            if let Some(h) = self.sessions.remove(id)
+                && let Some(dir) = h.shared.lock().unwrap().shell.cwd.clone()
+            {
+                self.shell_dirs.insert(id.clone(), dir);
+            }
+            self.last_used.remove(id);
+            // Dropping the handle ends its connection.
+        }
+        if !old.is_empty() {
+            log::info!("closed {} idle connection(s)", old.len());
+        }
+        old.len()
+    }
+
+    /// Open connections now (tests).
+    pub fn open_sessions(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// This computer's session, opened (and waited for) when needed.
     fn session(&mut self, m: &MachineView) -> Result<&SessionHandle> {
         let id = &m.machine.id;
+        self.last_used.insert(id.clone(), Instant::now());
         if self.sessions.get(id).is_some_and(|h| h.is_closed()) {
             self.sessions.remove(id);
         }
@@ -499,6 +542,7 @@ impl Mcp {
         let stdin = a.opt_str("stdin").map(str::to_string);
         let powershell = a.opt_bool("powershell").unwrap_or(true);
         let name = m.machine.name.clone();
+        let remembered = self.shell_dirs.remove(&m.machine.id);
         let h = self.session(m)?;
         // The first time: ask where the shell is (tells Windows apart too).
         if h.shared.lock().unwrap().shell.cwd.is_none() {
@@ -507,6 +551,10 @@ impl Mcp {
                 s.shell.cwd.is_some().then_some(())
             })
             .context("The remote shell did not answer (is the helper older than this app?)")?;
+            // A connection closed while idle: back to the folder it was in.
+            if let Some(dir) = remembered {
+                go_back_to(h, &dir);
+            }
         }
         {
             let mut s = h.shared.lock().unwrap();
@@ -720,10 +768,24 @@ pub fn run(args: &crate::util::Args) -> Result<()> {
     let mut mcp = Mcp::connect(login, args.has("read-only"))
         .context("Cannot sign in to the Farlink server")?;
     log::info!("farlink MCP server signed in to {}", mcp.api.server);
-    let stdin = std::io::stdin();
+    // Lines come from their own thread, so idle connections are closed
+    // while the assistant does something else.
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    loop {
+        mcp.close_idle(SESSION_IDLE);
+        let line = match rx.recv_timeout(IDLE_CHECK) {
+            Ok(line) => line?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -733,6 +795,31 @@ pub fn run(args: &crate::util::Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `cd` to `dir` in a fresh shell (PowerShell on Windows); a folder that is
+/// gone just leaves the shell where it started.
+fn go_back_to(h: &SessionHandle, dir: &str) {
+    let windows = {
+        let mut s = h.shared.lock().unwrap();
+        if s.shell.cwd.as_deref() == Some(dir) {
+            return;
+        }
+        s.shell.powershell = true;
+        s.shell.windows()
+    };
+    h.shell_run(&cd_command(dir, windows));
+    let Some(req) = h.shared.lock().unwrap().shell.running else { return };
+    let _ = wait(h, 15.0, "folder", |s| s.shell.done.clone().filter(|d| d.0 == req));
+}
+
+/// The command that changes to `dir`: PowerShell on Windows, sh elsewhere.
+fn cd_command(dir: &str, windows: bool) -> String {
+    if windows {
+        format!("Set-Location -LiteralPath '{}'", dir.replace('\'', "''"))
+    } else {
+        format!("cd -- '{}'", dir.replace('\'', "'\\''"))
+    }
 }
 
 // ------------------------------------------------------------------ tools
@@ -1536,6 +1623,16 @@ mod tests {
             can_wake: false,
             waking: false,
         }
+    }
+
+    #[test]
+    fn going_back_to_a_folder_survives_quotes() {
+        assert_eq!(cd_command("/home/o'neil/x y", false), r"cd -- '/home/o'\''neil/x y'");
+        assert_eq!(cd_command(r"C:\Users\O'Neil", true), r"Set-Location -LiteralPath 'C:\Users\O''Neil'");
+        // Both are recognised as a change of folder by the helper.
+        use crate::shell::{Shell, is_cd};
+        assert!(is_cd(&cd_command("/tmp/a b", false), Shell::Sh));
+        assert!(is_cd(&cd_command(r"D:\data", true), Shell::PowerShell));
     }
 
     fn reply(m: &mut Mcp, req: Value) -> Value {
