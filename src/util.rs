@@ -18,6 +18,26 @@ pub fn random_token(bytes: usize) -> String {
     hex::encode(buf)
 }
 
+/// Letters and digits for codes people read or type: no 0/O/o, 1/I/i/l.
+pub const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz";
+
+/// A random code of `len` characters from `CODE_ALPHABET` (install links).
+pub fn random_code(len: usize) -> String {
+    let n = CODE_ALPHABET.len();
+    let limit = 256 - 256 % n; // reject the top bytes so every character is equally likely
+    let mut out = String::with_capacity(len);
+    while out.len() < len {
+        let mut buf = [0u8; 32];
+        rand::fill(&mut buf[..]);
+        for b in buf {
+            if out.len() < len && (b as usize) < limit {
+                out.push(CODE_ALPHABET[b as usize % n] as char);
+            }
+        }
+    }
+    out
+}
+
 /// Lowercase hex SHA-256 of some bytes.
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
@@ -302,6 +322,21 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn codes_are_short_and_easy_to_read() {
+        let a = random_code(8);
+        assert_eq!(a.len(), 8);
+        assert_ne!(a, random_code(8));
+        assert!(a.bytes().all(|c| CODE_ALPHABET.contains(&c)));
+        assert_eq!(CODE_ALPHABET.len(), 55);
+        for c in "0Oo1Iil".bytes() {
+            assert!(!CODE_ALPHABET.contains(&c), "{}", c as char);
+        }
+        // Every character turns up (no bias towards the start).
+        let many = random_code(5000);
+        assert!(CODE_ALPHABET.iter().all(|c| many.as_bytes().contains(c)));
     }
 
     #[test]

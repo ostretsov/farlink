@@ -2,7 +2,10 @@
 //! temporary access links ("grants"). Pure logic, no networking.
 
 use crate::proto::MonitorInfo;
-use crate::util::{constant_time_eq, random_token, sha256_hex};
+use crate::util::{constant_time_eq, random_code, random_token, sha256_hex};
+
+/// Length of the code in install links (`/install/<code>`).
+pub const INSTALL_CODE_LEN: usize = 8;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use serde::{Deserialize, Serialize};
@@ -191,7 +194,7 @@ impl Store {
     pub fn new(admin_password: &str, now: u64) -> Store {
         Store {
             admin_hash: hash_password(admin_password),
-            enroll_token: random_token(16),
+            enroll_token: random_code(INSTALL_CODE_LEN),
             enroll_created: now,
             ..Default::default()
         }
@@ -228,7 +231,7 @@ impl Store {
     }
 
     pub fn rotate_enroll_token(&mut self, now: u64) -> String {
-        self.enroll_token = random_token(16);
+        self.enroll_token = random_code(INSTALL_CODE_LEN);
         self.enroll_created = now;
         self.enroll_token.clone()
     }
@@ -336,7 +339,7 @@ impl Store {
             name: name.to_string(),
             login,
             password_hash: hash_password(password),
-            enroll_token: random_token(16),
+            enroll_token: random_code(INSTALL_CODE_LEN),
             created: now,
         };
         self.users.insert(u.id.clone(), u.clone());
