@@ -10,7 +10,7 @@
 
 use crate::config::{ServerConfig, load_json, save_json};
 use crate::grants::{Grant, HostInfo, Machine, Store, Who};
-use crate::proto::{AgentMsg, Preview, PreviewShot, SessionMsg};
+use crate::proto::{AgentMsg, ConnectedBy, Preview, PreviewShot, SessionMsg};
 use crate::update::UpdateInfo;
 use crate::util::{now_secs, random_token, sha256_hex};
 use anyhow::Result;
@@ -635,6 +635,7 @@ impl Relay {
         user: Option<String>,
         who: String,
         mcp: bool,
+        by: crate::proto::ConnectedBy,
     ) -> std::result::Result<(String, WebSocket, watch::Receiver<Option<String>>), String> {
         let tx = {
             let agents = self.agents.lock().unwrap();
@@ -657,6 +658,7 @@ impl Relay {
                 session_id: session_id.clone(),
                 view_only,
                 shell,
+                by,
             })
             .is_err()
         {
@@ -2671,7 +2673,13 @@ async fn ws_view(
     // Only a label for the session list: it grants nothing.
     let mcp = q.get("client").is_some_and(|c| c == "mcp");
     ws.max_message_size(1 << 20)
-        .on_upgrade(move |socket| viewer_loop(r, socket, machine, view_only, None, user, name, mcp))
+        .on_upgrade(move |socket| {
+            let by = match &user {
+                Some(_) => ConnectedBy::Person { name: name.clone() },
+                None => ConnectedBy::Admin { assistant: mcp },
+            };
+            viewer_loop(r, socket, machine, view_only, None, user, name, mcp, by)
+        })
 }
 
 async fn ws_guest(
@@ -2697,8 +2705,9 @@ async fn ws_guest(
     } else {
         format!("Link: {label}")
     };
+    let by = ConnectedBy::Link { label };
     ws.max_message_size(1 << 20).on_upgrade(move |socket| {
-        viewer_loop(r, socket, machine, view_only, Some(token), None, who, false)
+        viewer_loop(r, socket, machine, view_only, Some(token), None, who, false, by)
     })
 }
 
@@ -2749,6 +2758,7 @@ async fn viewer_loop(
     user: Option<String>,
     who: String,
     mcp: bool,
+    by: ConnectedBy,
 ) {
     let (mut vs, mut vr) = viewer.split();
     // A view-only temporary link stays view-only; everyone else may switch.
@@ -2757,7 +2767,7 @@ async fn viewer_loop(
     let shell = grant.is_none() && user.is_none();
     let mut view_only = view_only;
     let (session_id, host, mut kill) =
-        match r.open_session(&machine, view_only, shell, grant, user, who, mcp).await {
+        match r.open_session(&machine, view_only, shell, grant, user, who, mcp, by).await {
             Ok(x) => x,
             Err(reason) => {
                 send_closed(&mut vs, &reason).await;

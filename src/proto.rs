@@ -367,6 +367,28 @@ pub fn audio_decode(msg: &[u8]) -> Option<&[u8]> {
         .then(|| &msg[AUDIO_HEADER_LEN..])
 }
 
+/// Who opens a session ([`AgentMsg::OpenSession::by`]): told to the person
+/// at the computer, never used for permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectedBy {
+    /// An older relay that does not say.
+    #[default]
+    Unknown,
+    /// The administrator; `assistant`: through `farlink mcp` (an AI assistant).
+    Admin {
+        #[serde(default)]
+        assistant: bool,
+    },
+    /// A person signed in with their own account (their own computer).
+    Person { name: String },
+    /// A temporary link; `label` as the administrator named it (may be empty).
+    Link {
+        #[serde(default)]
+        label: String,
+    },
+}
+
 /// Messages on the host's permanent control connection to the relay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -398,12 +420,16 @@ pub enum AgentMsg {
     Rejected { reason: String },
     /// relay -> host: someone wants to see this machine; open a session socket.
     /// `shell`: the viewer is the administrator, so the remote shell may be
-    /// used (older relays never send it: no shell).
+    /// used (older relays never send it: no shell). `by`: who it is, for the
+    /// notice the person at the computer gets (`notice.rs`; older relays:
+    /// [`ConnectedBy::Unknown`]).
     OpenSession {
         session_id: String,
         view_only: bool,
         #[serde(default)]
         shell: bool,
+        #[serde(default)]
+        by: ConnectedBy,
     },
     /// relay -> host: a newer version is published, update now. `force`
     /// (the administrator pressed "Update"): install the published version

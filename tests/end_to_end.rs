@@ -1863,6 +1863,57 @@ async fn the_relay_allows_the_shell_only_in_the_administrators_sessions() {
     assert!(matches!(old, AgentMsg::OpenSession { shell: false, .. }));
 }
 
+/// The relay tells the helper who opens each session, so the person at the
+/// computer is told (`notice.rs`): the administrator, their AI assistant,
+/// a temporary link by its label, a person by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relay_tells_the_helper_who_connects() {
+    use farlink::proto::ConnectedBy;
+    let s = start_server().await;
+    let (mut agent, id, _secret) = fake_host(&s).await;
+    let next_by = async |agent: &mut Ws| {
+        let AgentMsg::OpenSession { by, view_only, .. } = next_json::<AgentMsg>(agent).await else { panic!("expected open_session") };
+        (by, view_only)
+    };
+
+    let _admin = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={}&view_only=1", s.admin))));
+    assert_eq!(next_by(&mut agent).await, (ConnectedBy::Admin { assistant: false }, true));
+    let _mcp = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={}&client=mcp", s.admin))));
+    assert_eq!(next_by(&mut agent).await, (ConnectedBy::Admin { assistant: true }, false));
+
+    for label in ["IT support", ""] {
+        let api = s.api();
+        let id2 = id.clone();
+        let link = blocking(move || api.create_grant(&id2, 30, true, label).unwrap()).await;
+        let guest = farlink::net::parse_link(&link).unwrap();
+        let _guest = tokio::spawn(connect_async(s.ws(&format!("/ws/guest/{}", guest.token))));
+        assert_eq!(next_by(&mut agent).await, (ConnectedBy::Link { label: label.into() }, true));
+    }
+
+    // A person on their own computer.
+    let (base, admin_token) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin_token}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna_enroll = created["install_url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let (mut anna_agent, anna_pc, _) = fake_host_with(&s, &anna_enroll, "ANNA-PC").await;
+    let url = s.url.clone();
+    let anna = blocking(move || farlink::net::Api::login(&url, "anna", "anna-pass-1").unwrap()).await;
+    let _person = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{anna_pc}?token={anna}"))));
+    assert_eq!(next_by(&mut anna_agent).await, (ConnectedBy::Person { name: "Anna".into() }, false));
+
+    // Older relays don't say: the helper still tells the person someone came.
+    let old: AgentMsg = serde_json::from_str(r#"{"t":"open_session","session_id":"x","view_only":false}"#).unwrap();
+    assert!(matches!(old, AgentMsg::OpenSession { by: ConnectedBy::Unknown, .. }));
+}
+
 // ------------------------------------------------------------------ installation logs
 
 /// GET with the given sign-in: (status, body bytes, content type).

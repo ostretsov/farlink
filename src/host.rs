@@ -67,8 +67,10 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     let mut power = crate::power::watch();
     // Mouse and keyboard use of the person here, measured all the time.
     let activity = crate::activity::Watch::start(opts.demo);
+    // "Someone connected" notices (each viewer once in a while).
+    let mut notices = crate::notice::Notices::default();
     loop {
-        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power, activity: &activity };
+        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power, activity: &activity, notices: &mut notices };
         match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check, &mut agent).await {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => backoff = Duration::from_secs(2),
@@ -88,6 +90,7 @@ struct Agent<'a> {
     locate_clicks: &'a mut tokio::sync::mpsc::UnboundedReceiver<Instant>,
     power: &'a mut tokio::sync::mpsc::UnboundedReceiver<PowerEvent>,
     activity: &'a crate::activity::Watch,
+    notices: &'a mut crate::notice::Notices,
 }
 
 /// After telling the relay the computer is going to sleep, the helper stays
@@ -229,8 +232,12 @@ async fn agent_connection(
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         return Ok(None);
                     }
-                    AgentMsg::OpenSession { session_id, view_only, shell } => {
+                    AgentMsg::OpenSession { session_id, view_only, shell, by } => {
                         let (Some(id), Some(secret)) = (cfg.machine_id.clone(), cfg.secret.clone()) else { continue };
+                        // Tell the person here who is coming.
+                        if let Some(notice) = agent.notices.opened(&by, view_only, Instant::now()) {
+                            crate::notice::show(&notice);
+                        }
                         let server = cfg.server_url.clone();
                         tokio::spawn(async move {
                             if let Err(e) = run_session(server, id, secret, session_id, view_only, shell, demo).await {

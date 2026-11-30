@@ -27,6 +27,7 @@ pub mod layout;
 pub mod locate;
 pub mod mcp;
 pub mod net;
+pub mod notice;
 pub mod palette;
 pub mod ping;
 pub mod power;
