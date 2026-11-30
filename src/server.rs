@@ -1863,6 +1863,19 @@ pub struct MachineView {
     /// offline (Windows helpers from 0.1.36 on; see `crate::disk_health`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_health: Option<crate::disk_health::DiskReport>,
+    /// Seconds since this computer was added, only within
+    /// [`NEW_COMPUTER_SECS`] (then: "new" in the lists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+}
+
+/// How long a newly added computer is marked "new" in the lists.
+pub const NEW_COMPUTER_SECS: u64 = 24 * 3600;
+
+/// Seconds since `first_seen`, while the computer still counts as new.
+pub fn added_ago(first_seen: u64, now: u64) -> Option<u64> {
+    let ago = now.checked_sub(first_seen)?;
+    (first_seen > 0 && ago < NEW_COMPUTER_SECS).then_some(ago)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2053,6 +2066,7 @@ pub fn overview(r: &Relay) -> Overview {
                         None
                     },
                     disk_health: r.disks.lock().unwrap().report(&m.id, now),
+                    added: added_ago(m.first_seen, now),
                 }
             })
             .collect();
@@ -3232,6 +3246,16 @@ mod tests {
         let odd = update_log_id("../x", "1.0/../../etc");
         assert!(crate::install_log::valid_id(&odd), "{odd}");
         assert!(!odd.contains('/') && !odd.contains('.'));
+    }
+
+    #[test]
+    fn computers_of_the_last_day_are_new() {
+        let now = 1_000_000;
+        assert_eq!(added_ago(now - 3 * 3600, now), Some(3 * 3600));
+        assert_eq!(added_ago(now, now), Some(0));
+        assert_eq!(added_ago(now - NEW_COMPUTER_SECS, now), None, "a day old: no longer new");
+        assert_eq!(added_ago(now + 60, now), None, "clock went back");
+        assert_eq!(added_ago(0, now), None, "unknown");
     }
 
     #[test]

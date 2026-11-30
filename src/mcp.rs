@@ -2020,6 +2020,7 @@ mod tests {
             asleep: false,
             activity: None,
             disk_health: None,
+            added: None,
         }
     }
 

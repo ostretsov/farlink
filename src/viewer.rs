@@ -38,6 +38,8 @@ const OK: Color32 = Color32::from_rgb(79, 209, 139);
 const WAKE_HINT: &str = "Sends a Wake-on-LAN signal through another Farlink computer that is on in the same network. \
 Works when Wake-on-LAN is switched on in the BIOS and the network card settings, over a cable (rarely over Wi-Fi)";
 /// A computer whose "Locate" icon was just clicked (purple like the icon).
+/// Computers added in the last day ([`crate::server::NEW_COMPUTER_SECS`]).
+const NEW_PC: Color32 = Color32::from_rgb(92, 168, 255);
 const LOCATE: Color32 = Color32::from_rgb(160, 104, 255);
 /// "Sort by activity" while on (the red end of `activity::activity_rgb`).
 const ACTIVITY: Color32 = Color32::from_rgb(240, 80, 64);
@@ -1412,6 +1414,7 @@ pub fn sample_overview() -> Overview {
         asleep: false,
         activity: online.then(crate::activity::Activity::default),
         disk_health: None,
+        added: None,
     };
     const G: u64 = 1 << 30;
     let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
@@ -1515,15 +1518,19 @@ pub fn sample_overview() -> Overview {
         machines: vec![
             office,
             srv,
-            m(
-                "demo-ubuntu",
-                "Design workstation",
-                "design-ws",
-                "Ubuntu 22.04.4 LTS",
-                vec![mon(0, 0, 2560, 1440), mon(1, 2560, 1920, 1080)],
-                true,
-                0,
-            ),
+            MachineView {
+                // Added this morning: marked "new" in the list.
+                added: Some(3 * 3600 + 12 * 60),
+                ..m(
+                    "demo-ubuntu",
+                    "Design workstation",
+                    "design-ws",
+                    "Ubuntu 22.04.4 LTS",
+                    vec![mon(0, 0, 2560, 1440), mon(1, 2560, 1920, 1080)],
+                    true,
+                    0,
+                )
+            },
             anna,
             MachineView {
                 asleep: true,
@@ -4599,6 +4606,11 @@ fn update_located(until: &mut HashMap<String, Instant>, o: &Overview, now: Insta
     new
 }
 
+/// "03:12" = 3 hours 12 minutes.
+fn hh_mm(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 3600, secs / 60 % 60)
+}
+
 fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool, in_session: bool, located: bool, now: u64) -> egui::Response {
     let stats = m.stats.as_ref().filter(|_| m.online);
     let notes = m.machine.notes.lines().map(str::trim).find(|l| !l.is_empty());
@@ -4616,6 +4628,11 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         Color32::TRANSPARENT
     };
     p.rect_filled(rect, CornerRadius::same(8), fill);
+    if m.added.is_some() && !selected {
+        p.rect_filled(rect, CornerRadius::same(8), NEW_PC.gamma_multiply(0.07));
+        let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
+        p.rect_filled(bar, CornerRadius::same(2), NEW_PC);
+    }
     if located {
         // Breathes slowly, so it is seen without blinking.
         let t = ui.input(|i| i.time) as f32;
@@ -4658,7 +4675,20 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         };
         format!("{state} · {} ago · {}", human_duration(now.saturating_sub(m.machine.last_seen)), m.machine.os)
     };
-    one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, rect.max.x - x - 10.0);
+    let mut sub_right = rect.max.x - 24.0;
+    if let Some(ago) = m.added {
+        // "new · 03:12 ago" at the right: found at a glance in a long list.
+        let galley = p.layout_no_wrap(format!("new · {} ago", hh_mm(ago)), FontId::proportional(11.5), NEW_PC);
+        let size = galley.size() + Vec2::new(14.0, 4.0);
+        let pill = Rect::from_min_size(Pos2::new(sub_right - size.x, rect.min.y + 37.0 - size.y / 2.0), size);
+        p.rect_filled(pill, CornerRadius::same(255), NEW_PC.gamma_multiply(0.16));
+        p.rect_stroke(pill, CornerRadius::same(255), Stroke::new(1.0, NEW_PC.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        p.galley(pill.center() - galley.size() / 2.0, galley, NEW_PC);
+        sub_right = pill.min.x - 8.0;
+    } else {
+        sub_right = rect.max.x - 10.0;
+    }
+    one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, sub_right - x);
     let mut y = rect.min.y + 54.0;
     if !tags.is_empty() {
         paint_tags(p, Pos2::new(x, y - 2.0), tags, rect.max.x - x - 10.0);

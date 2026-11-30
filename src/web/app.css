@@ -96,6 +96,9 @@ textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 .activity-switch.on { color: #f05040; }
 .activity-switch input { accent-color: #f05040; }
 .act { display: inline-block; width: 13px; height: 13px; border-radius: 4px; margin-right: 7px; vertical-align: -2px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18); }
+.tag.newpc { color: #8cc2ff; border-color: #2f5f9e; background: rgba(92, 168, 255, .14); }
+tr.newpc td { background: rgba(92, 168, 255, .06); }
+tr.newpc td:first-child { box-shadow: inset 3px 0 0 #5ca8ff; }
 .tag.locate { color: #c9a6ff; border-color: #6e2fc0; background: rgba(110, 47, 192, .25); }
 tr.located td { background: rgba(160, 104, 255, .12); animation: located 1.6s ease-in-out infinite; }
 tr.located td:first-child { box-shadow: inset 3px 0 0 #a068ff; }

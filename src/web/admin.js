@@ -136,9 +136,10 @@ function render() {
   $('mcount').textContent = (ms.length < data.machines.length ? ms.length + ' shown · ' : '') + data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
   if (document.activeElement !== $('locate')) $('locate').checked = !!data.locate;
   $('locateBox').classList.toggle('on', !!data.locate);
-  $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
+  $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''} ${m.added != null ? 'newpc' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
     <td><span class="dot ${m.online ? 'on' : ''}"></span><b>${esc(m.name)}</b>
       ${m.sessions ? '<span class="tag ctrl">in use</span>' : ''}
+      ${m.added != null ? `<span class="tag newpc" title="Added ${esc(new Date((data.now - m.added) * 1000).toLocaleString())}">new · ${hhmm(m.added)} ago</span>` : ''}
       ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
       ${!m.online && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
       <div class="muted">${m.online ? '' : (m.asleep ? 'asleep · seen ' : 'seen ') + ago(data.now - m.last_seen) + ' · '}${esc(m.hostname)}</div>
@@ -279,6 +280,9 @@ async function updateAll() {
 // "Locate": computers whose tray icon was clicked stay highlighted until then
 // (ms, this browser's clock; the server says how many seconds ago).
 const LOCATE_SECS = 30;
+// "03:12" = added 3 hours 12 minutes ago (computers of the last day).
+function hhmm(secs) { const p = (n) => String(n).padStart(2, '0'); return p(Math.floor(secs / 3600)) + ':' + p(Math.floor(secs / 60) % 60); }
+
 const locatedUntil = {};
 let locateTimer = null;
 function isLocated(id) { return (locatedUntil[id] || 0) > Date.now(); }
