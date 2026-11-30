@@ -198,14 +198,34 @@ function bytes(n) {
 function level(pct) { return pct >= 90 ? 'bad' : pct >= 75 ? 'warn' : ''; }
 function loadCell(m) {
   const s = m.online && m.stats;
-  if (!s) return '<span class="muted">—</span>';
+  const health = diskHealth(m);
+  if (!s) return health ? `<div class="load">${health}</div>` : '<span class="muted">—</span>';
   const mem = s.mem_total ? s.mem_used * 100 / s.mem_total : 0;
   const disks = s.disks.map((d) => {
     const used = 100 - d.free * 100 / (d.total || 1);
     return `<span class="${level(used)}" title="${bytes(d.free)} free of ${bytes(d.total)}">${esc(d.name)} ${bytes(d.free)} free</span>`;
   });
   return `<div class="load"><span class="${level(s.cpu)}">CPU ${Math.round(s.cpu)}%</span><br>
-    <span class="${level(mem)}">RAM ${bytes(s.mem_used)} / ${bytes(s.mem_total)}</span>${disks.map((d) => '<br>' + d).join('')}</div>`;
+    <span class="${level(mem)}">RAM ${bytes(s.mem_used)} / ${bytes(s.mem_total)}</span>${disks.map((d) => '<br>' + d).join('')}${health ? '<br>' + health : ''}</div>`;
+}
+
+// Health of the physical disks (last check, also while offline); the
+// details of every disk on hover.
+const DISK_LEVEL = { ok: ['', 'disks healthy'], watch: ['warn', 'disk: watch'], replace: ['bad', 'disk: replace soon'], unknown: ['muted', 'disk health not known'] };
+function diskHealth(m) {
+  const r = m.disk_health;
+  if (!r) return '';
+  const [cls, text] = DISK_LEVEL[r.level] || DISK_LEVEL.unknown;
+  const lines = r.disks.map((d) => {
+    const facts = [d.bus, d.media].filter(Boolean).join(' ') || 'disk';
+    const nums = [d.volumes && d.volumes.join(' '), d.wear != null && d.wear + '% worn', d.temp != null && d.temp + ' °C',
+      d.hours != null && d.hours + ' h', (d.read_errors != null || d.write_errors != null) && ((d.read_errors || 0) + (d.write_errors || 0)) + ' uncorrected errors']
+      .filter(Boolean).join(', ');
+    const label = (DISK_LEVEL[d.level] || DISK_LEVEL.unknown)[1].replace(/^disks? (health )?/, '');
+    return `${d.model} (${facts}) — ${label}${nums ? '\n  ' + nums : ''}${(d.reasons || []).map((w) => '\n  ' + w).join('')}`;
+  });
+  const title = `Checked ${ago(data.now - r.checked)}\n\n` + lines.join('\n\n');
+  return `<span class="${cls}" title="${esc(title)}">${text}</span>`;
 }
 
 // ["olga", "Domain corp.example.com"]: who is signed in, and the Windows

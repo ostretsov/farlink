@@ -42,6 +42,24 @@ It needs:
 * A **network cable**: over Wi-Fi it rarely works. Sleep works best, hibernate usually, full shutdown
   depends on the computer.
 
+### Disk health
+
+Every 6 hours the helper on a **Windows** computer asks Windows how its physical disks are doing (the same
+data as `Get-PhysicalDisk` / `Get-StorageReliabilityCounter`): Windows' own verdict, SMART failure
+prediction, SSD wear (% of rated life used), temperature, hours in use, and errors the disk could not
+correct. The server keeps one point per disk per day for 180 days, so it also sees *trends*, and shows the
+verdict in the app (a small disk mark in the list, a **Disk health** card in the details, also while the
+computer is offline), in the web admin and through MCP (`list_computers`, `disk_health`):
+
+* **Replace soon** (red): Windows says the disk is unhealthy or predicts it will fail, ≥ 95 % of its rated
+  life is used, or uncorrectable errors went up in the last 30 days.
+* **Watch** (yellow): a Windows warning or another bad state, ≥ 80 % wear, wear that at the pace of the last
+  months runs out within 6 months, a few uncorrectable errors that stay the same, or a disk that runs too hot.
+* **Not known**: Windows gives nothing for disks behind many RAID controllers and USB cases.
+
+Many disks still die without warning, so this is no replacement for backups. Linux computers don't report
+disk health yet.
+
 ### Audit log
 
 The server records who connected to which computer and what they did there: connections (who, from
@@ -141,13 +159,14 @@ Claude Code, Claude Desktop or any other MCP client can work on your computers t
 
 | Tool | What it does |
 |---|---|
-| `list_computers` | Every computer: online or not, OS, who is signed in, IP addresses, screens, CPU/memory, notes. Optional `search` |
+| `list_computers` | Every computer: online or not, OS, who is signed in, IP addresses, screens, CPU/memory, disk health, notes. Optional `search` |
 | `screenshot` | A picture of one screen, right now (scaled to 1280 px by default, `max_size` changes it) |
 | `click`, `move_mouse`, `drag`, `scroll` | The mouse, in pixels of the last screenshot of that screen |
 | `type_text`, `press_keys` | Typing, and keys/shortcuts such as `ctrl+c`, `alt+tab`, `win+r`, `ctrl+alt+del` |
 | `run_command` | A shell command (bash on Linux, PowerShell or cmd on Windows) with its output and exit code. The folder is kept between calls. **Administrator only** |
 | `list_files`, `read_file`, `write_file`, `make_folder` | Folders and text files on the remote computer |
 | `upload_file`, `download_file` | Files between the remote computer and the computer the MCP server runs on |
+| `disk_health` | Health of the disks of one or every computer, worst first: verdict, reasons, wear, temperature, errors (see [Disk health](#disk-health)) |
 | `wake_computer` | Wake a sleeping computer (Wake-on-LAN, see [Waking sleeping computers](#waking-sleeping-computers-wake-on-lan)) |
 | `audit_log` | Who connected where and what they did (see [Audit log](#audit-log)), filtered by computer, days and text. **Administrator only** |
 | `download_audit_logs` | The audit log's files, saved here to search with `zgrep`/`jq`. **Administrator only** |
@@ -156,7 +175,7 @@ It signs in like the app and goes through the relay's usual checks: a person (`-
 their own computers and never gets the shell. Files are never overwritten (a copy gets "(2)" added).
 A computer's connection closes after 2 minutes without a tool call, so it leaves the *Connected now*
 list (the next call reconnects, in the same shell folder).
-`--read-only` keeps only the tools that look: `list_computers`, `screenshot`, `list_files`, `read_file`,
+`--read-only` keeps only the tools that look: `list_computers`, `disk_health`, `screenshot`, `list_files`, `read_file`,
 `download_file`, `audit_log`, `download_audit_logs`.
 
 **Signing in** (the first one found is used):

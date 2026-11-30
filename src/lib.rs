@@ -16,6 +16,7 @@ pub mod codec;
 pub mod config;
 pub mod desktop;
 pub mod direct;
+pub mod disk_health;
 pub mod files;
 pub mod grants;
 pub mod guard;

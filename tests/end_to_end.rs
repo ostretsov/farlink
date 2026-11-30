@@ -1492,6 +1492,74 @@ async fn a_new_password_ends_that_persons_open_screens() {
 }
 
 /// A real helper comes online; returns its machine id.
+#[tokio::test]
+async fn disk_health_is_reported_kept_and_forgotten_with_the_computer() {
+    use farlink::disk_health::{Level, demo_disks};
+    let s = start_server().await;
+    // A real (demo) helper reports its disks right after connecting.
+    let id = real_helper(&s).await;
+    let mut report = None;
+    for _ in 0..100 {
+        report = s.overview().await.machines.iter().find(|m| m.machine.id == id).and_then(|m| m.disk_health.clone());
+        if report.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let report = report.expect("the demo helper reports disk health");
+    assert_eq!(report.level, Level::Watch, "the demo hard disk has a few errors");
+    assert_eq!(report.disks.len(), 2);
+    assert_eq!(report.disks[0].disk, demo_disks()[0]);
+
+    // A fake host sends two readings; the second has more errors.
+    let (mut agent, pc, _) = fake_host(&s).await;
+    let mut disks = demo_disks();
+    send(&mut agent, &AgentMsg::DiskHealth { disks: disks.clone() }).await;
+    disks[1].read_errors = Some(9);
+    send(&mut agent, &AgentMsg::DiskHealth { disks: disks.clone() }).await;
+    let level = |o: &Overview| o.machines.iter().find(|m| m.machine.id == pc).and_then(|m| m.disk_health.as_ref().map(|r| r.level));
+    let mut seen = None;
+    for _ in 0..100 {
+        seen = level(&s.overview().await);
+        if seen.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Both readings fell on the same day: one point, so not yet "rising".
+    assert_eq!(seen, Some(Level::Watch));
+
+    // Offline: still shown (the last check), and still there after a relay restart.
+    drop(agent);
+    for _ in 0..100 {
+        if !s.overview().await.machines.iter().find(|m| m.machine.id == pc).unwrap().online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(level(&s.overview().await), Some(Level::Watch));
+    let cfg = s.relay.cfg.clone();
+    let again = blocking(move || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = farlink::config::ServerConfig { bind: listener.local_addr().unwrap().to_string(), ..cfg };
+        let (r, _) = Relay::new(cfg).unwrap();
+        farlink::server::overview(&r)
+    })
+    .await;
+    let kept = again.machines.iter().find(|m| m.machine.id == pc).unwrap().disk_health.clone().unwrap();
+    assert_eq!(kept.disks[1].disk.read_errors, Some(9));
+
+    // Removing the computer forgets its disks.
+    let (base, admin, id2) = (s.url.clone(), s.admin.clone(), pc.clone());
+    blocking(move || {
+        ureq::delete(&format!("{base}/api/machines/{id2}")).header("Authorization", &format!("Bearer {admin}")).call().unwrap();
+    })
+    .await;
+    let saved = std::fs::read_to_string(s.relay.cfg.data_dir.join("disk-health.json")).unwrap();
+    assert!(!saved.contains(&pc), "removed computer forgotten: {saved}");
+    assert!(saved.contains(&id), "the other computer stays");
+}
+
 async fn real_helper(s: &TestServer) -> String {
     let cfg_dir = farlink::util::unique_temp_dir("farlink-e2e-direct");
     let cfg = HostConfig { server_url: s.url.clone(), enroll_token: Some(s.relay.enroll_token()), machine_id: None, secret: None, install_id: None };

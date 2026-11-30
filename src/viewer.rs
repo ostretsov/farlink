@@ -1411,6 +1411,7 @@ pub fn sample_overview() -> Overview {
         waking: false,
         asleep: false,
         activity: online.then(crate::activity::Activity::default),
+        disk_health: None,
     };
     const G: u64 = 1 << 30;
     let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
@@ -1467,6 +1468,48 @@ pub fn sample_overview() -> Overview {
             },
         ];
         s.joined = Some(crate::sysstat::Joined::Workgroup("WORKGROUP".into()));
+    }
+    // Disk health: the office PC has a disk to watch, the server one to replace.
+    {
+        use crate::disk_health::{DiskStore, Health, PhysicalDisk};
+        const DAY: u64 = 86_400;
+        let mut disks = DiskStore::default();
+        disks.record("demo-office", crate::disk_health::demo_disks(), now - 2 * 3600);
+        disks.record("demo-anna", crate::disk_health::demo_disks()[..1].to_vec(), now - 40 * 60);
+        let ssd = PhysicalDisk {
+            model: "INTEL SSDSC2KB240G8".into(),
+            serial: "PHYF0123".into(),
+            media: "SSD".into(),
+            bus: "SATA".into(),
+            size: 240_000_000_000,
+            health: Health::Healthy,
+            volumes: vec!["C:".into()],
+            wear: Some(83),
+            temp: Some(36),
+            hours: Some(52_300),
+            read_errors: Some(0),
+            write_errors: Some(0),
+            ..Default::default()
+        };
+        let hdd = |errors: u64| PhysicalDisk {
+            model: "ST2000DM008-2FR102".into(),
+            serial: "ZFL1ABCD".into(),
+            media: "HDD".into(),
+            bus: "SATA".into(),
+            size: 2_000_000_000_000,
+            health: Health::Healthy,
+            volumes: vec!["D:".into()],
+            temp: Some(44),
+            hours: Some(38_900),
+            read_errors: Some(errors),
+            write_errors: Some(0),
+            ..Default::default()
+        };
+        disks.record("demo-srv", vec![ssd.clone(), hdd(8)], now - 12 * DAY);
+        disks.record("demo-srv", vec![ssd, hdd(57)], now - 3 * 3600);
+        for m in [&mut office, &mut anna, &mut srv] {
+            m.disk_health = disks.report(&m.machine.id, now);
+        }
     }
     let mut o = Overview {
         machines: vec![
@@ -1605,8 +1648,13 @@ impl ViewerApp {
             app.note_located(&o);
             app.overview = Some(o);
             app.selected = Some("demo-office".into());
+            // Hidden switch for checking the disk health card (the server's).
+            let disks_shot = std::env::var_os("FARLINK_SHOT_DISKS").is_some();
+            if disks_shot {
+                app.selected = Some("demo-srv".into());
+            }
             // Hidden switch for checking the preview of a selected computer (no session open).
-            if screenshot && std::env::var_os("FARLINK_SHOT_PREVIEW").is_none() {
+            if screenshot && !disks_shot && std::env::var_os("FARLINK_SHOT_PREVIEW").is_none() {
                 app.open_session(ctx, Target::Demo, Some("demo-office".into()), "Office PC".into(), false);
                 if std::env::var_os("FARLINK_SHOT_FILES").is_some() {
                     app.sessions[0].open_files();
@@ -2945,6 +2993,13 @@ impl ViewerApp {
         if let Some(s) = mv.stats.as_ref().filter(|_| mv.online) {
             ui.add_space(14.0);
             stats_card(ui, s, &mv.load);
+        }
+        if let Some(r) = &mv.disk_health {
+            ui.add_space(14.0);
+            disk_health_card(ui, r, now_secs());
+            if self.demo && std::env::var_os("FARLINK_SHOT_DISKS").is_some() {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of this card
+            }
         }
     }
 
@@ -4663,11 +4718,100 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         p.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
         p.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(3.0, 4.0)), CornerRadius::ZERO, color);
     }
-    let resp = match stats {
-        Some(s) if !s.disks.is_empty() => resp.on_hover_text(disk_details(s)),
-        _ => resp,
-    };
+    let health = m.disk_health.as_ref().filter(|r| r.level >= crate::disk_health::Level::Watch);
+    if let Some(r) = health {
+        // A small disk: one of its disks needs a look (details card says why).
+        let right = if m.up_to_date { 30.0 } else { 46.0 };
+        let c = Pos2::new(rect.max.x - right, mid);
+        let color = disk_level_color(r.level);
+        p.rect_stroke(Rect::from_center_size(c, Vec2::new(12.0, 10.0)), CornerRadius::same(2), Stroke::new(1.5, color), egui::StrokeKind::Inside);
+        p.circle_filled(c + Vec2::new(2.5, 1.5), 1.6, color);
+    }
+    let mut hover: Vec<String> = stats.filter(|s| !s.disks.is_empty()).map(disk_details).into_iter().collect();
+    if let Some(r) = health {
+        hover.push(format!("Disk health: {}\n{}", r.level.label(), r.problems().join("\n")));
+    }
+    let resp = if hover.is_empty() { resp } else { resp.on_hover_text(hover.join("\n\n")) };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn disk_level_color(l: crate::disk_health::Level) -> Color32 {
+    use crate::disk_health::Level;
+    match l {
+        Level::Replace => DANGER,
+        Level::Watch => AMBER,
+        Level::Ok => OK,
+        Level::Unknown => MUTED,
+    }
+}
+
+/// Every physical disk with its health, from the helper's last check (also
+/// while the computer is offline).
+fn disk_health_card(ui: &mut egui::Ui, r: &crate::disk_health::DiskReport, now: u64) {
+    use crate::disk_health::Level;
+    card(ui, f32::INFINITY, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Disk health").size(16.0).strong());
+            let ago = human_duration(now.saturating_sub(r.checked));
+            ui.label(RichText::new(format!("checked {ago} ago · every 6 h")).color(MUTED));
+        });
+        match r.level {
+            Level::Replace => {
+                ui.label(RichText::new("Replace the disk marked red soon, and make sure its data is backed up now.").color(DANGER));
+            }
+            Level::Watch => {
+                ui.label(RichText::new("Keep an eye on the disk marked yellow and plan to replace it.").color(AMBER));
+            }
+            _ => {}
+        }
+        if r.disks.is_empty() {
+            ui.label(RichText::new("Windows listed no disks.").color(MUTED));
+        }
+        for d in &r.disks {
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let disk = &d.disk;
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, disk_level_color(d.level));
+                ui.label(RichText::new(&disk.model).strong());
+                let mut about = vec![disk.kind()];
+                if disk.size > 0 {
+                    about.push(crate::disk_health::size_text(disk.size));
+                }
+                if !disk.volumes.is_empty() {
+                    about.push(disk.volumes.join(" "));
+                }
+                ui.label(RichText::new(about.join(" · ")).color(MUTED));
+            });
+            let mut facts = vec![d.level.label().to_string()];
+            if let Some(w) = disk.wear {
+                facts.push(format!("{w}% of rated life used"));
+            }
+            if let Some(t) = disk.temp {
+                facts.push(format!("{t} °C"));
+            }
+            if let Some(h) = disk.hours {
+                facts.push(format!("{} h in use ({:.1} years)", h, h as f64 / 8766.0));
+            }
+            if let Some(e) = disk.errors() {
+                facts.push(format!("{e} uncorrected errors"));
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.label(RichText::new(facts.join(" · ")).color(MUTED));
+            });
+            for why in &d.reasons {
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(RichText::new(why).color(match d.level {
+                        Level::Unknown | Level::Ok => MUTED,
+                        l => disk_level_color(l),
+                    }));
+                });
+            }
+        }
+    });
 }
 
 /// CPU, memory and every disk of an online computer.

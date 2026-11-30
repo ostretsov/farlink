@@ -502,6 +502,10 @@ pub enum AgentMsg {
     /// in the last 5 minutes (`crate::activity`), every few seconds when it
     /// changed. Older relays ignore it.
     Activity { mouse: f32, keys: u32 },
+    /// host -> relay: the health of the computer's physical disks
+    /// (`crate::disk_health`), on connecting and after every new check
+    /// (Windows helpers, every 6 h). Older relays ignore it.
+    DiskHealth { disks: Vec<crate::disk_health::PhysicalDisk> },
     /// host -> relay: this computer is about to go to sleep (Windows said so).
     /// The relay shows it as asleep (a wake signal makes sense) and closes the
     /// connection; older relays ignore it and notice the silence instead.

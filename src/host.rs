@@ -67,10 +67,12 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     let mut power = crate::power::watch();
     // Mouse and keyboard use of the person here, measured all the time.
     let activity = crate::activity::Watch::start(opts.demo);
+    // Disk health, checked every few hours whether the relay is there or not.
+    let disks = crate::disk_health::Watch::start(opts.demo);
     // "Someone connected" notices (each viewer once in a while).
     let mut notices = crate::notice::Notices::default();
     loop {
-        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power, activity: &activity, notices: &mut notices };
+        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power, activity: &activity, disks: &disks, notices: &mut notices };
         match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check, &mut agent).await {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => backoff = Duration::from_secs(2),
@@ -90,6 +92,7 @@ struct Agent<'a> {
     locate_clicks: &'a mut tokio::sync::mpsc::UnboundedReceiver<Instant>,
     power: &'a mut tokio::sync::mpsc::UnboundedReceiver<PowerEvent>,
     activity: &'a crate::activity::Watch,
+    disks: &'a crate::disk_health::Watch,
     notices: &'a mut crate::notice::Notices,
 }
 
@@ -156,8 +159,19 @@ async fn agent_connection(
     let mut heard = Instant::now();
     let mut activity_tick = tokio::time::interval(crate::activity::SEND_EVERY);
     let mut activity_sent = None;
+    // The newest disk reading goes once per connection (and again when a
+    // newer one is made).
+    let mut disk_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut disks_sent = 0;
     loop {
         tokio::select! {
+            _ = disk_tick.tick() => {
+                if let Some((n, disks)) = agent.disks.newer_than(disks_sent) {
+                    let msg = AgentMsg::DiskHealth { disks };
+                    sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+                    disks_sent = n;
+                }
+            }
             _ = activity_tick.tick() => {
                 // Sent when it changed (the relay forgets it when we go).
                 let now = agent.activity.current();

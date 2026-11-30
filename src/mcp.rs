@@ -256,6 +256,14 @@ impl Mcp {
             let ov = self.overview()?;
             return Ok(vec![text(&list_computers(&ov, a.opt_str("search")))]);
         }
+        if name == "disk_health" {
+            let ov = self.overview()?;
+            let only = match a.opt_str("computer") {
+                Some(c) => Some(find_machine(&ov.machines, c)?.machine.id.clone()),
+                None => None,
+            };
+            return Ok(vec![text(&disk_health(&ov, only.as_deref()))]);
+        }
         if name == "audit_log" || name == "download_audit_logs" {
             let filter = self.audit_filter(&a, name == "audit_log")?;
             return if name == "audit_log" { self.audit_log(&a, &filter) } else { self.download_audit_logs(&a, &filter) };
@@ -958,6 +966,7 @@ possibly with someone working on them: ask before anything destructive.";
 /// Tools that only look (all that `--read-only` leaves).
 const READ_TOOLS: &[&str] = &[
     "list_computers",
+    "disk_health",
     "screenshot",
     "list_files",
     "read_file",
@@ -993,6 +1002,17 @@ fn tool_list() -> Vec<Value> {
             "List computers",
             "The computers on this Farlink relay: name, online or not, operating system, who is signed in, network addresses, screens, load and the administrator's tags.",
             json!({ "search": { "type": "string", "description": "Only computers whose name, hostname, OS, user, address or tag contains this" } }),
+            &[],
+            true,
+        ),
+        tool(
+            "disk_health",
+            "Disk health",
+            "Health of the physical disks of one computer, or of every computer (worst first): verdict (healthy / watch / replace soon / not known) with the reasons, \
+             SSD wear (% of rated life used), temperature, hours in use, errors the disk could not correct, and which drive letters are on it. \
+             From the helper's last check (Windows computers, every 6 hours; kept while a computer is offline). \
+             Use it to find disks that are wearing out or failing before they die.",
+            json!({ "computer": { "type": "string", "description": "Only this computer (name, hostname or id); leave out for all" } }),
             &[],
             true,
         ),
@@ -1502,6 +1522,11 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         if let Some(o) = &m.owner_name {
             out.push_str(&format!("  belongs to: {o}\n"));
         }
+        if let Some(r) = &m.disk_health {
+            let problems = r.problems();
+            let what = if problems.is_empty() { r.level.label().to_string() } else { format!("{} — {}", r.level.label(), problems.join("; ")) };
+            out.push_str(&format!("  disk health: {what} (checked {} ago)\n", crate::util::human_duration(ov.now.saturating_sub(r.checked))));
+        }
         let tags = tag_names(ov, mc);
         if !tags.is_empty() {
             out.push_str(&format!("  tags: {}\n", tags.join(", ")));
@@ -1510,6 +1535,74 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         if !notes.is_empty() {
             out.push_str(&format!("  notes: {}\n", notes.replace('\n', " / ")));
         }
+    }
+    out
+}
+
+/// The disks' health of one computer (`only`) or of all, worst first.
+pub fn disk_health(ov: &Overview, only: Option<&str>) -> String {
+    use crate::disk_health::Level;
+    let mut list: Vec<&MachineView> = ov.machines.iter().filter(|m| only.is_none_or(|id| m.machine.id == id)).collect();
+    list.sort_by_key(|m| (std::cmp::Reverse(m.disk_health.as_ref().map(|r| r.level)), m.machine.name.to_lowercase()));
+    let mut out = String::new();
+    let mut unknown = Vec::new();
+    for m in list {
+        let Some(r) = &m.disk_health else {
+            unknown.push(m.machine.name.as_str());
+            continue;
+        };
+        out.push_str(&format!(
+            "- {} — {} (checked {} ago)\n",
+            m.machine.name,
+            r.level.label(),
+            crate::util::human_duration(ov.now.saturating_sub(r.checked))
+        ));
+        for d in &r.disks {
+            let disk = &d.disk;
+            let mut facts = vec![disk.kind(), crate::disk_health::size_text(disk.size)];
+            if !disk.volumes.is_empty() {
+                facts.push(disk.volumes.join(" "));
+            }
+            if !disk.serial.is_empty() {
+                facts.push(format!("serial {}", disk.serial));
+            }
+            out.push_str(&format!("  * {} ({}) — {}\n", disk.model, facts.join(", "), d.level.label()));
+            let mut nums = Vec::new();
+            if let Some(w) = disk.wear {
+                nums.push(format!("wear {w}% of rated life"));
+            }
+            if let Some(t) = disk.temp {
+                nums.push(format!("{t} °C"));
+            }
+            if let Some(h) = disk.hours {
+                nums.push(format!("{h} hours in use"));
+            }
+            if let Some(e) = disk.read_errors {
+                nums.push(format!("{e} uncorrected read errors"));
+            }
+            if let Some(e) = disk.write_errors {
+                nums.push(format!("{e} uncorrected write errors"));
+            }
+            if !nums.is_empty() {
+                out.push_str(&format!("    {}\n", nums.join(" · ")));
+            }
+            for why in &d.reasons {
+                out.push_str(&format!("    {}: {why}\n", if d.level >= Level::Watch { "why" } else { "note" }));
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        if only.is_some() {
+            out.push_str(&format!(
+                "{}: no disk health yet. Its helper reports it on Windows from version 0.1.36 on, a minute after it starts and then every 6 hours.\n",
+                unknown[0]
+            ));
+        } else {
+            out.push_str(&format!("No disk health (yet) for: {}.\n", unknown.join(", ")));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("No computers yet.\n");
     }
     out
 }
@@ -1926,6 +2019,7 @@ mod tests {
             waking: false,
             asleep: false,
             activity: None,
+            disk_health: None,
         }
     }
 
@@ -2126,6 +2220,31 @@ mod tests {
         let wol = list_computers(&ov, Some("wol"));
         assert!(wol.contains("Office PC") && !wol.contains("Attic"), "by tag: {wol}");
         assert_eq!(list_computers(&ov, Some("zzz")), "No computer matches.");
+
+        // Disk health: a line in the list, the details from disk_health.
+        let mut disks = crate::disk_health::DiskStore::default();
+        disks.record("m2", crate::disk_health::demo_disks(), 7300 - 2 * 3600);
+        ov.machines[0].disk_health = disks.report("m2", 7300);
+        let t = list_computers(&ov, None);
+        assert!(
+            t.contains("disk health: watch — WDC WD10EZEX-08WN4A0: 3 errors it could not correct (not rising) (checked 2 h ago)"),
+            "{t}"
+        );
+        assert!(!t.contains("disk health: healthy"), "Office PC never reported: {t}");
+        let all = disk_health(&ov, None);
+        for want in [
+            "- Attic — watch (checked 2 h ago)",
+            "* Samsung SSD 980 PRO 1TB (NVMe SSD, 1 TB, C:, serial S5GXNF0R123456) — healthy",
+            "wear 7% of rated life · 41 °C · 3120 hours in use · 0 uncorrected read errors",
+            "* WDC WD10EZEX-08WN4A0 (SATA HDD, 1 TB, D:, serial WD-WCC6Y1234567) — watch",
+            "why: 3 errors it could not correct (not rising)",
+            "No disk health (yet) for: Office PC.",
+        ] {
+            assert!(all.contains(want), "{want} in {all}");
+        }
+        let one = disk_health(&ov, Some("m1"));
+        assert!(one.starts_with("Office PC: no disk health yet"), "{one}");
+        assert!(!disk_health(&ov, Some("m2")).contains("Office PC"));
     }
 
     #[test]

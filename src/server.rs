@@ -130,7 +130,12 @@ pub struct Relay {
     pub install_logs: crate::install_log::InstallLogs,
     /// Who connected where and what they did (`<data>/audit/`, see `crate::audit`).
     pub audit: crate::audit::AuditLog,
+    /// Disk health readings and their history (`<data>/disk-health.json`).
+    disks: Mutex<crate::disk_health::DiskStore>,
 }
+
+/// File of [`Relay::disks`] in the data folder.
+const DISK_HEALTH: &str = "disk-health.json";
 
 /// Password checks allowed at the same time.
 const LOGIN_SLOTS: usize = 2;
@@ -220,7 +225,9 @@ impl Relay {
         }
         let install_logs = crate::install_log::InstallLogs::new(cfg.data_dir.join("install-logs"));
         let audit = crate::audit::AuditLog::new(cfg.data_dir.join("audit"), cfg.audit.clone());
+        let disks: crate::disk_health::DiskStore = load_json(&cfg.data_dir.join(DISK_HEALTH));
         let relay = Relay {
+            disks: Mutex::new(disks),
             install_logs,
             audit,
             cfg,
@@ -245,6 +252,15 @@ impl Relay {
             login_slots: tokio::sync::Semaphore::new(LOGIN_SLOTS),
         };
         Ok((Arc::new(relay), first_password))
+    }
+
+    /// Change the disk health readings and save them.
+    fn with_disks(&self, f: impl FnOnce(&mut crate::disk_health::DiskStore)) {
+        let mut d = self.disks.lock().unwrap();
+        f(&mut d);
+        if let Err(e) = save_json(&self.cfg.data_dir.join(DISK_HEALTH), &*d) {
+            log::error!("saving disk health: {e}");
+        }
     }
 
     /// Forget all failed sign-ins (tests).
@@ -1843,6 +1859,10 @@ pub struct MachineView {
     /// while online (helpers from 0.1.34 on; administrator only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<crate::activity::Activity>,
+    /// Health of its physical disks from the last check, kept while it is
+    /// offline (Windows helpers from 0.1.36 on; see `crate::disk_health`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_health: Option<crate::disk_health::DiskReport>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2032,6 +2052,7 @@ pub fn overview(r: &Relay) -> Overview {
                     } else {
                         None
                     },
+                    disk_health: r.disks.lock().unwrap().report(&m.id, now),
                 }
             })
             .collect();
@@ -2466,6 +2487,7 @@ async fn api_remove_machine(
                 s.machine_id == id
             });
             r.load.lock().unwrap().remove(&id);
+            r.with_disks(|d| d.forget(&id));
             if let Some(a) = r.agents.lock().unwrap().remove(&id) {
                 let _ = a.tx.send(AgentMsg::Rejected {
                     reason: "removed by administrator".into(),
@@ -2774,6 +2796,13 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                     Ok(AgentMsg::Activity { mouse, keys }) => {
                         if let Some(a) = r.agents.lock().unwrap().get_mut(&id).filter(|a| a.conn == conn) {
                             a.activity = Some(crate::activity::Activity { mouse: mouse.max(0.0), keys });
+                        }
+                    }
+                    Ok(AgentMsg::DiskHealth { disks }) => {
+                        if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
+                            let bad = disks.iter().filter(|d| d.health != crate::disk_health::Health::Healthy).count();
+                            log::info!("'{name}': health of {} disk(s) ({bad} not reported healthy)", disks.len());
+                            r.with_disks(|d| d.record(&id, disks, now_secs()));
                         }
                     }
                     Ok(AgentMsg::Sleeping) => {
