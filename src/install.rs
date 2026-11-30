@@ -470,6 +470,7 @@ pub fn server_linux_plan(
         stun_port: crate::stun::DEFAULT_PORT,
         extra_stun_servers: crate::config::default_extra_stun(),
         agent_ping: None,
+        audit: Default::default(),
     };
     let mut steps = vec![
         Step::Mkdir("/opt/farlink-server".into()),

@@ -681,6 +681,30 @@ async fn files_go_both_ways_in_control_sessions_only() {
     assert!(done.1.is_none(), "{:?}", done.1);
     assert_eq!(std::fs::read(remote_dir.join("report.bin")).unwrap(), data);
 
+    // A bigger upload: the helper says how much it has written as it goes
+    // (what the viewer sent can be far ahead of that), then that it's done.
+    let big: Vec<u8> = (0..FileChunk::SIZE as u32 * 10).map(|i| (i % 249) as u8).collect();
+    let up = SessionMsg::FsUpload { req: 4, dir: remote_dir.display().to_string(), name: "big.bin".into(), size: big.len() as u64 };
+    send(&mut viewer, &up).await;
+    let pieces: Vec<&[u8]> = big.chunks(FileChunk::SIZE).collect();
+    for (i, p) in pieces.iter().enumerate() {
+        viewer.send(Message::Binary(FileChunk { req: 4, last: i + 1 == pieces.len() }.encode(p).into())).await.unwrap();
+    }
+    let mut reports = Vec::new();
+    loop {
+        match next_json::<SessionMsg>(&mut viewer).await {
+            SessionMsg::FsProgress { req: 4, done } => reports.push(done),
+            SessionMsg::FsDone { req: 4, error, .. } => {
+                assert!(error.is_none(), "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(reports, [FileChunk::PROGRESS_EVERY, 2 * FileChunk::PROGRESS_EVERY]);
+    assert_eq!(std::fs::read(remote_dir.join("big.bin")).unwrap(), big);
+    std::fs::remove_file(remote_dir.join("big.bin")).unwrap();
+
     // List the folder and download the file back.
     send(&mut viewer, &SessionMsg::FsList { req: 2, path: remote_dir.display().to_string() }).await;
     loop {
@@ -1005,6 +1029,7 @@ async fn https_with_certificate_files() {
         stun_port: 0,
         extra_stun_servers: Vec::new(),
         agent_ping: None,
+        audit: Default::default(),
     };
     let (relay, _) = Relay::new(cfg).unwrap();
     let tls_listener = farlink::tls::listen(listener, &tls, &dir).unwrap();
@@ -2726,4 +2751,55 @@ async fn real_helper_reports_its_persons_mouse_and_keyboard_use() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert!(activity.mouse > 0.0, "{activity:?}");
+}
+
+/// On the direct path the relay sees none of the session's messages: the
+/// helper reports what was done on its relay socket, so the audit log still
+/// has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_log_hears_what_happens_on_the_direct_path() {
+    use farlink::net::{ConnState, SessionHandle, Target};
+    use farlink::proto::InputEvent;
+    let s = start_server().await;
+    let machine = real_helper(&s).await;
+    let target = Target::Admin { server: s.url.clone(), token: s.admin.clone(), machine_id: machine.clone(), view_only: false, mcp: false };
+    let h = SessionHandle::start(target, farlink::quality::Quality::preset(farlink::quality::Preset::Fast), true, std::sync::Arc::new(|| {}));
+    wait_for(&h, "direct path", |sh| sh.state == ConnState::Live && sh.route.is_direct()).await;
+
+    let dir = farlink::util::unique_temp_dir("farlink-e2e-audit");
+    let made = dir.join("made-on-direct-path");
+    h.mkdir_remote(&made.display().to_string());
+    h.send(SessionMsg::Input { event: InputEvent::Key { key: "a".into(), down: true } });
+    h.send(SessionMsg::Input { event: InputEvent::Key { key: "a".into(), down: false } });
+    h.send(SessionMsg::Input { event: InputEvent::Text { text: "secret-typed".into() } });
+    h.send_clipboard("copied secret");
+    for _ in 0..100 {
+        if made.is_dir() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(made.is_dir());
+    assert!(h.shared.lock().unwrap().route.is_direct(), "all of this on the direct path");
+    drop(h);
+
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        let (l, _) = s.relay.audit.search(&farlink::audit::Filter { machine: Some(machine.clone()), ..Default::default() }, 100);
+        lines = l;
+        if lines.iter().any(|l| l.contains(r#""event":"disconnect""#)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = lines.join("\n");
+    let event = |e: &str| lines.iter().find(|l| l.contains(&format!(r#""event":"{e}""#))).unwrap_or_else(|| panic!("no {e} in\n{log}"));
+    assert!(event("connect").contains(r#""client":"app""#), "{log}");
+    assert!(event("path").contains(r#""path":"direct""#), "{log}");
+    assert!(event("mkdir").contains("made-on-direct-path"), "{log}");
+    assert!(event("clipboard_in").contains(r#""chars":13"#), "{log}");
+    // Typing is counted when the session ends (or once a minute), never kept.
+    assert!(event("input").contains(r#""chars":12"#) && event("input").contains(r#""keys":1"#), "{log}");
+    assert!(!log.contains("secret"), "typed and copied text never reach the log:\n{log}");
+    let _ = std::fs::remove_dir_all(dir);
 }

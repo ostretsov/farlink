@@ -126,6 +126,8 @@ pub struct Relay {
     login_slots: tokio::sync::Semaphore,
     /// What installers showed on the remote computers (`<data>/install-logs/`).
     pub install_logs: crate::install_log::InstallLogs,
+    /// Who connected where and what they did (`<data>/audit/`, see `crate::audit`).
+    pub audit: crate::audit::AuditLog,
 }
 
 /// Password checks allowed at the same time.
@@ -215,8 +217,10 @@ impl Relay {
             log::warn!("saving update status: {e}");
         }
         let install_logs = crate::install_log::InstallLogs::new(cfg.data_dir.join("install-logs"));
+        let audit = crate::audit::AuditLog::new(cfg.data_dir.join("audit"), cfg.audit.clone());
         let relay = Relay {
             install_logs,
+            audit,
             cfg,
             state_path,
             store: Mutex::new(store),
@@ -853,6 +857,9 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/install-logs", get(api_install_logs))
         .route("/api/install-logs.zip", get(api_install_logs_zip))
         .route("/api/install-logs/{id}", get(api_install_log))
+        .route("/api/audit", get(api_audit))
+        .route("/api/audit/files", get(api_audit_files))
+        .route("/api/audit/files/{name}", get(api_audit_file))
         .route("/download/{target}/{file}", get(download))
         .route("/api/update", get(api_update))
         .route("/api/login", post(api_login))
@@ -947,11 +954,13 @@ impl
 /// same machine the proxy's `X-Forwarded-For` / `X-Real-IP` counts; from
 /// anywhere else those headers are ignored (anyone could send them).
 fn client_key(ext: &axum::http::Extensions, headers: &HeaderMap) -> String {
-    let Some(axum::extract::ConnectInfo(ClientAddr(peer))) =
-        ext.get::<axum::extract::ConnectInfo<ClientAddr>>()
-    else {
-        return "unknown".into();
-    };
+    client_ip(ext, headers).map_or_else(|| "unknown".into(), crate::guard::client_key)
+}
+
+/// The client's address (a proxy on this machine may name it, see `client_key`).
+fn client_ip(ext: &axum::http::Extensions, headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    let axum::extract::ConnectInfo(ClientAddr(peer)) =
+        ext.get::<axum::extract::ConnectInfo<ClientAddr>>()?;
     if peer.ip().is_loopback() {
         let forwarded = headers
             .get("x-forwarded-for")
@@ -959,11 +968,52 @@ fn client_key(ext: &axum::http::Extensions, headers: &HeaderMap) -> String {
             .and_then(|v| v.rsplit(',').next())
             .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
             .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok());
-        if let Some(ip) = forwarded {
-            return crate::guard::client_key(ip);
+        if forwarded.is_some() {
+            return forwarded;
         }
     }
-    crate::guard::client_key(peer.ip())
+    Some(peer.ip())
+}
+
+/// What a request came from, for the audit log: "mcp" / "app" (they say so,
+/// `net::CLIENT_HEADER`), "browser" (browsers always send these headers on
+/// fetches and WebSockets), else unknown. A label only: it grants nothing.
+fn client_kind(headers: &HeaderMap) -> &'static str {
+    match headers.get(crate::net::CLIENT_HEADER).and_then(|v| v.to_str().ok()) {
+        Some("mcp") => "mcp",
+        Some("app") => "app",
+        _ if headers.contains_key("origin") || headers.contains_key("sec-fetch-site") => "browser",
+        _ => "",
+    }
+}
+
+impl Relay {
+    /// Who is asking, for the audit log.
+    fn actor(&self, who: &Who, ext: &axum::http::Extensions, headers: &HeaderMap) -> crate::audit::Actor {
+        let (role, name) = match who {
+            Who::Admin => ("admin", "admin".to_string()),
+            Who::User(_) => ("person", self.read_store(|s| s.display_name(who))),
+        };
+        crate::audit::Actor {
+            role,
+            name,
+            client: client_kind(headers),
+            ip: client_ip(ext, headers).map(|ip| ip.to_string()).unwrap_or_default(),
+        }
+    }
+
+    /// A computer's name now ("" if unknown).
+    fn computer_name(&self, id: &str) -> String {
+        self.read_store(|s| s.machines.get(id).map(|m| m.name.clone()).unwrap_or_default())
+    }
+
+    /// An audit line for an API call on computer `machine` ("" = none) by
+    /// whoever signed this request.
+    fn api_entry(&self, event: &str, ext: &axum::http::Extensions, headers: &HeaderMap, machine: &str) -> crate::audit::Entry {
+        let who = who(self, headers).unwrap_or(Who::Admin);
+        let e = crate::audit::Entry::new(event).by(&self.actor(&who, ext, headers));
+        if machine.is_empty() { e } else { e.on(machine, &self.computer_name(machine)) }
+    }
 }
 
 /// Background jobs: expire link sessions, prune old links, push updates.
@@ -1421,6 +1471,84 @@ async fn install_log_upload(
     }
 }
 
+/// Most audit lines one search answers.
+pub const AUDIT_MAX_LINES: usize = 5000;
+
+/// Audit log lines (administrator): `machine` (id), `from`/`to` (UTC days
+/// `2026-11-30`, both included), `q` (text, any case), `limit` (newest kept,
+/// default 500). Answers `{lines: [JSON text, oldest first], more}`.
+async fn api_audit(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let day = |k: &str| q.get(k).map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    let (from, to) = (day("from"), day("to"));
+    if [&from, &to].into_iter().flatten().any(|d| !crate::audit::valid_day(d)) {
+        return bad("Days look like 2026-11-30");
+    }
+    let filter = crate::audit::Filter {
+        machine: q.get("machine").filter(|m| !m.is_empty()).cloned(),
+        from,
+        to,
+        text: q.get("q").filter(|t| !t.is_empty()).cloned(),
+    };
+    let limit = q
+        .get("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(500)
+        .clamp(1, AUDIT_MAX_LINES);
+    let r2 = r.clone();
+    let (lines, more) = tokio::task::spawn_blocking(move || r2.audit.search(&filter, limit))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "lines": lines, "more": more })).into_response()
+}
+
+/// The audit log's files, oldest first (administrator).
+async fn api_audit_files(State(r): State<Shared>, headers: HeaderMap) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let r2 = r.clone();
+    let files = tokio::task::spawn_blocking(move || r2.audit.files())
+        .await
+        .unwrap_or_default();
+    Json(json!({ "files": files })).into_response()
+}
+
+/// One audit log file as stored (administrator): `.jsonl` or `.jsonl.gz`.
+async fn api_audit_file(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let r2 = r.clone();
+    let n = name.clone();
+    let Some(data) = tokio::task::spawn_blocking(move || r2.audit.read_file(&n))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "No such audit log file"}))).into_response();
+    };
+    let kind = if name.ends_with(".gz") { "application/gzip" } else { "application/x-ndjson" };
+    (
+        [
+            (header::CONTENT_TYPE, kind.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        ],
+        data,
+    )
+        .into_response()
+}
+
 /// Machine id -> name, for naming the computers logs created.
 fn machine_names(r: &Relay) -> HashMap<String, String> {
     r.read_store(|s| {
@@ -1629,6 +1757,7 @@ async fn api_login(
     match ok {
         Some((t, who, name)) => {
             r.login_guard.lock().unwrap().succeeded(&addr);
+            r.audit.record(crate::audit::Entry::new("sign_in").by(&r.actor(&who, &ext, &headers)));
             let role = if who == Who::Admin { "admin" } else { "user" };
             Json(json!({"token": t, "role": role, "name": name})).into_response()
         }
@@ -1638,6 +1767,13 @@ async fn api_login(
                 .unwrap()
                 .failed(&addr, &req.username, now_secs());
             log::info!("wrong password from {addr}");
+            let name: String = req.username.chars().take(80).collect();
+            r.audit.record(
+                crate::audit::Entry::new("sign_in_failed")
+                    .with("name", if name.is_empty() { "admin".to_string() } else { name })
+                    .with("ip", client_ip(&ext, &headers).map(|ip| ip.to_string()).unwrap_or_default())
+                    .with("client", client_kind(&headers)),
+            );
             tokio::time::sleep(Duration::from_millis(800)).await; // slow down guessing
             (
                 StatusCode::UNAUTHORIZED,
@@ -2067,6 +2203,7 @@ struct RenameReq {
 
 async fn api_rename(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<RenameReq>,
@@ -2074,8 +2211,12 @@ async fn api_rename(
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
+    let entry = r.api_entry("rename", &ext, &headers, &id);
     match r.with_store(|s| s.rename_machine(&id, &req.name)) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            r.audit.record(entry.with("to", r.computer_name(&id)));
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => bad(e),
     }
 }
@@ -2087,6 +2228,7 @@ struct NotesReq {
 
 async fn api_notes(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<NotesReq>,
@@ -2095,7 +2237,10 @@ async fn api_notes(
         return unauthorized();
     }
     match r.with_store(|s| s.set_notes(&id, &req.notes)) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            r.audit.record(r.api_entry("notes", &ext, &headers, &id).with("chars", req.notes.chars().count()));
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => bad(e),
     }
 }
@@ -2152,6 +2297,7 @@ struct MachineTagsReq {
 /// Replace a computer's tags (admin).
 async fn api_machine_tags(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<MachineTagsReq>,
@@ -2160,7 +2306,14 @@ async fn api_machine_tags(
         return unauthorized();
     }
     match r.with_store(|s| s.set_machine_tags(&id, &req.tags)) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            let names: Vec<String> = r.read_store(|s| {
+                let ids = s.machines.get(&id).map(|m| m.tags.clone()).unwrap_or_default();
+                ids.iter().filter_map(|t| s.tags.get(t).map(|t| t.name.clone())).collect()
+            });
+            r.audit.record(r.api_entry("tags", &ext, &headers, &id).with("tags", names));
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => bad(e),
     }
 }
@@ -2186,6 +2339,7 @@ async fn api_preview(
 /// One screen of a computer at full size, for "Take screenshot" (same access as previews).
 async fn api_screenshot(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path((id, index)): Path<(String, u8)>,
 ) -> Response {
@@ -2196,7 +2350,10 @@ async fn api_screenshot(
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
     match r.preview(&id, Some(index)).await {
-        Ok(p) => Json(p).into_response(),
+        Ok(p) => {
+            r.audit.record(r.api_entry("screenshot", &ext, &headers, &id).with("screen", index));
+            Json(p).into_response()
+        }
         Err((code, msg)) => (code, msg).into_response(),
     }
 }
@@ -2204,6 +2361,7 @@ async fn api_screenshot(
 /// Make a computer's helper install the published version now (administrator).
 async fn api_update_machine(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -2211,7 +2369,10 @@ async fn api_update_machine(
         return unauthorized();
     }
     match r.force_update(&id) {
-        Ok(v) => Json(json!({"ok": true, "version": v})).into_response(),
+        Ok(v) => {
+            r.audit.record(r.api_entry("update", &ext, &headers, &id).with("version", v.clone()));
+            Json(json!({"ok": true, "version": v})).into_response()
+        }
         Err(e) => bad(e),
     }
 }
@@ -2220,6 +2381,7 @@ async fn api_update_machine(
 /// it belongs to. Temporary links have no sign-in, so never.
 async fn api_wake(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -2230,20 +2392,29 @@ async fn api_wake(
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
     match r.wake(&id) {
-        Ok(via) => Json(json!({"ok": true, "via": via})).into_response(),
+        Ok(via) => {
+            r.audit.record(r.api_entry("wake", &ext, &headers, &id).with("via", via.clone()));
+            Json(json!({"ok": true, "via": via})).into_response()
+        }
         Err(e) => bad(e),
     }
 }
 
 /// Update every online helper that is older than the published version.
-async fn api_update_all(State(r): State<Shared>, headers: HeaderMap) -> Response {
+async fn api_update_all(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
     if r.release_version().is_none() {
         return bad("No version is published for computers yet");
     }
-    Json(json!({"ok": true, "updating": r.force_update_all()})).into_response()
+    let updating = r.force_update_all();
+    r.audit.record(r.api_entry("update_all", &ext, &headers, "").with("computers", json!(updating)));
+    Json(json!({"ok": true, "updating": updating})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2254,6 +2425,7 @@ struct LocateReq {
 /// Shows (or hides) the "Locate" tray icon on every computer (admin).
 async fn api_locate(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<LocateReq>,
 ) -> Response {
@@ -2261,19 +2433,23 @@ async fn api_locate(
         return unauthorized();
     }
     r.set_locate(req.on);
+    r.audit.record(r.api_entry("locate", &ext, &headers, "").with("on", req.on));
     Json(json!({"ok": true, "locate": req.on})).into_response()
 }
 
 async fn api_remove_machine(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
+    let entry = r.api_entry("remove_computer", &ext, &headers, &id);
     match r.with_store(|s| s.remove_machine(&id)) {
         Ok(_) => {
+            r.audit.record(entry);
             r.kill_sessions("This computer was removed by the administrator", |s| {
                 s.machine_id == id
             });
@@ -2300,6 +2476,7 @@ pub struct GrantReq {
 
 async fn api_create_grant(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<GrantReq>,
 ) -> Response {
@@ -2316,6 +2493,12 @@ async fn api_create_grant(
         )
     }) {
         Ok(g) => {
+            r.audit.record(
+                r.api_entry("link_created", &ext, &headers, &req.machine_id)
+                    .with("label", req.label.clone())
+                    .with("view_only", req.view_only)
+                    .with("minutes", req.minutes),
+            );
             Json(json!({"token": g.token, "url": r.grant_url(&g.token), "expires": g.expires}))
                 .into_response()
         }
@@ -2325,13 +2508,18 @@ async fn api_create_grant(
 
 async fn api_revoke(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
+    let grant = r.read_store(|s| s.grants.get(&token).map(|g| (g.machine_id.clone(), g.label.clone())));
     let changed = r.with_store(|s| s.revoke(&token));
+    if let Some((machine, label)) = grant {
+        r.audit.record(r.api_entry("link_withdrawn", &ext, &headers, &machine).with("label", label));
+    }
     let ended = r.kill_sessions("The administrator withdrew this access", |s| {
         s.grant.as_deref() == Some(token.as_str())
     });
@@ -2340,13 +2528,18 @@ async fn api_revoke(
 
 async fn api_end_session(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
+    let machine = r.sessions.lock().unwrap().get(&id).map(|e| e.view.machine_id.clone());
     let n = r.kill_sessions("The administrator ended this session", |s| s.id == id);
+    if let Some(machine) = machine {
+        r.audit.record(r.api_entry("end_session", &ext, &headers, &machine).session(&id));
+    }
     Json(json!({"ok": n > 0})).into_response()
 }
 
@@ -2652,6 +2845,8 @@ async fn ws_host_session(
 
 async fn ws_view(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
     Path(machine): Path<String>,
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
@@ -2665,6 +2860,7 @@ async fn ws_view(
     if !allowed {
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
+    let mut actor = r.actor(&who, &ext, &headers);
     let user = match who {
         Who::User(id) => Some(id),
         Who::Admin => None,
@@ -2672,18 +2868,21 @@ async fn ws_view(
     let view_only = q.get("view_only").is_some_and(|v| v == "1" || v == "true");
     // Only a label for the session list: it grants nothing.
     let mcp = q.get("client").is_some_and(|c| c == "mcp");
+    actor.client = if mcp { "mcp" } else if actor.client == "browser" { "browser" } else { "app" };
     ws.max_message_size(1 << 20)
         .on_upgrade(move |socket| {
             let by = match &user {
                 Some(_) => ConnectedBy::Person { name: name.clone() },
                 None => ConnectedBy::Admin { assistant: mcp },
             };
-            viewer_loop(r, socket, machine, view_only, None, user, name, mcp, by)
+            viewer_loop(r, socket, machine, view_only, None, user, name, mcp, by, actor)
         })
 }
 
 async fn ws_guest(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
     Path(token): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -2705,9 +2904,15 @@ async fn ws_guest(
     } else {
         format!("Link: {label}")
     };
+    let actor = crate::audit::Actor {
+        role: "link",
+        name: label.clone(),
+        client: if client_kind(&headers) == "browser" { "browser" } else { "app" },
+        ip: client_ip(&ext, &headers).map(|ip| ip.to_string()).unwrap_or_default(),
+    };
     let by = ConnectedBy::Link { label };
     ws.max_message_size(1 << 20).on_upgrade(move |socket| {
-        viewer_loop(r, socket, machine, view_only, Some(token), None, who, false, by)
+        viewer_loop(r, socket, machine, view_only, Some(token), None, who, false, by, actor)
     })
 }
 
@@ -2737,6 +2942,7 @@ pub fn viewer_message_allowed(text: &str, view_only: bool, shell: bool) -> bool 
                         | SessionMsg::ViewMode { .. }
                         | SessionMsg::Timing { .. }
                         | SessionMsg::DirectInfo { .. }
+                        | SessionMsg::Audit { .. }
                 )
         }
         Err(_) => false,
@@ -2759,8 +2965,11 @@ async fn viewer_loop(
     who: String,
     mcp: bool,
     by: ConnectedBy,
+    actor: crate::audit::Actor,
 ) {
     let (mut vs, mut vr) = viewer.split();
+    let computer = r.computer_name(&machine);
+    let mode_word = |v: bool| if v { "view" } else { "control" };
     // A view-only temporary link stays view-only; everyone else may switch.
     let locked = grant.is_some() && view_only;
     // The remote shell: the administrator only (no person, no temporary link).
@@ -2770,10 +2979,24 @@ async fn viewer_loop(
         match r.open_session(&machine, view_only, shell, grant, user, who, mcp, by).await {
             Ok(x) => x,
             Err(reason) => {
+                r.audit.record(
+                    crate::audit::Entry::new("connect_failed")
+                        .on(&machine, &computer)
+                        .by(&actor)
+                        .with("mode", mode_word(view_only))
+                        .with("reason", reason.clone()),
+                );
                 send_closed(&mut vs, &reason).await;
                 return;
             }
         };
+    let started = Instant::now();
+    // Every line of this session names the computer, the session and who.
+    let session_entry = {
+        let (machine, computer, session_id, actor) = (machine.clone(), computer.clone(), session_id.clone(), actor.clone());
+        move |event: &str| crate::audit::Entry::new(event).on(&machine, &computer).session(&session_id).by(&actor)
+    };
+    r.audit.record(session_entry("connect").with("mode", mode_word(view_only)).with("shell", shell));
     let mode = |v: bool| {
         Message::Text(
             serde_json::to_string(&SessionMsg::ViewMode {
@@ -2802,12 +3025,28 @@ async fn viewer_loop(
     // Pictures (host → viewer) flow in their own task: a big picture on its
     // way to a slow viewer never holds up mouse, keys and acks going back.
     let (to_viewer, mut to_viewer_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-    let (down_r, down_session) = (r.clone(), session_id.clone());
+    let (down_r, down_session, down_entry) = (r.clone(), session_id.clone(), session_entry.clone());
+    // The viewer can't be reached any more: the session ends, but this task
+    // goes on reading the helper until it closes, for its last audit reports.
+    let viewer_gone = Arc::new(tokio::sync::Notify::new());
+    let down_gone = viewer_gone.clone();
     let mut down = tokio::spawn(async move {
+        let (mut viewer_ok, mut relay_open) = (true, true);
         let reason = loop {
             tokio::select! {
                 m = hr.next() => match m {
                     Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                        // What the helper did, for the audit log: never for the viewer.
+                        if let Message::Text(t) = &msg
+                            && t.as_str().starts_with(r#"{"t":"audit""#)
+                        {
+                            if let Ok(SessionMsg::Audit { action }) = serde_json::from_str(t.as_str()) {
+                                let mut e = down_entry(action.event());
+                                e.details = action.details();
+                                down_r.audit.record(e);
+                            }
+                            continue;
+                        }
                         if let Message::Text(t) = &msg
                             && !host_message_allowed(t.as_str(), down_view_only.load(std::sync::atomic::Ordering::Relaxed))
                         {
@@ -2817,18 +3056,39 @@ async fn viewer_loop(
                         if let Message::Text(t) = &msg
                             && t.as_str().starts_with(r#"{"t":"path_switch""#)
                             && let Ok(SessionMsg::PathSwitch { direct }) = serde_json::from_str(t.as_str())
-                            && let Some(e) = down_r.sessions.lock().unwrap().get_mut(&down_session)
                         {
-                            e.view.direct = direct;
+                            let changed = down_r.sessions.lock().unwrap().get_mut(&down_session).is_some_and(|e| {
+                                let changed = e.view.direct != direct;
+                                e.view.direct = direct;
+                                changed
+                            });
+                            if changed {
+                                down_r.audit.record(down_entry("path").with("path", if direct { "direct" } else { "relay" }));
+                            }
                         }
-                        if vs.send(msg).await.is_err() { break String::new(); }
+                        if viewer_ok && vs.send(msg).await.is_err() {
+                            viewer_ok = false;
+                            down_gone.notify_one();
+                        }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break "The remote computer ended the session".to_string(),
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        break if relay_open && viewer_ok { "The remote computer ended the session".to_string() } else { String::new() };
+                    }
                     _ => {}
                 },
-                m = to_viewer_rx.recv() => match m {
-                    Some(m) => if vs.send(m).await.is_err() { break String::new(); },
-                    None => break String::new(),
+                m = to_viewer_rx.recv(), if relay_open => match m {
+                    // The end of the session (`Closed` went just before): nothing more for the viewer.
+                    Some(Message::Close(_)) => {
+                        if viewer_ok {
+                            let _ = vs.close().await;
+                        }
+                        viewer_ok = false;
+                    }
+                    Some(m) => if viewer_ok && vs.send(m).await.is_err() {
+                        viewer_ok = false;
+                        down_gone.notify_one();
+                    },
+                    None => relay_open = false,
                 },
             }
         };
@@ -2847,6 +3107,7 @@ async fn viewer_loop(
                             if let Some(e) = r.sessions.lock().unwrap().get_mut(&session_id) {
                                 e.view.view_only = view_only;
                             }
+                            r.audit.record(session_entry("mode").with("mode", mode_word(view_only)));
                             let m = SessionMsg::SetViewOnly { view_only };
                             if hs.send(Message::Text(serde_json::to_string(&m).unwrap().into())).await.is_err() {
                                 break "The remote computer disconnected".to_string();
@@ -2873,6 +3134,7 @@ async fn viewer_loop(
                 finished = Some(vs);
                 break reason;
             },
+            _ = viewer_gone.notified() => break String::new(),
             _ = kill.changed() => {
                 break kill.borrow().clone().unwrap_or_else(|| "Session ended".into());
             }
@@ -2886,17 +3148,28 @@ async fn viewer_loop(
         .send(Message::Text(serde_json::to_string(&bye).unwrap().into()))
         .await;
     let _ = hs.close().await;
-    drop(to_viewer);
     let vs = match finished {
         Some(vs) => Some(vs),
-        None => match tokio::time::timeout(Duration::from_secs(5), &mut down).await {
-            Ok(Ok((vs, _))) => Some(vs),
-            _ => {
-                down.abort();
-                None
+        None => {
+            // The viewer hears why at once; the helper task still reads the
+            // helper's last audit reports until it closes (5 s at most).
+            if !reason.is_empty() {
+                let closed = SessionMsg::Closed { reason: reason.clone() };
+                let _ = to_viewer.send(Message::Text(serde_json::to_string(&closed).unwrap().into()));
+                let _ = to_viewer.send(Message::Close(None));
             }
-        },
+            drop(to_viewer);
+            if tokio::time::timeout(Duration::from_secs(5), &mut down).await.is_err() {
+                down.abort();
+            }
+            None
+        }
     };
+    r.audit.record(
+        session_entry("disconnect")
+            .with("secs", started.elapsed().as_secs())
+            .with("reason", if reason.is_empty() { "viewer left".to_string() } else { reason.clone() }),
+    );
     if let Some(mut vs) = vs
         && !reason.is_empty()
     {

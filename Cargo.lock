@@ -1309,6 +1309,7 @@ dependencies = [
  "dirs",
  "eframe",
  "env_logger",
+ "flate2",
  "futures-util",
  "hex",
  "image",

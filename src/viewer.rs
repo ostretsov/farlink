@@ -774,10 +774,11 @@ fn files_window(ui: &mut egui::Ui, s: &mut OpenSession) -> bool {
                 ui.horizontal(|ui| {
                     ui.label(if t.upload { "Upload" } else { "Download" });
                     ui.label(RichText::new(&t.name).strong());
-                    let frac = if t.total == 0 { 1.0 } else { t.done as f32 / t.total as f32 };
+                    let got = t.progress();
+                    let frac = if t.total == 0 { 1.0 } else { got as f32 / t.total as f32 };
                     match &t.state {
                         TransferState::Running => {
-                            ui.add(egui::ProgressBar::new(frac).desired_width(200.0).text(format!("{} of {}", format_size(t.done), format_size(t.total))));
+                            ui.add(egui::ProgressBar::new(frac).desired_width(200.0).text(format!("{} of {}", format_size(got), format_size(t.total))));
                         }
                         TransferState::Done => {
                             ui.label(RichText::new(format!("done · {}", format_size(t.total))).color(OK));

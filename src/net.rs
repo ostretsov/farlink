@@ -41,6 +41,21 @@ fn api_error(e: ureq::Error) -> anyhow::Error {
     }
 }
 
+/// Request header naming the program that calls the API ("app" or "mcp"),
+/// for the relay's audit log. A label only: it grants nothing.
+pub const CLIENT_HEADER: &str = "x-farlink-client";
+
+static CLIENT_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// This process is `farlink mcp` (its API calls say "mcp", else "app").
+pub fn set_client_name(name: &'static str) {
+    let _ = CLIENT_NAME.set(name);
+}
+
+fn client_name() -> &'static str {
+    CLIENT_NAME.get().copied().unwrap_or("app")
+}
+
 /// HTTP calls to the admin API (blocking — call from a background thread).
 #[derive(Clone, Debug)]
 pub struct Api {
@@ -53,6 +68,7 @@ impl Api {
     pub fn login(server: &str, username: &str, password: &str) -> Result<String> {
         let url = format!("{}/api/login", server.trim_end_matches('/'));
         let mut r = ureq::post(&url)
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "username": username, "password": password }))
             .map_err(api_error)?;
         let v: serde_json::Value = r.body_mut().read_json()?;
@@ -73,6 +89,7 @@ impl Api {
     pub fn overview(&self) -> Result<Overview> {
         let mut r = ureq::get(&self.url("/api/overview"))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .call()
             .map_err(api_error)?;
         Ok(r.body_mut().read_json()?)
@@ -83,6 +100,7 @@ impl Api {
         let mut r =
             ureq::get(&self.url(&format!("/api/machines/{}/preview", url_encode(machine_id))))
                 .header("Authorization", &self.auth())
+                .header(CLIENT_HEADER, client_name())
                 .call()
                 .map_err(|e| match e {
                     ureq::Error::StatusCode(503) => anyhow!("This computer is offline right now"),
@@ -94,6 +112,57 @@ impl Api {
         Ok(r.body_mut().read_json()?)
     }
 
+    /// Audit log lines (administrator; see `server::api_audit`): oldest
+    /// first, and whether older matching lines were left out.
+    pub fn audit(&self, filter: &crate::audit::Filter, limit: usize) -> Result<(Vec<String>, bool)> {
+        let mut q = vec![format!("limit={limit}")];
+        let mut add = |k: &str, v: &Option<String>| {
+            if let Some(v) = v {
+                q.push(format!("{k}={}", url_encode(v)));
+            }
+        };
+        add("machine", &filter.machine);
+        add("from", &filter.from);
+        add("to", &filter.to);
+        add("q", &filter.text);
+        let mut r = ureq::get(&self.url(&format!("/api/audit?{}", q.join("&"))))
+            .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
+            .call()
+            .map_err(api_error)?;
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            lines: Vec<String>,
+            more: bool,
+        }
+        let a: Answer = r.body_mut().with_config().limit(256 << 20).read_json()?;
+        Ok((a.lines, a.more))
+    }
+
+    /// The audit log's files, oldest first (administrator).
+    pub fn audit_files(&self) -> Result<Vec<crate::audit::FileInfo>> {
+        let mut r = ureq::get(&self.url("/api/audit/files"))
+            .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
+            .call()
+            .map_err(api_error)?;
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            files: Vec<crate::audit::FileInfo>,
+        }
+        Ok(r.body_mut().read_json::<Answer>()?.files)
+    }
+
+    /// One audit log file as stored (`.jsonl` or `.jsonl.gz`).
+    pub fn audit_file(&self, name: &str) -> Result<Vec<u8>> {
+        let mut r = ureq::get(&self.url(&format!("/api/audit/files/{}", url_encode(name))))
+            .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
+            .call()
+            .map_err(api_error)?;
+        Ok(r.body_mut().with_config().limit(256 << 20).read_to_vec()?)
+    }
+
     /// One screen at full size, taken by the computer's helper right now.
     /// Older helpers answer with the small preview pictures instead.
     pub fn screenshot(&self, machine_id: &str, index: u8) -> Result<Frame> {
@@ -102,6 +171,7 @@ impl Api {
             url_encode(machine_id)
         )))
         .header("Authorization", &self.auth())
+        .header(CLIENT_HEADER, client_name())
         .config()
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
@@ -128,6 +198,7 @@ impl Api {
     ) -> Result<String> {
         let mut r = ureq::post(&self.url("/api/grants"))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "machine_id": machine_id, "minutes": minutes, "view_only": view_only, "label": label }))
             .map_err(api_error)?;
         let v: serde_json::Value = r.body_mut().read_json()?;
@@ -141,6 +212,7 @@ impl Api {
     pub fn rename(&self, machine_id: &str, name: &str) -> Result<()> {
         ureq::post(&self.url(&format!("/api/machines/{machine_id}/rename")))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name }))
             .map_err(api_error)?;
         Ok(())
@@ -150,6 +222,7 @@ impl Api {
     pub fn set_notes(&self, machine_id: &str, notes: &str) -> Result<()> {
         ureq::post(&self.url(&format!("/api/machines/{}/notes", url_encode(machine_id))))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "notes": notes }))
             .map_err(api_error)?;
         Ok(())
@@ -159,6 +232,7 @@ impl Api {
     pub fn set_machine_tags(&self, machine_id: &str, tags: &[String]) -> Result<()> {
         ureq::post(&self.url(&format!("/api/machines/{}/tags", url_encode(machine_id))))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "tags": tags }))
             .map_err(api_error)?;
         Ok(())
@@ -168,6 +242,7 @@ impl Api {
     pub fn create_tag(&self, name: &str, color: &str) -> Result<crate::grants::Tag> {
         let mut r = ureq::post(&self.url("/api/tags"))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name, "color": color }))
             .map_err(api_error)?;
         Ok(r.body_mut().read_json()?)
@@ -177,6 +252,7 @@ impl Api {
     pub fn edit_tag(&self, id: &str, name: &str, color: &str) -> Result<()> {
         ureq::post(&self.url(&format!("/api/tags/{}", url_encode(id))))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name, "color": color }))
             .map_err(api_error)?;
         Ok(())
@@ -186,6 +262,7 @@ impl Api {
     pub fn delete_tag(&self, id: &str) -> Result<()> {
         ureq::delete(&self.url(&format!("/api/tags/{}", url_encode(id))))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .call()
             .map_err(api_error)?;
         Ok(())
@@ -212,6 +289,7 @@ impl Api {
     pub fn set_locate(&self, on: bool) -> Result<()> {
         ureq::post(&self.url("/api/locate"))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "on": on }))
             .map_err(api_error)?;
         Ok(())
@@ -234,6 +312,7 @@ impl Api {
             .http_status_as_error(false)
             .build()
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_empty()
             .map_err(api_error)?;
         let status = r.status().as_u16();
@@ -250,6 +329,7 @@ impl Api {
     pub fn revoke(&self, token: &str) -> Result<()> {
         ureq::delete(&self.url(&format!("/api/grants/{token}")))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .call()
             .map_err(api_error)?;
         Ok(())
@@ -258,6 +338,7 @@ impl Api {
     pub fn logout(&self) {
         let _ = ureq::post(&self.url("/api/logout"))
             .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
             .send_empty();
     }
 }
@@ -659,14 +740,27 @@ pub struct Transfer {
     pub req: u32,
     pub name: String,
     pub upload: bool,
+    /// Bytes moved: received (download) or sent from here (upload).
     pub done: u64,
     pub total: u64,
+    /// Upload: bytes the helper says it has written (`FsProgress`). `None`
+    /// until it says so (older helpers never do): what was sent from here
+    /// may still be on its way.
+    pub confirmed: Option<u64>,
     pub state: TransferState,
     /// Where it is (or will be) on this computer.
     pub local: PathBuf,
     /// Upload: where it went on the remote computer (its name may have
     /// changed, files are never overwritten).
     pub remote: Option<String>,
+}
+
+impl Transfer {
+    /// How far it got as far as is known: for an upload what the helper
+    /// confirmed (else what was sent from here).
+    pub fn progress(&self) -> u64 {
+        self.confirmed.unwrap_or(self.done)
+    }
 }
 
 impl SessionShared {
@@ -713,12 +807,20 @@ impl SessionShared {
                     }
                 }
             }
+            SessionMsg::FsProgress { req, done } => {
+                if let Some(t) = self.transfer(req)
+                    && t.upload
+                {
+                    t.confirmed = Some(done.min(t.total));
+                }
+            }
             SessionMsg::FsDone { req, error, path } => {
                 self.downloads.remove(&req);
                 self.fs_done = Some((req, error.clone()));
                 if let Some(t) = self.transfer(req) {
                     if t.upload && error.is_none() {
                         t.remote = Some(path);
+                        t.confirmed = Some(t.total);
                     }
                     t.state = match error {
                         Some(e) => TransferState::Failed(e),
@@ -901,6 +1003,7 @@ impl SessionShared {
                 Ok(
                     m @ (SessionMsg::FsListing { .. }
                     | SessionMsg::FsBegin { .. }
+                    | SessionMsg::FsProgress { .. }
                     | SessionMsg::FsDone { .. }),
                 ) => self.file_message(m),
                 Ok(m @ (SessionMsg::ShellOutput { .. } | SessionMsg::ShellDone { .. })) => {
@@ -1395,6 +1498,7 @@ impl SessionHandle {
                 upload: false,
                 done: 0,
                 total: remote.size,
+                confirmed: None,
                 state: TransferState::Running,
                 local: local_dir.join(&remote.name),
                 remote: None,
@@ -1425,6 +1529,7 @@ impl SessionHandle {
                 upload: true,
                 done: 0,
                 total: size,
+                confirmed: None,
                 state: TransferState::Running,
                 local: local.clone(),
                 remote: None,
@@ -1924,6 +2029,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn helper_progress_is_how_far_an_upload_got() {
+        let mut s = SessionShared::new(false);
+        let transfer = |req, upload| Transfer {
+            req,
+            name: "big.bin".into(),
+            upload,
+            done: 0,
+            total: 5_000_000,
+            confirmed: None,
+            state: TransferState::Running,
+            local: PathBuf::from("big.bin"),
+            remote: None,
+        };
+        s.transfers.push(transfer(1, true));
+        s.transfers.push(transfer(2, false));
+        // Everything handed to the connection: that's not yet arrived.
+        s.transfer(1).unwrap().done = 5_000_000;
+        assert_eq!(s.transfer(1).unwrap().progress(), 5_000_000);
+        let progress = |req, done| {
+            Message::Text(serde_json::to_string(&SessionMsg::FsProgress { req, done }).unwrap().into())
+        };
+        let q = Quality::default();
+        s.apply_decoded(&progress(1, 1_048_576), None, &q);
+        assert_eq!(s.transfer(1).unwrap().confirmed, Some(1_048_576));
+        assert_eq!(s.transfer(1).unwrap().progress(), 1_048_576);
+        assert_eq!(s.transfer(1).unwrap().state, TransferState::Running);
+        // Never more than the file, never for downloads or unknown requests.
+        s.apply_decoded(&progress(1, 9_999_999), None, &q);
+        assert_eq!(s.transfer(1).unwrap().confirmed, Some(5_000_000));
+        s.apply_decoded(&progress(2, 1_000), None, &q);
+        s.apply_decoded(&progress(77, 1_000), None, &q);
+        assert_eq!(s.transfer(2).unwrap().confirmed, None);
+        // The end confirms all of it.
+        s.transfer(1).unwrap().confirmed = Some(2_000_000);
+        let done = SessionMsg::FsDone { req: 1, path: "C:\\big.bin".into(), error: None };
+        s.apply_decoded(&Message::Text(serde_json::to_string(&done).unwrap().into()), None, &q);
+        let t = s.transfer(1).unwrap();
+        assert_eq!((t.confirmed, &t.state), (Some(5_000_000), &TransferState::Done));
+        assert_eq!(t.remote.as_deref(), Some("C:\\big.bin"));
+    }
 
     #[test]
     fn route_tells_relay_and_encryption() {

@@ -296,8 +296,8 @@ async fn shell_files_and_screenshots_on_a_real_helper() {
         );
         assert!(out.ends_with(&format!("{d}/big.bin")), "{out}");
         assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), data);
-        let back = here.join("back");
-        std::fs::create_dir(&back).unwrap();
+        // A local folder that isn't there yet is made.
+        let back = here.join("back").join("deeper");
         let out = ok(
             &mut m,
             "download_file",
@@ -311,6 +311,17 @@ async fn shell_files_and_screenshots_on_a_real_helper() {
             json!({"computer": id, "local_path": here.join("nope"), "folder": d}),
         );
         assert!(err && t.contains("not a file"), "{t}");
+
+        // Bigger than one progress report: the answer says it all arrived.
+        let large: Vec<u8> = (0..2_700_000u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(here.join("large.bin"), &large).unwrap();
+        let out = ok(
+            &mut m,
+            "upload_file",
+            json!({"computer": id, "local_path": here.join("large.bin"), "folder": d}),
+        );
+        assert!(out.contains("2700000 bytes, all written there"), "{out}");
+        assert_eq!(std::fs::read(dir.join("large.bin")).unwrap(), large);
 
         // Screenshots: scaled, and their size is what clicks are measured in.
         let (t, err, result) = call(
@@ -581,6 +592,13 @@ async fn a_person_gets_their_own_computers_and_no_shell() {
             json!({"computer": id, "command": "id"}),
         );
         assert!(err && t.contains("administrator"), "{t}");
+        assert!(!names.contains(&"audit_log".to_string()), "{names:?}");
+        let (t, err, _) = call(&mut anna, "audit_log", json!({}));
+        assert!(err && t.contains("administrator"), "{t}");
+        let mut api = farlink::net::Api { server: base.clone(), token: String::new() };
+        api.token = farlink::net::Api::login(&base, "anna", "anna-pass-1").unwrap();
+        assert!(api.audit(&Default::default(), 10).is_err(), "people can't read the audit log");
+        assert!(api.audit_files().is_err());
 
         let bad = Login {
             server: base,
@@ -589,6 +607,83 @@ async fn a_person_gets_their_own_computers_and_no_shell() {
             token: None,
         };
         assert!(Mcp::connect(bad, false).is_err());
+    })
+    .await;
+}
+
+/// What an assistant does on a real helper ends up in the relay's audit log,
+/// which the administrator reads back through MCP (lines and files).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_log_records_who_did_what() {
+    let s = start_server().await;
+    let id = real_helper(&s).await;
+    let mut m = s.mcp();
+    blocking(move || {
+        let dir = farlink::util::unique_temp_dir("farlink-mcp-audit").canonicalize().unwrap();
+        ok(&mut m, "run_command", json!({"computer": id, "command": "echo audit-marker; exit 4"}));
+        let saved = ok(
+            &mut m,
+            "write_file",
+            json!({"computer": id, "folder": dir.display().to_string(), "name": "note.txt", "content": "hello"}),
+        );
+        assert!(saved.contains("note.txt"), "{saved}");
+        assert_eq!(m.close_idle(Duration::ZERO), 1);
+        // The relay writes the end once the connection is gone.
+        let mut log = String::new();
+        for _ in 0..100 {
+            log = ok(&mut m, "audit_log", json!({"computer": id}));
+            if log.contains(r#""event":"disconnect""#) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let lines: Vec<Value> = log
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let find = |event: &str| {
+            lines
+                .iter()
+                .find(|l| l["event"] == event)
+                .unwrap_or_else(|| panic!("no {event} in {log}"))
+                .clone()
+        };
+        let connect = find("connect");
+        assert_eq!(connect["client"], "mcp", "{connect}");
+        assert_eq!((connect["role"].as_str(), connect["user"].as_str()), (Some("admin"), Some("admin")));
+        assert_eq!(connect["mode"], "control");
+        assert_eq!(connect["ip"], "127.0.0.1");
+        let session = connect["session"].clone();
+        let command = find("command");
+        assert_eq!(command["command"], "echo audit-marker; exit 4");
+        assert_eq!(command["shell"], "sh");
+        assert_eq!(find("command_done")["code"], 4);
+        let upload = find("upload");
+        assert_eq!(upload["path"], dir.join("note.txt").display().to_string(), "{upload}");
+        assert_eq!(upload["size"], 5);
+        assert!(find("disconnect")["secs"].is_u64());
+        // Every line of the connection names it, the computer and who.
+        for l in lines.iter().filter(|l| l["session"] == session) {
+            assert_eq!((&l["machine"], &l["user"], &l["client"]), (&json!(id), &json!("admin"), &json!("mcp")), "{l}");
+        }
+        assert_eq!(lines.iter().filter(|l| l["session"] == session).count(), 5, "{log}");
+        // The output itself is never kept.
+        assert!(!log.contains("\"audit-marker\n"), "{log}");
+
+        let found = ok(&mut m, "audit_log", json!({"search": "AUDIT-MARKER", "last_days": 1}));
+        assert!(found.starts_with("1 line of the audit log"), "{found}");
+        let (t, err, _) = call(&mut m, "audit_log", json!({"from": "30.11.2026"}));
+        assert!(err && t.contains("2026-11-30"), "{t}");
+
+        let into = dir.join("logs");
+        let t = ok(&mut m, "download_audit_logs", json!({"local_folder": into.display().to_string()}));
+        assert!(t.contains("zgrep"), "{t}");
+        let today = farlink::audit::day_of(farlink::util::now_secs());
+        let file = std::fs::read_to_string(into.join(format!("{today}.jsonl"))).unwrap();
+        assert!(file.contains("audit-marker") && file.contains(r#""event":"sign_in""#), "{file}");
+        let _ = std::fs::remove_dir_all(dir);
     })
     .await;
 }

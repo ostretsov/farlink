@@ -154,6 +154,9 @@ struct Upload {
     file: std::fs::File,
     path: PathBuf,
     remaining: u64,
+    /// Bytes written so far, and how many of them were last reported.
+    written: u64,
+    reported: u64,
 }
 
 /// Per-session file transfer state on the remote computer.
@@ -231,20 +234,31 @@ impl FileService {
                 file,
                 path,
                 remaining: size,
+                written: 0,
+                reported: 0,
             },
         );
         Ok(())
     }
 
-    /// A piece of an uploaded file arrived. Returns the final answer when done.
+    /// A piece of an uploaded file arrived. Returns the final answer when
+    /// done, else now and then how far it got ([`SessionMsg::FsProgress`]).
     pub fn chunk(&mut self, c: FileChunk, data: &[u8]) -> Option<SessionMsg> {
         let up = self.uploads.get_mut(&c.req)?;
         let err = if data.len() as u64 > up.remaining {
             Some("more data than announced".to_string())
         } else {
             up.remaining -= data.len() as u64;
+            up.written += data.len() as u64;
             up.file.write_all(data).err().map(|e| e.to_string())
         };
+        if err.is_none() && !c.last && up.written - up.reported >= FileChunk::PROGRESS_EVERY {
+            up.reported = up.written;
+            return Some(SessionMsg::FsProgress {
+                req: c.req,
+                done: up.written,
+            });
+        }
         if err.is_some() || c.last {
             let up = self.uploads.remove(&c.req)?;
             let error =
@@ -374,6 +388,52 @@ mod tests {
             panic!()
         };
         assert!(!entries.is_empty() && parent.is_none(), "starting places");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn uploads_report_how_much_is_written() {
+        let dir = crate::util::unique_temp_dir("farlink-files-progress");
+        let mut svc = FileService::default();
+        let (tx, _rx) = mpsc::channel(64);
+        // 10 pieces of 256 KB: a report after the 4th and the 8th, the end after the 10th.
+        let data: Vec<u8> = (0..FileChunk::SIZE as u32 * 10).map(|i| (i % 253) as u8).collect();
+        let up = SessionMsg::FsUpload {
+            req: 4,
+            dir: dir.display().to_string(),
+            name: "big.bin".into(),
+            size: data.len() as u64,
+        };
+        assert!(svc.handle(up, &tx).await);
+        let pieces: Vec<&[u8]> = data.chunks(FileChunk::SIZE).collect();
+        let mut answers = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            let last = i + 1 == pieces.len();
+            if let Some(a) = svc.chunk(FileChunk { req: 4, last }, p) {
+                answers.push(a);
+            }
+        }
+        let mb = FileChunk::PROGRESS_EVERY;
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        assert_eq!(answers[0], SessionMsg::FsProgress { req: 4, done: mb });
+        assert_eq!(answers[1], SessionMsg::FsProgress { req: 4, done: 2 * mb });
+        let SessionMsg::FsDone { error: None, path, .. } = &answers[2] else {
+            panic!("{:?}", answers[2])
+        };
+        assert_eq!(std::fs::read(path).unwrap(), data);
+
+        // A small upload ends without any report.
+        let up = SessionMsg::FsUpload {
+            req: 5,
+            dir: dir.display().to_string(),
+            name: "small.bin".into(),
+            size: 3,
+        };
+        svc.handle(up, &tx).await;
+        assert!(matches!(
+            svc.chunk(FileChunk { req: 5, last: true }, b"abc"),
+            Some(SessionMsg::FsDone { error: None, .. })
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

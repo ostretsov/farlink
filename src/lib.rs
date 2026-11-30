@@ -9,6 +9,7 @@
 
 pub mod activity;
 pub mod audio;
+pub mod audit;
 pub mod autostart;
 pub mod clipboard;
 pub mod codec;

@@ -7,8 +7,10 @@
 //! and the folder it ends up in becomes the session's folder, so `~`,
 //! variables and `cd -` work as usual.
 //!
-//! The helper never writes down what was run (no history, no command text
-//! in the log).
+//! The helper keeps no history and never writes the command text into its
+//! own log file. What was run (command, folder, exit code, never the
+//! output) goes to the relay's audit log only (`host::AuditTap`, see
+//! `crate::audit`).
 
 use crate::proto::SessionMsg;
 use std::io::{Read, Write};
@@ -303,6 +305,16 @@ impl ShellService {
                 running: None,
             })),
         }
+    }
+
+    /// May this session run commands (`OpenSession.shell`)?
+    pub fn allowed(&self) -> bool {
+        self.allowed
+    }
+
+    /// The folder the next command runs in.
+    pub fn cwd(&self) -> String {
+        self.state.lock().unwrap().cwd.display().to_string()
     }
 
     /// Handle a shell request (see [`SessionMsg::is_shell_request`]).

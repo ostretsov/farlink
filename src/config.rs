@@ -310,6 +310,10 @@ pub struct ServerConfig {
     /// [`crate::proto::AGENT_PING_SECS`]; tests make it short.
     #[serde(skip)]
     pub agent_ping: Option<std::time::Duration>,
+    /// Audit log limits (`<data>/audit/`, see `crate::audit`): total size
+    /// (`max_mb`, default 50) and age (`keep_days`, 0 = no age limit).
+    #[serde(default)]
+    pub audit: crate::audit::AuditSettings,
 }
 
 fn default_stun_port() -> u16 {
@@ -358,6 +362,7 @@ impl Default for ServerConfig {
             stun_port: crate::stun::DEFAULT_PORT,
             extra_stun_servers: default_extra_stun(),
             agent_ping: None,
+            audit: Default::default(),
         }
     }
 }

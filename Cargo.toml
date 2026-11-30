@@ -32,6 +32,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 dirs = "7.0.0"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard"] }
 env_logger = "0.11.11"
+flate2 = "1.1.10"
 futures-util = "0.3.34"
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }

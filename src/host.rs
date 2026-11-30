@@ -511,7 +511,14 @@ pub async fn run_session(
             .name("clipboard".into())
             .spawn(move || crate::clipboard::poll_loop(clip, tx, vo, stop))?;
     }
+    // What happens here is reported to the relay's audit log, always on the
+    // relay socket: on the direct path the relay can't see it.
+    let (audit_tx, mut audit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let tap = Arc::new(AuditTap::new(audit_tx));
+    let mut audit_input = tokio::time::interval(AUDIT_INPUT_EVERY);
+    audit_input.tick().await;
     let mut viewer = ViewerInput {
+        tap: tap.clone(),
         view_only,
         clip,
         clip_view_only,
@@ -549,6 +556,10 @@ pub async fn run_session(
         loop {
             tokio::select! {
                 _ = relay_ping.tick() => sink.send(Message::Ping(Default::default())).await?,
+                Some(action) = audit_rx.recv() => sink.send(crate::direct::json(&SessionMsg::Audit { action })).await?,
+                _ = audit_input.tick() => if let Some(action) = tap.take_input() {
+                    sink.send(crate::direct::json(&SessionMsg::Audit { action })).await?;
+                },
                 msg = stream.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
                         let Ok(m) = serde_json::from_str::<SessionMsg>(&t) else { continue };
@@ -610,6 +621,7 @@ pub async fn run_session(
                 }
                 out = out_rx.recv() => match out {
                     Some(m) => {
+                        tap.answer(&m);
                         let was_direct = direct.remote().is_some();
                         for m in direct.send(m).await {
                             sink.send(m).await?;
@@ -630,8 +642,126 @@ pub async fn run_session(
     drop(viewer);
     viewer_task.abort();
     direct.broken();
+    // The last reports (the relay still listens for a moment after the end).
+    audit_rx.close();
+    let mut last: Vec<_> = std::iter::from_fn(|| audit_rx.try_recv().ok()).collect();
+    last.extend(tap.take_input());
+    for action in last {
+        if sink.send(crate::direct::json(&SessionMsg::Audit { action })).await.is_err() {
+            break;
+        }
+    }
     let _ = sink.close().await;
     result
+}
+
+/// How often mouse and keyboard use is reported ([`crate::audit::Action::Input`]).
+const AUDIT_INPUT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a file request was, until its answer goes out.
+enum FileAsked {
+    Upload { size: u64 },
+    Download { path: String },
+    Mkdir,
+}
+
+/// Turns what the viewer asks and what this helper answers into
+/// [`crate::audit::Action`]s for the relay (see `run_session`). Only counts
+/// and names: never typed text, copied text, file contents or output.
+struct AuditTap {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::audit::Action>,
+    files: std::sync::Mutex<std::collections::HashMap<u32, FileAsked>>,
+    commands: std::sync::Mutex<std::collections::HashMap<u32, std::time::Instant>>,
+    input: std::sync::Mutex<crate::audit::InputTally>,
+}
+
+impl AuditTap {
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<crate::audit::Action>) -> AuditTap {
+        AuditTap {
+            tx,
+            files: Default::default(),
+            commands: Default::default(),
+            input: Default::default(),
+        }
+    }
+
+    fn report(&self, a: crate::audit::Action) {
+        let _ = self.tx.send(a);
+    }
+
+    /// A request from the viewer that will be carried out (control session).
+    fn asked(&self, m: &SessionMsg, shell: &crate::shell::ShellService) {
+        use crate::audit::Action;
+        match m {
+            SessionMsg::FsUpload { req, size, .. } => {
+                self.files.lock().unwrap().insert(*req, FileAsked::Upload { size: *size });
+            }
+            SessionMsg::FsDownload { req, path } => {
+                self.files.lock().unwrap().insert(*req, FileAsked::Download { path: path.clone() });
+            }
+            SessionMsg::FsMkdir { req, .. } => {
+                self.files.lock().unwrap().insert(*req, FileAsked::Mkdir);
+            }
+            SessionMsg::ShellRun { req, command, powershell } if shell.allowed() && !command.trim().is_empty() => {
+                let kind = match crate::shell::Shell::here(*powershell) {
+                    crate::shell::Shell::Sh => "sh",
+                    crate::shell::Shell::Cmd => "cmd",
+                    crate::shell::Shell::PowerShell => "powershell",
+                };
+                self.commands.lock().unwrap().insert(*req, std::time::Instant::now());
+                self.report(Action::Command {
+                    req: *req,
+                    command: command.clone(),
+                    shell: kind.into(),
+                    cwd: shell.cwd(),
+                });
+            }
+            SessionMsg::Clipboard { text } => self.report(Action::ClipboardIn { chars: text.chars().count() }),
+            SessionMsg::Input { event } => {
+                if matches!(event, crate::proto::InputEvent::CtrlAltDel) {
+                    self.report(Action::CtrlAltDel);
+                }
+                self.input.lock().unwrap().count(event);
+            }
+            _ => {}
+        }
+    }
+
+    /// A message on its way to the viewer: the answers that finish a request.
+    fn answer(&self, m: &Message) {
+        use crate::audit::Action;
+        let Message::Text(t) = m else { return };
+        let t = t.as_str();
+        let wanted = [r#"{"t":"fs_done""#, r#"{"t":"fs_begin""#, r#"{"t":"shell_done""#, r#"{"t":"clipboard""#];
+        if !wanted.iter().any(|w| t.starts_with(w)) {
+            return;
+        }
+        match serde_json::from_str::<SessionMsg>(t) {
+            Ok(SessionMsg::FsDone { req, path, error }) => match self.files.lock().unwrap().remove(&req) {
+                Some(FileAsked::Upload { size }) => self.report(Action::Upload { path, size, error }),
+                Some(FileAsked::Download { path }) => self.report(Action::Download { path, size: None, error }),
+                Some(FileAsked::Mkdir) => self.report(Action::Mkdir { path, error }),
+                None => {}
+            },
+            Ok(SessionMsg::FsBegin { req, size, .. }) => {
+                if let Some(FileAsked::Download { path }) = self.files.lock().unwrap().remove(&req) {
+                    self.report(Action::Download { path, size: Some(size), error: None });
+                }
+            }
+            Ok(SessionMsg::ShellDone { req, code, error, .. }) => {
+                if let Some(t0) = self.commands.lock().unwrap().remove(&req) {
+                    self.report(Action::CommandDone { req, code, error, secs: t0.elapsed().as_secs() });
+                }
+            }
+            Ok(SessionMsg::Clipboard { text }) => self.report(Action::ClipboardOut { chars: text.chars().count() }),
+            _ => {}
+        }
+    }
+
+    /// Mouse and keyboard use since the last call, if any.
+    fn take_input(&self) -> Option<crate::audit::Action> {
+        self.input.lock().unwrap().take()
+    }
 }
 
 /// Messages only the relay may send: never taken from the direct path.
@@ -645,6 +775,7 @@ fn relay_only(m: &SessionMsg) -> bool {
             | SessionMsg::DirectOffer { .. }
             | SessionMsg::PathSwitch { .. }
             | SessionMsg::Hello { .. }
+            | SessionMsg::Audit { .. }
     )
 }
 
@@ -659,6 +790,8 @@ enum FromViewer {
 /// What the viewer sends, from either path. The helper checks the mode
 /// itself: on the direct path the relay can't.
 struct ViewerInput {
+    /// Reports for the relay's audit log.
+    tap: Arc<AuditTap>,
     view_only: bool,
     clip: Arc<std::sync::Mutex<ClipboardSync>>,
     clip_view_only: Arc<AtomicBool>,
@@ -681,6 +814,12 @@ impl ViewerInput {
     }
 
     async fn message(&mut self, m: SessionMsg) {
+        if matches!(m, SessionMsg::Audit { .. }) {
+            return; // the relay's business, never the viewer's
+        }
+        if !self.view_only {
+            self.tap.asked(&m, &self.shell);
+        }
         if let SessionMsg::Audio { on } = m {
             self.audio.set(on, &self.file_out);
             return;

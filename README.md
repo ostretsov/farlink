@@ -42,6 +42,22 @@ It needs:
 * A **network cable**: over Wi-Fi it rarely works. Sleep works best, hibernate usually, full shutdown
   depends on the computer.
 
+### Audit log
+
+The server records who connected to which computer and what they did there: connections (who, from
+which address, with the app, a browser or an AI assistant through MCP; watching or control; through the
+relay or directly), shell commands with their folder and exit code, files uploaded, downloaded and folders
+made, copied text (only how long), Ctrl+Alt+Del, how much mouse and keyboard were used per minute, and
+the administrator's actions (sign-ins, screenshots, wake-ups, updates, renames, links…). Never recorded:
+what was typed, copied text, file contents, command output, the screen.
+
+Sessions that go directly from viewer to computer are covered too: the helper reports what was done over
+its connection to the server. The log is kept on the server only, in `<data>/audit/`: one file per day
+(`2026-11-30.jsonl`, one JSON object per line, UTC times), finished days compressed (`.jsonl.gz`). All
+files together stay under 50 MB, the oldest go first; change it in the server config with
+`"audit": {"max_mb": 100, "keep_days": 365}` (`keep_days` 0 = no age limit). Read it with the MCP tools
+`audit_log` / `download_audit_logs`, or as the administrator from `/api/audit?machine=&from=&to=&q=`.
+
 ### Light on the remote computer
 
 While someone is connected the helper only captures the screens that are actually open in a viewer
@@ -132,13 +148,15 @@ Claude Code, Claude Desktop or any other MCP client can work on your computers t
 | `list_files`, `read_file`, `write_file`, `make_folder` | Folders and text files on the remote computer |
 | `upload_file`, `download_file` | Files between the remote computer and the computer the MCP server runs on |
 | `wake_computer` | Wake a sleeping computer (Wake-on-LAN, see [Waking sleeping computers](#waking-sleeping-computers-wake-on-lan)) |
+| `audit_log` | Who connected where and what they did (see [Audit log](#audit-log)), filtered by computer, days and text. **Administrator only** |
+| `download_audit_logs` | The audit log's files, saved here to search with `zgrep`/`jq`. **Administrator only** |
 
 It signs in like the app and goes through the relay's usual checks: a person (`--user anna`) only reaches
 their own computers and never gets the shell. Files are never overwritten (a copy gets "(2)" added).
 A computer's connection closes after 2 minutes without a tool call, so it leaves the *Connected now*
 list (the next call reconnects, in the same shell folder).
 `--read-only` keeps only the tools that look: `list_computers`, `screenshot`, `list_files`, `read_file`,
-`download_file`.
+`download_file`, `audit_log`, `download_audit_logs`.
 
 **Signing in** (the first one found is used):
 

@@ -17,7 +17,7 @@
 //! (no screens watched, so nothing is captured until a screenshot is asked
 //! for: those come from the helper at full size, like "Take screenshot").
 
-use crate::net::{Api, ConnState, SessionHandle, SessionShared, ShellText, Target, TransferState};
+use crate::net::{Api, ConnState, SessionHandle, SessionShared, ShellText, Target, Transfer, TransferState};
 use crate::proto::{FsEntry, InputEvent, MonitorInfo, MouseButton, SessionMsg};
 use crate::server::{MachineView, Overview};
 use anyhow::{Context, Result, anyhow, bail};
@@ -51,6 +51,12 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(120);
 const IDLE_CHECK: Duration = Duration::from_secs(15);
 /// A transfer that moves no bytes for this long has failed.
 const STALL: Duration = Duration::from_secs(60);
+/// An upload to a helper that doesn't report progress (before `FsProgress`):
+/// what was sent may still sit in socket, relay and QUIC buffers (many MB),
+/// so after the last byte left it gets extra time to drain at this rate…
+const SLOW_LINK: u64 = 64 * 1024;
+/// …for at most this much of it.
+const MAX_IN_FLIGHT: u64 = 32 * 1024 * 1024;
 /// `wait_until_still`: time between two looks at the screen…
 const STILL_GAP: Duration = Duration::from_millis(300);
 /// …and the longest it waits before handing back the latest picture.
@@ -225,7 +231,7 @@ impl Mcp {
             .into_iter()
             .filter(|t| {
                 let name = t["name"].as_str().unwrap_or("");
-                (self.admin || name != "run_command")
+                (self.admin || !ADMIN_TOOLS.contains(&name))
                     && (!self.read_only || READ_TOOLS.contains(&name))
             })
             .collect()
@@ -237,6 +243,9 @@ impl Mcp {
             if name == "run_command" && !self.admin {
                 bail!("The remote shell is for the administrator only");
             }
+            if ADMIN_TOOLS.contains(&name) && !self.admin {
+                bail!("{name} is for the administrator only");
+            }
             if self.read_only && tool_list().iter().any(|t| t["name"] == name) {
                 bail!("{name} is switched off: this Farlink MCP server runs with --read-only");
             }
@@ -246,6 +255,10 @@ impl Mcp {
         if name == "list_computers" {
             let ov = self.overview()?;
             return Ok(vec![text(&list_computers(&ov, a.opt_str("search")))]);
+        }
+        if name == "audit_log" || name == "download_audit_logs" {
+            let filter = self.audit_filter(&a, name == "audit_log")?;
+            return if name == "audit_log" { self.audit_log(&a, &filter) } else { self.download_audit_logs(&a, &filter) };
         }
         let machine = self.machine(a.str("computer")?)?;
         if name == "wake_computer" {
@@ -694,15 +707,123 @@ impl Mcp {
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(std::env::temp_dir),
         };
-        if !local_dir.is_dir() {
-            bail!("{} is not a folder on this computer", local_dir.display());
-        }
         let entry = self.remote_file(m, path)?;
+        if !local_dir.is_dir() {
+            std::fs::create_dir_all(&local_dir).with_context(|| {
+                format!("Cannot make the folder {} on this computer", local_dir.display())
+            })?;
+        }
         let local = self.fetch(m, &entry, local_dir)?;
         Ok(vec![text(&format!(
             "Saved {path} ({} bytes) as {}",
             entry.size,
             local.display()
+        ))])
+    }
+
+    /// The days (and for `audit_log` the computer and text) a call names.
+    fn audit_filter(&mut self, a: &ArgList, with_computer: bool) -> Result<crate::audit::Filter> {
+        let now = crate::util::now_secs();
+        let day = |k: &str| -> Result<Option<String>> {
+            let Some(d) = a.opt_str(k).map(str::trim).filter(|d| !d.is_empty()) else { return Ok(None) };
+            let d = match d {
+                "today" => crate::audit::day_of(now),
+                "yesterday" => crate::audit::day_of(now.saturating_sub(86_400)),
+                d if crate::audit::valid_day(d) => d.to_string(),
+                d => bail!("{k}: {d:?} is not a day like 2026-11-30 (or today / yesterday)"),
+            };
+            Ok(Some(d))
+        };
+        let mut from = day("from")?;
+        let to = day("to")?;
+        if from.is_none()
+            && let Some(n) = a.num("last_days").filter(|n| *n >= 1.0)
+        {
+            from = Some(crate::audit::day_of(now.saturating_sub((n as u64 - 1) * 86_400)));
+        }
+        let machine = match a.opt_str("computer").filter(|c| with_computer && !c.trim().is_empty()) {
+            // A removed computer is still in old lines: its id works too.
+            Some(c) => Some(match self.machine(c) {
+                Ok(m) => m.machine.id,
+                Err(_) if c.chars().all(|ch| ch.is_ascii_alphanumeric()) => c.to_string(),
+                Err(e) => return Err(e),
+            }),
+            None => None,
+        };
+        Ok(crate::audit::Filter {
+            machine,
+            from,
+            to,
+            text: a.opt_str("search").map(str::to_string).filter(|t| !t.is_empty()),
+        })
+    }
+
+    fn audit_log(&mut self, a: &ArgList, filter: &crate::audit::Filter) -> Result<Vec<Value>> {
+        let limit = a.num("limit").map_or(200, |n| n as usize).clamp(1, 2000);
+        let (lines, more) = self.api.audit(filter, limit)?;
+        if lines.is_empty() {
+            return Ok(vec![text("No matching lines in the audit log.")]);
+        }
+        let mut out = format!(
+            "{} line{} of the audit log, oldest first (JSON per line, times in UTC):\n",
+            lines.len(),
+            if lines.len() == 1 { "" } else { "s" }
+        );
+        for l in &lines {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if more {
+            out.push_str(
+                "(Older matching lines were left out: narrow it with computer/from/to/search, raise limit (max 2000), or use download_audit_logs and grep the files.)\n",
+            );
+        }
+        Ok(vec![text(&out)])
+    }
+
+    fn download_audit_logs(&mut self, a: &ArgList, filter: &crate::audit::Filter) -> Result<Vec<Value>> {
+        let dir = match a.opt_str("local_folder").filter(|d| !d.trim().is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("farlink-audit"),
+        };
+        let files: Vec<crate::audit::FileInfo> = self
+            .api
+            .audit_files()?
+            .into_iter()
+            .filter(|f| crate::audit::valid_file_name(&f.name))
+            .filter(|f| filter.from.as_deref().is_none_or(|d| f.day.as_str() >= d))
+            .filter(|f| filter.to.as_deref().is_none_or(|d| f.day.as_str() <= d))
+            .collect();
+        if files.is_empty() {
+            return Ok(vec![text("The audit log has no files for those days.")]);
+        }
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Cannot make the folder {} on this computer", dir.display()))?;
+        let mut saved = Vec::new();
+        for f in &files {
+            let data = self.api.audit_file(&f.name)?;
+            let path = dir.join(&f.name);
+            std::fs::write(&path, &data).with_context(|| format!("Cannot write {}", path.display()))?;
+            // A day finished on the relay since an earlier download: the
+            // open file it was is now the .gz, so drop the stale copy.
+            if let Some(stem) = f.name.strip_suffix(".gz") {
+                let _ = std::fs::remove_file(dir.join(stem));
+            }
+            saved.push(format!("{} ({} bytes)", f.name, data.len()));
+        }
+        Ok(vec![text(&format!(
+            "Saved {} file{} in {} (files of the same name there were replaced with the newer copy):\n{}\n\n\
+             One JSON object per line, UTC times; .jsonl.gz = finished days. Search them all with e.g.\n  \
+             cd {:?} && zgrep -h '\"event\":\"command\"' *.jsonl* | jq -c '{{ts, computer, user, command}}'\n\
+             (zgrep and zcat read the plain .jsonl too).",
+            saved.len(),
+            if saved.len() == 1 { "" } else { "s" },
+            dir.display(),
+            saved.join("\n"),
+            dir.display(),
         ))])
     }
 
@@ -725,8 +846,9 @@ impl Mcp {
     fn upload_file(&mut self, m: &MachineView, a: &ArgList) -> Result<Vec<Value>> {
         let local = PathBuf::from(a.str("local_path")?);
         let remote = self.send_file(m, local.clone(), a.str("folder")?)?;
+        let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
         Ok(vec![text(&format!(
-            "Uploaded {} as {remote}",
+            "Uploaded {} ({size} bytes, all written there) as {remote}",
             local.display()
         ))])
     }
@@ -765,6 +887,7 @@ impl Mcp {
 
 /// Read requests from stdin and answer on stdout until stdin ends.
 pub fn run(args: &crate::util::Args) -> Result<()> {
+    crate::net::set_client_name("mcp");
     let login = Login::find(args)?;
     let mut mcp = Mcp::connect(login, args.has("read-only"))
         .context("Cannot sign in to the Farlink server")?;
@@ -839,7 +962,12 @@ const READ_TOOLS: &[&str] = &[
     "list_files",
     "read_file",
     "download_file",
+    "audit_log",
+    "download_audit_logs",
 ];
+
+/// Tools only the administrator gets (not even listed for people).
+const ADMIN_TOOLS: &[&str] = &["run_command", "audit_log", "download_audit_logs"];
 
 fn tool_list() -> Vec<Value> {
     let computer = json!({ "type": "string", "description": "Computer name, hostname or id (from list_computers)" });
@@ -975,7 +1103,7 @@ fn tool_list() -> Vec<Value> {
             json!({
                 "computer": computer,
                 "path": { "type": "string", "description": "File on the remote computer" },
-                "local_folder": { "type": "string", "description": "Folder here (default: Downloads)" },
+                "local_folder": { "type": "string", "description": "Folder here, made if missing (default: Downloads)" },
             }),
             &["computer", "path"],
             true,
@@ -1012,6 +1140,39 @@ fn tool_list() -> Vec<Value> {
             json!({ "computer": computer }),
             &["computer"],
             false,
+        ),
+        tool(
+            "audit_log",
+            "Read the audit log",
+            "Who connected to which computer and what they did, as recorded by the Farlink relay (administrator only). One JSON object per line, oldest first, times in UTC. \
+             Fields: ts, event, machine (id), computer (name then), session (grep it for a whole connection), role (admin / person / link), user, client (app / browser / mcp = an AI assistant), ip, plus details. \
+             Events: connect / connect_failed / disconnect (secs, reason) / mode (view or control) / path (direct = peer-to-peer, or relay); what was done in a session: \
+             command (command, shell, cwd) and command_done (code, secs), upload / download / mkdir (path, size, error), clipboard_in / clipboard_out (chars only), ctrl_alt_del, \
+             input (key presses, clicks, typed characters and wheel steps per minute; never what was typed); and sign_in, sign_in_failed, screenshot, wake, update, update_all, rename, notes, tags, \
+             link_created, link_withdrawn, end_session, remove_computer, locate. For long periods use download_audit_logs and grep the files.",
+            json!({
+                "computer": { "type": "string", "description": "Only this computer (name, hostname or id; ids of removed computers work too)" },
+                "from": { "type": "string", "description": "First day, 2026-11-30 (UTC), or today / yesterday" },
+                "to": { "type": "string", "description": "Last day, included" },
+                "last_days": { "type": "integer", "minimum": 1, "description": "Instead of from: this many days up to today" },
+                "search": { "type": "string", "description": "Only lines containing this text (any case): a user, an IP, a session id, a command, a file name…" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Most lines (the newest are kept; default 200)" },
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            "download_audit_logs",
+            "Download the audit log files",
+            "Save the relay's audit log files (one per UTC day: YYYY-MM-DD.jsonl, finished days compressed as .jsonl.gz) in a folder on this computer, to search them with zgrep, jq or other tools (administrator only). Files already there with the same name are replaced by the newer copy.",
+            json!({
+                "local_folder": { "type": "string", "description": "Folder here, made if missing (default: Downloads/farlink-audit)" },
+                "from": { "type": "string", "description": "First day, 2026-11-30 (UTC), or today / yesterday (default: all)" },
+                "to": { "type": "string", "description": "Last day, included" },
+                "last_days": { "type": "integer", "minimum": 1, "description": "Instead of from: this many days up to today" },
+            }),
+            &[],
+            true,
         ),
         tool(
             "make_folder",
@@ -1107,9 +1268,46 @@ fn wait<T>(
     }
 }
 
+/// Notices a transfer that stopped moving.
+struct StallWatch {
+    /// Bytes sent/received here and confirmed by the helper, last seen…
+    seen: (u64, Option<u64>),
+    /// …and when they last changed.
+    since: Instant,
+}
+
+impl StallWatch {
+    fn new(now: Instant) -> StallWatch {
+        StallWatch { seen: (0, None), since: now }
+    }
+
+    /// `Some(limit)` once `t` has not moved for longer than its limit.
+    fn stuck(&mut self, t: &Transfer, now: Instant) -> Option<Duration> {
+        let seen = (t.done, t.confirmed);
+        if seen != self.seen {
+            self.seen = seen;
+            self.since = now;
+            return None;
+        }
+        let limit = stall_limit(t);
+        (now.duration_since(self.since) > limit).then_some(limit)
+    }
+}
+
+/// How long `t` may stay still. Bytes "sent" from here have only been
+/// handed to buffers: until the helper confirms them (`Transfer::confirmed`)
+/// an upload gets time for what may still be on its way.
+fn stall_limit(t: &Transfer) -> Duration {
+    if t.upload && t.confirmed.is_none() {
+        STALL + Duration::from_secs(t.done.min(MAX_IN_FLIGHT) / SLOW_LINK)
+    } else {
+        STALL
+    }
+}
+
 /// Wait for a transfer to end while it keeps moving; its local path.
 fn wait_transfer(h: &SessionHandle, req: u32) -> Result<PathBuf> {
-    let mut last = (0u64, Instant::now());
+    let mut watch = StallWatch::new(Instant::now());
     loop {
         let t = {
             let s = h.shared.lock().unwrap();
@@ -1127,13 +1325,36 @@ fn wait_transfer(h: &SessionHandle, req: u32) -> Result<PathBuf> {
             TransferState::Failed(e) => bail!("{}: {e}", t.name),
             TransferState::Running => {}
         }
-        if t.done != last.0 {
-            last = (t.done, Instant::now());
-        } else if last.1.elapsed() > STALL {
-            bail!("{}: nothing moved for {} s", t.name, STALL.as_secs());
+        if let Some(limit) = watch.stuck(&t, Instant::now()) {
+            bail!("{}", stalled_message(&t, limit));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Why `wait_transfer` gave up on `t`.
+fn stalled_message(t: &Transfer, limit: Duration) -> String {
+    let mut m = format!(
+        "{}: nothing moved for {} s ({} of {} bytes {})",
+        t.name,
+        limit.as_secs(),
+        t.progress(),
+        t.total,
+        if !t.upload {
+            "received"
+        } else if t.confirmed.is_some() {
+            "written there"
+        } else {
+            "sent"
+        }
+    );
+    if t.upload {
+        m.push_str(
+            ". It may still arrive: list the folder before uploading it again \
+             (files are never overwritten, a second copy gets \"(2)\" added)",
+        );
+    }
+    m
 }
 
 /// The computer a name, hostname or id stands for. Exact matches first,
@@ -1534,6 +1755,75 @@ mod tests {
     use super::*;
     use crate::codec::{Frame, Rect};
     use crate::server::MachineSummary;
+
+    fn transfer(upload: bool, done: u64, confirmed: Option<u64>) -> Transfer {
+        Transfer {
+            req: 1,
+            name: "big.bin".into(),
+            upload,
+            done,
+            total: 13_100_000,
+            confirmed,
+            state: TransferState::Running,
+            local: PathBuf::from("big.bin"),
+            remote: None,
+        }
+    }
+
+    #[test]
+    fn a_sent_upload_gets_time_to_arrive_from_an_older_helper() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = StallWatch::new(t0);
+        // All 13.1 MB handed to the connection at once, the helper says nothing:
+        // most of it may still be in buffers on a slow link.
+        let sent = transfer(true, 13_100_000, None);
+        assert_eq!(w.stuck(&sent, at(0)), None);
+        assert_eq!(w.stuck(&sent, at(61)), None, "the old 60 s limit gave up here");
+        let limit = stall_limit(&sent);
+        assert_eq!(limit, STALL + Duration::from_secs(13_100_000 / SLOW_LINK));
+        assert_eq!(w.stuck(&sent, at(limit.as_secs())), None);
+        assert_eq!(w.stuck(&sent, at(limit.as_secs() + 1)), Some(limit));
+        // What can be in flight is bounded.
+        assert_eq!(
+            stall_limit(&transfer(true, 10 * MAX_IN_FLIGHT, None)),
+            STALL + Duration::from_secs(MAX_IN_FLIGHT / SLOW_LINK)
+        );
+    }
+
+    #[test]
+    fn helper_progress_keeps_an_upload_alive_and_bounds_the_wait() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = StallWatch::new(t0);
+        let mut t = transfer(true, 13_100_000, Some(1_048_576));
+        assert_eq!(w.stuck(&t, at(0)), None);
+        // Each report starts the minute again…
+        t.confirmed = Some(2_097_152);
+        assert_eq!(w.stuck(&t, at(50)), None);
+        t.confirmed = Some(3_145_728);
+        assert_eq!(w.stuck(&t, at(100)), None);
+        assert_eq!(w.stuck(&t, at(159)), None);
+        // …and a helper that reports progress gets no extra time once it stops.
+        assert_eq!(w.stuck(&t, at(161)), Some(STALL));
+        let m = stalled_message(&t, STALL);
+        assert!(m.contains("3145728 of 13100000 bytes written there"), "{m}");
+        assert!(m.contains("list the folder before uploading it again"), "{m}");
+    }
+
+    #[test]
+    fn a_still_download_fails_after_a_minute() {
+        let t0 = Instant::now();
+        let mut w = StallWatch::new(t0);
+        let mut t = transfer(false, 0, None);
+        assert_eq!(w.stuck(&t, t0 + Duration::from_secs(59)), None);
+        t.done = 500_000;
+        assert_eq!(w.stuck(&t, t0 + Duration::from_secs(100)), None);
+        assert_eq!(w.stuck(&t, t0 + Duration::from_secs(161)), Some(STALL));
+        let m = stalled_message(&t, STALL);
+        assert!(m.contains("500000 of 13100000 bytes received"), "{m}");
+        assert!(!m.contains("list the folder"), "{m}");
+    }
 
     /// A 1000×500 screen with a `w`×`h` block drawn in the corner.
     fn screen_with_block(w: u32, h: u32) -> Frame {

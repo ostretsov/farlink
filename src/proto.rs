@@ -139,6 +139,12 @@ pub enum SessionMsg {
         name: String,
         size: u64,
     },
+    /// host -> viewer: `done` bytes of upload `req` are written on the
+    /// remote computer (every [`FileChunk::PROGRESS_EVERY`] bytes, not after
+    /// the last piece: [`SessionMsg::FsDone`] follows then). What the viewer
+    /// has sent can be many MB ahead of this (socket and relay buffers), so
+    /// this is how far the upload really got. Older helpers never send it.
+    FsProgress { req: u32, done: u64 },
     /// viewer -> host: make a folder.
     FsMkdir { req: u32, path: String },
     /// host -> viewer: an upload / mkdir finished (or a download failed).
@@ -253,6 +259,12 @@ pub enum SessionMsg {
         cwd: String,
         error: Option<String>,
     },
+
+    /// host -> relay, always on the relay socket (also while the session
+    /// runs on the direct path): something done on this computer, for the
+    /// relay's audit log ([`crate::audit`]). Never forwarded to the viewer;
+    /// the relay drops it from viewers and the helper ignores it.
+    Audit { action: crate::audit::Action },
 }
 
 /// One entry of a folder listing.
@@ -320,6 +332,8 @@ pub struct FileChunk {
 
 impl FileChunk {
     pub const SIZE: usize = 256 * 1024;
+    /// How often a helper reports an upload's progress ([`SessionMsg::FsProgress`]).
+    pub const PROGRESS_EVERY: u64 = 1024 * 1024;
 
     pub fn encode(&self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(FILE_HEADER_LEN + data.len());
