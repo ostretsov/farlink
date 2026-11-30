@@ -1519,8 +1519,8 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         if m.sessions > 0 {
             out.push_str(&format!("  open connections: {}\n", m.sessions));
         }
-        if let Some(o) = &m.owner_name {
-            out.push_str(&format!("  belongs to: {o}\n"));
+        if !m.user_names.is_empty() {
+            out.push_str(&format!("  users who may use it: {}\n", m.user_names.join(", ")));
         }
         if let Some(r) = &m.disk_health {
             let problems = r.problems();
@@ -2002,14 +2002,14 @@ mod tests {
                 version: "0.1.24".into(),
                 monitors: crate::desktop::TestPattern::dual().monitors,
                 last_seen: 100,
-                owner: None,
+                users: Vec::new(),
                 notes: String::new(),
                 tags: Vec::new(),
             },
             online,
             sessions: 0,
             up_to_date: true,
-            owner_name: None,
+            user_names: Vec::new(),
             updating: false,
             update_error: None,
             located: None,

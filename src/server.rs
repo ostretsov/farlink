@@ -9,7 +9,7 @@
 //! * Withdrawing or expiring a link ends its sessions immediately.
 
 use crate::config::{ServerConfig, load_json, save_json};
-use crate::grants::{Grant, HostInfo, Machine, Store, Who};
+use crate::grants::{Grant, HostInfo, Machine, Role, Store, StoreError, Who};
 use crate::proto::{AgentMsg, ConnectedBy, Preview, PreviewShot, SessionMsg};
 use crate::update::UpdateInfo;
 use crate::util::{now_secs, random_token, sha256_hex};
@@ -80,7 +80,8 @@ pub struct SessionView {
     pub mcp: bool,
     #[serde(skip)]
     pub grant: Option<String>,
-    /// Person (user id) who opened it, if not the admin or a link.
+    /// Account (user id) that opened it, administrator or user; `None` = the
+    /// built-in "admin" or a link.
     #[serde(skip)]
     pub user: Option<String>,
 }
@@ -552,8 +553,8 @@ impl Relay {
     pub fn log_update_failure(&self, machine_id: &str, version: &str, error: &str, log: &str) {
         let Some((hostname, os, person)) = self.read_store(|s| {
             s.machines.get(machine_id).map(|m| {
-                let person = m.owner.as_ref().and_then(|o| s.users.get(o)).map(|u| u.name.clone());
-                (m.hostname.clone(), m.os.clone(), person.unwrap_or_default())
+                let people: Vec<String> = m.users.iter().filter_map(|u| s.users.get(u)).map(|u| u.name.clone()).collect();
+                (m.hostname.clone(), m.os.clone(), people.join(", "))
             })
         }) else {
             return;
@@ -899,7 +900,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/tags", post(api_create_tag))
         .route("/api/tags/{id}", post(api_edit_tag).delete(api_delete_tag))
         .route("/api/machines/{id}", delete(api_remove_machine))
-        .route("/api/machines/{id}/owner", post(api_set_owner))
+        .route("/api/machines/{id}/users", post(api_machine_users))
         .route("/api/machines/{id}/preview", get(api_preview))
         .route("/api/machines/{id}/screenshot/{index}", get(api_screenshot))
         .route("/api/machines/{id}/update", post(api_update_machine))
@@ -909,6 +910,8 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/users", post(api_create_user))
         .route("/api/users/{id}", delete(api_delete_user))
         .route("/api/users/{id}/password", post(api_user_password))
+        .route("/api/users/{id}/role", post(api_user_role))
+        .route("/api/users/{id}/machines", post(api_user_machines))
         .route("/api/grants", post(api_create_grant))
         .route("/api/grants/{token}", delete(api_revoke))
         .route("/api/sessions/{id}/end", post(api_end_session))
@@ -1019,7 +1022,8 @@ impl Relay {
     /// Who is asking, for the audit log.
     fn actor(&self, who: &Who, ext: &axum::http::Extensions, headers: &HeaderMap) -> crate::audit::Actor {
         let (role, name) = match who {
-            Who::Admin => ("admin", "admin".to_string()),
+            Who::Admin(None) => ("admin", "admin".to_string()),
+            Who::Admin(Some(_)) => ("admin", self.read_store(|s| s.display_name(who))),
             Who::User(_) => ("person", self.read_store(|s| s.display_name(who))),
         };
         crate::audit::Actor {
@@ -1038,7 +1042,7 @@ impl Relay {
     /// An audit line for an API call on computer `machine` ("" = none) by
     /// whoever signed this request.
     fn api_entry(&self, event: &str, ext: &axum::http::Extensions, headers: &HeaderMap, machine: &str) -> crate::audit::Entry {
-        let who = who(self, headers).unwrap_or(Who::Admin);
+        let who = who(self, headers).unwrap_or(Who::BUILT_IN);
         let e = crate::audit::Entry::new(event).by(&self.actor(&who, ext, headers));
         if machine.is_empty() { e } else { e.on(machine, &self.computer_name(machine)) }
     }
@@ -1127,9 +1131,10 @@ fn bearer(headers: &HeaderMap) -> String {
         .to_string()
 }
 
+/// Signed in as an administrator (the built-in "admin" or an account with
+/// the Administrator role)?
 fn is_admin(relay: &Relay, headers: &HeaderMap) -> bool {
-    let token = bearer(headers);
-    relay.read_store(|s| s.check_admin(&token, now_secs()))
+    who(relay, headers).is_some_and(|w| w.is_admin())
 }
 
 fn who(relay: &Relay, headers: &HeaderMap) -> Option<Who> {
@@ -1786,7 +1791,7 @@ async fn api_login(
         Some((t, who, name)) => {
             r.login_guard.lock().unwrap().succeeded(&addr);
             r.audit.record(crate::audit::Entry::new("sign_in").by(&r.actor(&who, &ext, &headers)));
-            let role = if who == Who::Admin { "admin" } else { "user" };
+            let role = who.role().as_str();
             Json(json!({"token": t, "role": role, "name": name})).into_response()
         }
         None => {
@@ -1825,9 +1830,9 @@ pub struct MachineView {
     pub online: bool,
     pub sessions: usize,
     pub up_to_date: bool,
-    /// Name of the person this computer belongs to.
-    #[serde(default)]
-    pub owner_name: Option<String>,
+    /// Names of the users given this computer (administrators only see it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_names: Vec<String>,
     /// The administrator pressed "Update" and the helper has not come back yet.
     #[serde(default)]
     pub updating: bool,
@@ -1887,8 +1892,9 @@ pub struct MachineSummary {
     pub version: String,
     pub monitors: Vec<crate::proto::MonitorInfo>,
     pub last_seen: u64,
+    /// Ids of the users given this computer (empty for users).
     #[serde(default)]
-    pub owner: Option<String>,
+    pub users: Vec<String>,
     /// Administrator's notes (empty for people).
     #[serde(default)]
     pub notes: String,
@@ -1907,23 +1913,30 @@ impl From<&Machine> for MachineSummary {
             version: m.version.clone(),
             monitors: m.monitors.clone(),
             last_seen: m.last_seen,
-            owner: m.owner.clone(),
+            users: m.users.clone(),
             notes: m.notes.clone(),
             tags: m.tags.clone(),
         }
     }
 }
 
-/// A person, as the admin sees them.
+/// A sign-in account, as administrators see it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UserView {
     pub id: String,
     pub name: String,
     pub login: String,
+    /// "admin" or "user" ([`crate::grants::Role`]).
+    #[serde(default = "user_role")]
+    pub role: String,
     /// Their personal install link.
     pub install_url: String,
-    /// Ids of their computers.
+    /// Ids of the computers given to them (administrators reach every one).
     pub machines: Vec<String>,
+}
+
+fn user_role() -> String {
+    "user".into()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1953,6 +1966,9 @@ pub struct Overview {
     /// Who is signed in.
     #[serde(default)]
     pub user_name: String,
+    /// The signed-in account's id ("" = the built-in "admin").
+    #[serde(default)]
+    pub user_id: String,
     /// People (admin only).
     #[serde(default)]
     pub users: Vec<UserView>,
@@ -1976,39 +1992,79 @@ fn admin_role() -> String {
     "admin".into()
 }
 
-/// What the signed-in person may see: everything for the admin, only their
-/// own computers (and nothing else) for a person.
+/// What the signed-in account may see: everything for administrators; for a
+/// user only the computers given to them, with no technical details (users
+/// are not technical people): name, online, asleep, can be woken.
 pub fn overview_for(r: &Relay, who: &Who) -> Overview {
     let mut o = overview(r);
-    if let Who::User(uid) = who {
-        o.machines
-            .retain(|m| m.machine.owner.as_deref() == Some(uid.as_str()));
-        // Notes, tags and who is busy where are the administrator's own.
-        o.machines.iter_mut().for_each(|m| {
-            m.machine.notes.clear();
-            m.machine.tags.clear();
-            m.activity = None;
-        });
-        o.tags.clear();
-        let mine: Vec<String> = o.machines.iter().map(|m| m.machine.id.clone()).collect();
-        o.sessions.retain(|s| {
-            s["machine_id"]
-                .as_str()
-                .is_some_and(|id| mine.iter().any(|m| m == id))
-        });
-        o.grants.clear();
-        o.users.clear();
-        o.install_url.clear();
-        o.install_created = 0;
-        o.slow_after_pause_fix = None;
-        o.locate = false;
-        o.role = "user".into();
-        if !o.server_update.last_check_ok && o.server_update.last_check.is_some() {
-            o.server_update.last_check_result = "failed".into();
-        }
+    if let Who::Admin(Some(id)) = who {
         o.user_name = r.read_store(|s| s.display_name(who));
+        o.user_id = id.clone();
+    }
+    if let Who::User(uid) = who {
+        let name = r.read_store(|s| s.display_name(who));
+        only_for_user(&mut o, uid, name);
     }
     o
+}
+
+/// The system in plain words, without edition, release or build:
+/// "Windows 11 Pro 23H2 (build 22631)" → "Windows 11", "Ubuntu 24.04.1 LTS"
+/// → "Ubuntu".
+pub fn simple_os(os: &str) -> String {
+    let mut words = os.split_whitespace();
+    let Some(first) = words.next() else { return String::new() };
+    match words.next() {
+        Some(w) if first.eq_ignore_ascii_case("windows") && (w.chars().all(|c| c.is_ascii_digit()) || w == "Server") => {
+            let year = if w == "Server" { words.next().filter(|y| y.chars().all(|c| c.is_ascii_digit())) } else { None };
+            [Some(first), Some(w), year].into_iter().flatten().collect::<Vec<_>>().join(" ")
+        }
+        _ => first.to_string(),
+    }
+}
+
+/// Cut an administrator's overview down to what a user sees: the computers
+/// given to them, with no technical details (name, online, asleep, in use,
+/// can be woken), and nothing about the server or other accounts.
+pub fn only_for_user(o: &mut Overview, uid: &str, name: String) {
+    o.machines
+        .retain(|m| m.machine.users.iter().any(|u| u == uid));
+    o.machines.iter_mut().for_each(|m| {
+        m.machine.os = simple_os(&m.machine.os);
+        // Notes, tags, who else may use it and who is busy where are the
+        // administrators' own; the rest is technical.
+        m.machine.notes.clear();
+        m.machine.tags.clear();
+        m.machine.users.clear();
+        m.machine.hostname.clear();
+        m.machine.version.clear();
+        m.user_names.clear();
+        m.activity = None;
+        m.stats = None;
+        m.load.clear();
+        m.disk_health = None;
+        m.up_to_date = true;
+        m.updating = false;
+        m.update_error = None;
+        m.located = None;
+        m.added = None;
+    });
+    o.tags.clear();
+    // Who is connected (addresses, assistants...) is not theirs to see;
+    // `MachineView.sessions` still says a computer is in use.
+    o.sessions.clear();
+    o.grants.clear();
+    o.users.clear();
+    o.install_url.clear();
+    o.install_created = 0;
+    o.slow_after_pause_fix = None;
+    o.locate = false;
+    o.role = "user".into();
+    o.user_id = uid.to_string();
+    if !o.server_update.last_check_ok && o.server_update.last_check.is_some() {
+        o.server_update.last_check_result = "failed".into();
+    }
+    o.user_name = name;
 }
 
 pub fn overview(r: &Relay) -> Overview {
@@ -2030,11 +2086,7 @@ pub fn overview(r: &Relay) -> Overview {
                     up_to_date: release
                         .as_ref()
                         .is_none_or(|v| !crate::version::is_newer(v, &m.version)),
-                    owner_name: m
-                        .owner
-                        .as_ref()
-                        .and_then(|o| s.users.get(o))
-                        .map(|u| u.name.clone()),
+                    user_names: m.users.iter().filter_map(|u| s.users.get(u)).map(|u| u.name.clone()).collect(),
                     updating,
                     update_error,
                     stats: if online {
@@ -2077,13 +2129,9 @@ pub fn overview(r: &Relay) -> Overview {
                 id: u.id.clone(),
                 name: u.name.clone(),
                 login: u.login.clone(),
+                role: u.role.as_str().into(),
                 install_url: format!("{base}/install/{}", u.enroll_token),
-                machines: s
-                    .machines
-                    .values()
-                    .filter(|m| m.owner.as_deref() == Some(u.id.as_str()))
-                    .map(|m| m.id.clone())
-                    .collect(),
+                machines: s.machines_of(&u.id),
             })
             .collect();
         users.sort_by_key(|u| u.name.to_lowercase());
@@ -2126,6 +2174,7 @@ pub fn overview(r: &Relay) -> Overview {
         now,
         role: "admin".into(),
         user_name: "Administrator".into(),
+        user_id: String::new(),
         users,
         server_update: r.update_status(),
         slow_after_pause_fix: (crate::install::tcp_stays_warm() == Some(false))
@@ -2147,42 +2196,81 @@ struct NewUserReq {
     name: String,
     login: String,
     password: String,
+    /// "admin" or "user" (missing = user).
+    #[serde(default)]
+    role: Option<String>,
+}
+
+/// The role in a request ("" or missing = user).
+fn parse_role(role: Option<&str>) -> Result<Role, Response> {
+    match role.unwrap_or("") {
+        "" => Ok(Role::User),
+        r => Role::parse(r).ok_or_else(|| bad(StoreError::InvalidRequest("role must be admin or user".into()))),
+    }
+}
+
+/// An account's name and sign-in name for the audit log.
+fn account_names(r: &Relay, id: &str) -> (String, String) {
+    r.read_store(|s| s.users.get(id).map(|u| (u.name.clone(), u.login.clone())).unwrap_or_default())
 }
 
 async fn api_create_user(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<NewUserReq>,
 ) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
-    match r.with_store(|s| s.create_user(&req.name, &req.login, &req.password, now_secs())) {
+    let role = match parse_role(req.role.as_deref()) {
+        Ok(role) => role,
+        Err(e) => return e,
+    };
+    match r.with_store(|s| s.create_user(&req.name, &req.login, &req.password, role, now_secs())) {
         Ok(u) => {
+            r.audit.record(
+                r.api_entry("account_add", &ext, &headers, "")
+                    .with("account", u.name.clone())
+                    .with("login", u.login.clone())
+                    .with("account_role", role.as_str()),
+            );
             let url = format!(
                 "{}/install/{}",
                 r.cfg.public_url.trim_end_matches('/'),
                 u.enroll_token
             );
-            Json(json!({"id": u.id, "login": u.login, "install_url": url})).into_response()
+            Json(json!({"id": u.id, "login": u.login, "role": role.as_str(), "install_url": url})).into_response()
         }
         Err(e) => bad(e),
     }
 }
 
+/// Nobody removes or demotes their own account: an administrator can't
+/// lock themselves out by mistake.
+fn own_account(r: &Relay, headers: &HeaderMap, id: &str) -> bool {
+    who(r, headers).is_some_and(|w| w.account() == Some(id))
+}
+
 async fn api_delete_user(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
+    if own_account(&r, &headers, &id) {
+        return bad(StoreError::InvalidRequest("you can't remove your own account".into()));
+    }
+    let (name, login) = account_names(&r, &id);
     match r.with_store(|s| s.delete_user(&id)) {
         Ok(()) => {
             r.kill_sessions("Your access was removed by the administrator", |s| {
                 s.user.as_deref() == Some(id.as_str())
             });
+            r.audit.record(r.api_entry("account_remove", &ext, &headers, "").with("account", name).with("login", login));
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2196,6 +2284,7 @@ struct PasswordReq {
 
 async fn api_user_password(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<PasswordReq>,
@@ -2203,12 +2292,21 @@ async fn api_user_password(
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
-    match r.with_store(|s| s.set_user_password(&id, &req.password)) {
+    // Changing your own password keeps you signed in here.
+    let own = own_account(&r, &headers, &id);
+    let token = bearer(&headers);
+    let keep = own.then_some(token.as_str());
+    match r.with_store(|s| s.set_user_password(&id, &req.password, keep)) {
         Ok(()) => {
-            // A new password signs them out everywhere, open screens too.
-            r.kill_sessions("Your password was changed. Please sign in again", |s| {
-                s.user.as_deref() == Some(id.as_str())
-            });
+            // A new password signs them out everywhere, open screens too
+            // (but not the administrator changing their own).
+            if !own {
+                r.kill_sessions("Your password was changed. Please sign in again", |s| {
+                    s.user.as_deref() == Some(id.as_str())
+                });
+            }
+            let (name, login) = account_names(&r, &id);
+            r.audit.record(r.api_entry("account_password", &ext, &headers, "").with("account", name).with("login", login));
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2216,27 +2314,127 @@ async fn api_user_password(
 }
 
 #[derive(Deserialize)]
-struct OwnerReq {
-    #[serde(default)]
-    user_id: Option<String>,
+struct RoleReq {
+    role: String,
 }
 
-async fn api_set_owner(
+async fn api_user_role(
     State(r): State<Shared>,
+    ext: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<OwnerReq>,
+    Json(req): Json<RoleReq>,
 ) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
-    let owner = req.user_id.filter(|u| !u.is_empty());
-    match r.with_store(|s| s.assign(&id, owner.as_deref())) {
+    let role = match parse_role(Some(&req.role)) {
+        Ok(role) => role,
+        Err(e) => return e,
+    };
+    if own_account(&r, &headers, &id) {
+        return bad(StoreError::InvalidRequest("you can't change your own role".into()));
+    }
+    let before = r.read_store(|s| s.users.get(&id).map(|u| u.role));
+    match r.with_store(|s| s.set_user_role(&id, role)) {
         Ok(()) => {
-            // Someone who just lost this computer is disconnected from it.
-            r.kill_sessions("This computer was moved to someone else", |s| {
-                s.machine_id == id && s.user.is_some() && s.user != owner
+            if before != Some(role) {
+                // What they had open was opened with the old role (a shell,
+                // computers no longer theirs): they connect again.
+                r.kill_sessions("Your access was changed by the administrator", |s| {
+                    s.user.as_deref() == Some(id.as_str())
+                });
+                let (name, login) = account_names(&r, &id);
+                r.audit.record(
+                    r.api_entry("account_role", &ext, &headers, "")
+                        .with("account", name)
+                        .with("login", login)
+                        .with("account_role", role.as_str()),
+                );
+            }
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// Disconnect users from the computers they may no longer reach.
+fn kill_lost_access(r: &Relay) {
+    let reach: Vec<(String, String)> = r.read_store(|s| {
+        s.users
+            .values()
+            .filter(|u| u.role == Role::User)
+            .flat_map(|u| s.machines_of(&u.id).into_iter().map(|m| (u.id.clone(), m)))
+            .collect()
+    });
+    let users = r.read_store(|s| {
+        s.users.values().filter(|u| u.role == Role::User).map(|u| u.id.clone()).collect::<Vec<_>>()
+    });
+    r.kill_sessions("You can't use this computer any more", |s| {
+        s.user.as_ref().is_some_and(|u| {
+            users.contains(u) && !reach.iter().any(|(ru, m)| ru == u && *m == s.machine_id)
+        })
+    });
+}
+
+#[derive(Deserialize)]
+struct MachinesReq {
+    machines: Vec<String>,
+}
+
+/// Give a user exactly these computers.
+async fn api_user_machines(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MachinesReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.with_store(|s| s.set_user_machines(&id, &req.machines)) {
+        Ok(()) => {
+            kill_lost_access(&r);
+            let (name, login) = account_names(&r, &id);
+            let computers = r.read_store(|s| {
+                s.machines_of(&id).iter().filter_map(|m| s.machines.get(m)).map(|m| m.name.clone()).collect::<Vec<_>>()
             });
+            r.audit.record(
+                r.api_entry("account_computers", &ext, &headers, "")
+                    .with("account", name)
+                    .with("login", login)
+                    .with("computers", computers.join(", ")),
+            );
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UsersReq {
+    users: Vec<String>,
+}
+
+/// Let exactly these users reach a computer.
+async fn api_machine_users(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UsersReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.with_store(|s| s.set_machine_users(&id, &req.users)) {
+        Ok(()) => {
+            kill_lost_access(&r);
+            let names = r.read_store(|s| {
+                s.machines.get(&id).map(|m| m.users.iter().filter_map(|u| s.users.get(u)).map(|u| u.name.clone()).collect::<Vec<_>>()).unwrap_or_default()
+            });
+            r.audit.record(r.api_entry("computer_users", &ext, &headers, &id).with("users", names.join(", ")));
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2916,21 +3114,20 @@ async fn ws_view(
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
     let mut actor = r.actor(&who, &ext, &headers);
-    let user = match who {
-        Who::User(id) => Some(id),
-        Who::Admin => None,
-    };
+    let admin = who.is_admin();
+    let user = who.account().map(str::to_string);
     let view_only = q.get("view_only").is_some_and(|v| v == "1" || v == "true");
     // Only a label for the session list: it grants nothing.
     let mcp = q.get("client").is_some_and(|c| c == "mcp");
     actor.client = if mcp { "mcp" } else if actor.client == "browser" { "browser" } else { "app" };
     ws.max_message_size(1 << 20)
         .on_upgrade(move |socket| {
-            let by = match &user {
-                Some(_) => ConnectedBy::Person { name: name.clone() },
-                None => ConnectedBy::Admin { assistant: mcp },
+            let by = if admin {
+                ConnectedBy::Admin { assistant: mcp }
+            } else {
+                ConnectedBy::Person { name: name.clone() }
             };
-            viewer_loop(r, socket, machine, view_only, None, user, name, mcp, by, actor)
+            viewer_loop(r, socket, machine, view_only, None, user, admin, name, mcp, by, actor)
         })
 }
 
@@ -2967,7 +3164,7 @@ async fn ws_guest(
     };
     let by = ConnectedBy::Link { label };
     ws.max_message_size(1 << 20).on_upgrade(move |socket| {
-        viewer_loop(r, socket, machine, view_only, Some(token), None, who, false, by, actor)
+        viewer_loop(r, socket, machine, view_only, Some(token), None, false, who, false, by, actor)
     })
 }
 
@@ -3017,6 +3214,7 @@ async fn viewer_loop(
     view_only: bool,
     grant: Option<String>,
     user: Option<String>,
+    admin: bool,
     who: String,
     mcp: bool,
     by: ConnectedBy,
@@ -3027,8 +3225,8 @@ async fn viewer_loop(
     let mode_word = |v: bool| if v { "view" } else { "control" };
     // A view-only temporary link stays view-only; everyone else may switch.
     let locked = grant.is_some() && view_only;
-    // The remote shell: the administrator only (no person, no temporary link).
-    let shell = grant.is_none() && user.is_none();
+    // The remote shell: administrators only (no user, no temporary link).
+    let shell = grant.is_none() && admin;
     let mut view_only = view_only;
     let (session_id, host, mut kill) =
         match r.open_session(&machine, view_only, shell, grant, user, who, mcp, by).await {
@@ -3235,6 +3433,16 @@ async fn viewer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn users_see_the_system_in_plain_words() {
+        assert_eq!(simple_os("Windows 11 Pro 23H2 (build 22631)"), "Windows 11");
+        assert_eq!(simple_os("Windows 10 Pro"), "Windows 10");
+        assert_eq!(simple_os("Windows Server 2016 Standard (build 14393)"), "Windows Server 2016");
+        assert_eq!(simple_os("Windows"), "Windows");
+        assert_eq!(simple_os("Ubuntu 22.04.4 LTS"), "Ubuntu");
+        assert_eq!(simple_os(""), "");
+    }
 
     #[test]
     fn update_logs_are_one_per_computer_and_version_with_safe_names() {

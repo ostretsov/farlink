@@ -30,9 +30,11 @@ pub struct Machine {
     pub monitors: Vec<MonitorInfo>,
     pub first_seen: u64,
     pub last_seen: u64,
-    /// Person (user id) this computer belongs to; only they and the admin see it.
-    #[serde(default)]
-    pub owner: Option<String>,
+    /// Users (ids, [`Role::User`]) who may reach this computer; administrators
+    /// reach every computer. State saved before shared computers existed had
+    /// one `owner` instead: it is read into this list.
+    #[serde(default, alias = "owner", deserialize_with = "users_or_old_owner", skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<String>,
     /// Administrator's notes about this computer (free text).
     #[serde(default)]
     pub notes: String,
@@ -43,6 +45,20 @@ pub struct Machine {
     /// Ids of the administrator's tags on this computer ([`Store::tags`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+}
+
+/// `users`, or the single `owner` (maybe `null`) older state files have.
+fn users_or_old_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<String>),
+        One(Option<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::Many(v) => v,
+        OneOrMany::One(o) => o.into_iter().collect(),
+    })
 }
 
 /// Longest notes text for one computer, in characters.
@@ -83,7 +99,38 @@ pub const MAX_TAG_NAME: usize = 30;
 /// Most tags the administrator can make.
 pub const MAX_TAGS: usize = 100;
 
-/// A person with access to their own computers only.
+/// What an account may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Everything the built-in "admin" account can do: every computer,
+    /// settings, other accounts.
+    Admin,
+    /// Only the computers given to them, with as little detail as possible
+    /// (for people who are not technical).
+    #[default]
+    User,
+}
+
+impl Role {
+    /// "admin" or "user", as the API and `Overview.role` say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Role> {
+        match s {
+            "admin" => Some(Role::Admin),
+            "user" => Some(Role::User),
+            _ => None,
+        }
+    }
+}
+
+/// A sign-in account (besides the built-in "admin").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
@@ -91,17 +138,43 @@ pub struct User {
     /// Sign-in name (lowercase).
     pub login: String,
     pub password_hash: String,
-    /// Personal install link token: computers installed with it belong to this person.
+    /// Personal install link token: computers installed with it are given to this account.
     pub enroll_token: String,
     pub created: u64,
+    /// Accounts saved before roles existed were all users.
+    #[serde(default)]
+    pub role: Role,
 }
 
 /// Who is signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Who {
-    Admin,
-    /// User id.
+    /// An administrator: `None` = the built-in "admin" account, `Some(id)` =
+    /// an account with [`Role::Admin`].
+    Admin(Option<String>),
+    /// An account with [`Role::User`] (id): only the computers given to it.
     User(String),
+}
+
+impl Who {
+    /// The built-in "admin" account.
+    pub const BUILT_IN: Who = Who::Admin(None);
+
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Who::Admin(_))
+    }
+
+    /// The account's id (`None` = the built-in "admin").
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Who::Admin(id) => id.as_deref(),
+            Who::User(id) => Some(id),
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        if self.is_admin() { Role::Admin } else { Role::User }
+    }
 }
 
 /// A computer's display name: 1-80 characters after trimming, no control characters.
@@ -321,7 +394,7 @@ impl Store {
                 monitors: info.monitors,
                 first_seen: now,
                 last_seen: now,
-                owner,
+                users: owner.into_iter().collect(),
                 notes: String::new(),
                 wake: None,
                 tags: Vec::new(),
@@ -331,7 +404,7 @@ impl Store {
     }
 
     /// Which install link is this? `Some(None)` = the general link,
-    /// `Some(Some(user))` = a person's own link, `None` = not valid.
+    /// `Some(Some(user))` = an account's own link, `None` = not valid.
     pub fn enroll_owner(&self, token: &str) -> Option<Option<String>> {
         if token.is_empty() {
             return None;
@@ -352,6 +425,7 @@ impl Store {
         name: &str,
         login: &str,
         password: &str,
+        role: Role,
         now: u64,
     ) -> Result<User, StoreError> {
         let name = name.trim();
@@ -383,12 +457,15 @@ impl Store {
             password_hash: hash_password(password),
             enroll_token: random_code(INSTALL_CODE_LEN),
             created: now,
+            role,
         };
         self.users.insert(u.id.clone(), u.clone());
         Ok(u)
     }
 
-    pub fn set_user_password(&mut self, id: &str, password: &str) -> Result<(), StoreError> {
+    /// Change an account's password: it is signed out everywhere, except
+    /// for the session `keep` (someone changing their own password).
+    pub fn set_user_password(&mut self, id: &str, password: &str, keep: Option<&str>) -> Result<(), StoreError> {
         if password.chars().count() < 8 {
             return Err(StoreError::InvalidRequest(
                 "password needs at least 8 characters".into(),
@@ -399,41 +476,79 @@ impl Store {
             .get_mut(id)
             .ok_or(StoreError::InvalidRequest("no such person".into()))?;
         u.password_hash = hash_password(password);
-        self.user_sessions.retain(|_, (uid, _)| uid != id);
+        let keep = keep.map(|t| sha256_hex(t.as_bytes()));
+        self.user_sessions
+            .retain(|k, (uid, _)| uid != id || keep.as_deref() == Some(k.as_str()));
         Ok(())
     }
 
-    /// Remove a person: their computers stay (admin only), their sign-ins end.
+    /// Make an account an administrator or a user. Their sign-ins stay: the
+    /// role is looked up on every request ([`Store::who`]).
+    pub fn set_user_role(&mut self, id: &str, role: Role) -> Result<(), StoreError> {
+        self.users
+            .get_mut(id)
+            .ok_or(StoreError::InvalidRequest("no such person".into()))?
+            .role = role;
+        Ok(())
+    }
+
+    /// Remove an account: computers stay, their sign-ins end.
     pub fn delete_user(&mut self, id: &str) -> Result<(), StoreError> {
         self.users
             .remove(id)
             .ok_or(StoreError::InvalidRequest("no such person".into()))?;
-        for m in self
-            .machines
-            .values_mut()
-            .filter(|m| m.owner.as_deref() == Some(id))
-        {
-            m.owner = None;
+        for m in self.machines.values_mut() {
+            m.users.retain(|u| u != id);
         }
         self.user_sessions.retain(|_, (uid, _)| uid != id);
         Ok(())
     }
 
-    /// Give a computer to a person (or back to admin-only with `None`).
-    pub fn assign(&mut self, machine_id: &str, owner: Option<&str>) -> Result<(), StoreError> {
-        if let Some(uid) = owner
-            && !self.users.contains_key(uid)
-        {
+    /// Ids of the computers given to an account, sorted by computer name.
+    pub fn machines_of(&self, user: &str) -> Vec<String> {
+        let mut ms: Vec<&Machine> =
+            self.machines.values().filter(|m| m.users.iter().any(|u| u == user)).collect();
+        ms.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        ms.into_iter().map(|m| m.id.clone()).collect()
+    }
+
+    /// Give an account exactly these computers (all must exist).
+    pub fn set_user_machines(&mut self, user: &str, machines: &[String]) -> Result<(), StoreError> {
+        if !self.users.contains_key(user) {
             return Err(StoreError::InvalidRequest("no such person".into()));
         }
-        self.machines
-            .get_mut(machine_id)
-            .ok_or(StoreError::UnknownMachine)?
-            .owner = owner.map(str::to_string);
+        if machines.iter().any(|m| !self.machines.contains_key(m)) {
+            return Err(StoreError::UnknownMachine);
+        }
+        for m in self.machines.values_mut() {
+            let given = machines.contains(&m.id);
+            let has = m.users.iter().any(|u| u == user);
+            if given && !has {
+                m.users.push(user.to_string());
+            } else if !given && has {
+                m.users.retain(|u| u != user);
+            }
+        }
         Ok(())
     }
 
-    /// Sign in as admin (empty name or "admin") or as a person.
+    /// Let exactly these accounts reach a computer (each listed once, all
+    /// must exist); `[]` = administrators only.
+    pub fn set_machine_users(&mut self, machine: &str, users: &[String]) -> Result<(), StoreError> {
+        if users.iter().any(|u| !self.users.contains_key(u)) {
+            return Err(StoreError::InvalidRequest("no such person".into()));
+        }
+        let m = self.machines.get_mut(machine).ok_or(StoreError::UnknownMachine)?;
+        m.users.clear();
+        for u in users {
+            if !m.users.contains(u) {
+                m.users.push(u.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Sign in as the built-in admin (empty name or "admin") or as an account.
     pub fn login_as(&mut self, login: &str, pw: &str, now: u64) -> Option<(String, Who, String)> {
         let (hash, who, name) = self.credentials(login);
         if !verify_password(pw, &hash) {
@@ -452,16 +567,12 @@ impl Store {
         if login.is_empty() || login == "admin" {
             return (
                 self.admin_hash.clone(),
-                Some(Who::Admin),
+                Some(Who::BUILT_IN),
                 "Administrator".to_string(),
             );
         }
         match self.users.values().find(|u| u.login == login) {
-            Some(u) => (
-                u.password_hash.clone(),
-                Some(Who::User(u.id.clone())),
-                u.name.clone(),
-            ),
+            Some(u) => (u.password_hash.clone(), Some(self.who_is(u)), u.name.clone()),
             None => (unknown_user_hash().to_string(), None, String::new()),
         }
     }
@@ -472,10 +583,10 @@ impl Store {
         let token = random_token(24);
         let key = sha256_hex(token.as_bytes());
         match who {
-            Who::Admin => {
+            Who::Admin(None) => {
                 self.admin_sessions.insert(key, now + ADMIN_SESSION_SECS);
             }
-            Who::User(id) => {
+            Who::Admin(Some(id)) | Who::User(id) => {
                 if !self.users.contains_key(id) {
                     return None;
                 }
@@ -492,27 +603,37 @@ impl Store {
             return None;
         }
         if self.check_admin(token, now) {
-            return Some(Who::Admin);
+            return Some(Who::BUILT_IN);
         }
         let (uid, exp) = self.user_sessions.get(&sha256_hex(token.as_bytes()))?;
-        (now < *exp && self.users.contains_key(uid)).then(|| Who::User(uid.clone()))
+        // The role as it is now: a change counts at once.
+        let u = self.users.get(uid).filter(|_| now < *exp)?;
+        Some(self.who_is(u))
+    }
+
+    /// An account as a [`Who`], by its role.
+    fn who_is(&self, u: &User) -> Who {
+        match u.role {
+            Role::Admin => Who::Admin(Some(u.id.clone())),
+            Role::User => Who::User(u.id.clone()),
+        }
     }
 
     /// May `who` see and control this computer?
     pub fn can_access(&self, who: &Who, machine_id: &str) -> bool {
         match who {
-            Who::Admin => self.machines.contains_key(machine_id),
+            Who::Admin(_) => self.machines.contains_key(machine_id),
             Who::User(uid) => self
                 .machines
                 .get(machine_id)
-                .is_some_and(|m| m.owner.as_deref() == Some(uid.as_str())),
+                .is_some_and(|m| m.users.iter().any(|u| u == uid)),
         }
     }
 
     pub fn display_name(&self, who: &Who) -> String {
         match who {
-            Who::Admin => "Administrator".into(),
-            Who::User(uid) => self
+            Who::Admin(None) => "Administrator".into(),
+            Who::Admin(Some(uid)) | Who::User(uid) => self
                 .users
                 .get(uid)
                 .map(|u| u.name.clone())
@@ -870,14 +991,14 @@ mod tests {
     #[test]
     fn personal_install_link_gives_computer_to_that_person_only() {
         let mut s = Store::new("admin-pw", 0);
-        let anna = s.create_user("Anna", "Anna", "anna-secret", 0).unwrap();
+        let anna = s.create_user("Anna", "Anna", "anna-secret", Role::User, 0).unwrap();
         assert_eq!(anna.login, "anna");
         assert!(
-            s.create_user("Other Anna", "anna", "12345678", 0).is_err(),
+            s.create_user("Other Anna", "anna", "12345678", Role::User, 0).is_err(),
             "sign-in names are unique"
         );
-        assert!(s.create_user("X", "admin", "12345678", 0).is_err());
-        assert!(s.create_user("X", "x", "short", 0).is_err());
+        assert!(s.create_user("X", "admin", "12345678", Role::Admin, 0).is_err());
+        assert!(s.create_user("X", "x", "short", Role::User, 0).is_err());
 
         let general = s.enroll_token.clone();
         let (pc_anna, _, _) = s
@@ -886,11 +1007,8 @@ mod tests {
         let (pc_office, _, _) = s
             .register(Some(&general), None, None, info("OFFICE"), 0)
             .unwrap();
-        assert_eq!(
-            s.machines[&pc_anna].owner.as_deref(),
-            Some(anna.id.as_str())
-        );
-        assert_eq!(s.machines[&pc_office].owner, None);
+        assert_eq!(s.machines[&pc_anna].users, [anna.id.clone()]);
+        assert!(s.machines[&pc_office].users.is_empty());
 
         assert!(s.login_as("anna", "wrong", 0).is_none());
         let (tok, who, name) = s.login_as(" Anna ", "anna-secret", 0).unwrap();
@@ -899,17 +1017,14 @@ mod tests {
         assert!(!s.check_admin(&tok, 1), "a person is never an admin");
         assert!(s.can_access(&who, &pc_anna));
         assert!(!s.can_access(&who, &pc_office));
-        assert!(s.can_access(&Who::Admin, &pc_office));
+        assert!(s.can_access(&Who::BUILT_IN, &pc_office));
 
-        // Admin moves the office PC to Anna, then removes Anna.
-        s.assign(&pc_office, Some(&anna.id)).unwrap();
+        // Admin gives the office PC to Anna too, then removes Anna.
+        s.set_machine_users(&pc_office, &[anna.id.clone()]).unwrap();
         assert!(s.can_access(&who, &pc_office));
         s.delete_user(&anna.id).unwrap();
         assert_eq!(s.who(&tok, 1), None, "her sign-in ends");
-        assert_eq!(
-            s.machines[&pc_anna].owner, None,
-            "computers stay, admin-only"
-        );
+        assert!(s.machines[&pc_anna].users.is_empty(), "computers stay, admin-only");
         assert!(
             s.enroll_owner(&anna.enroll_token).is_none(),
             "her install link stops working"
@@ -924,8 +1039,113 @@ mod tests {
         );
 
         let (atok, awho, _) = s.login_as("", "admin-pw", 0).unwrap();
-        assert_eq!(awho, Who::Admin);
-        assert_eq!(s.who(&atok, 1), Some(Who::Admin));
+        assert_eq!(awho, Who::BUILT_IN);
+        assert_eq!(s.who(&atok, 1), Some(Who::BUILT_IN));
+    }
+
+    #[test]
+    fn administrator_accounts_reach_everything_and_roles_count_at_once() {
+        let mut s = Store::new("admin-pw", 0);
+        let tok = s.enroll_token.clone();
+        let (pc, _, _) = s.register(Some(&tok), None, None, info("PC"), 0).unwrap();
+        let bro = s.create_user("Brother", "bro", "bro-secret", Role::Admin, 0).unwrap();
+        let (t, who, name) = s.login_as("bro", "bro-secret", 0).unwrap();
+        assert_eq!((who.clone(), name.as_str()), (Who::Admin(Some(bro.id.clone())), "Brother"));
+        assert!(who.is_admin() && who.role() == Role::Admin);
+        assert_eq!(who.account(), Some(bro.id.as_str()));
+        assert_eq!(Who::BUILT_IN.account(), None);
+        assert!(s.can_access(&who, &pc), "administrators reach every computer");
+        assert_eq!(s.display_name(&who), "Brother");
+        assert!(!s.check_admin(&t, 1), "not the built-in admin's session");
+
+        // Made a user: the same sign-in is a user at once, with no computers.
+        s.set_user_role(&bro.id, Role::User).unwrap();
+        let now_user = s.who(&t, 1).unwrap();
+        assert_eq!(now_user, Who::User(bro.id.clone()));
+        assert!(!now_user.is_admin());
+        assert!(!s.can_access(&now_user, &pc));
+        s.set_user_role(&bro.id, Role::Admin).unwrap();
+        assert!(s.who(&t, 1).unwrap().is_admin());
+        assert!(s.set_user_role("ghost", Role::Admin).is_err());
+        assert_eq!(Role::parse("admin"), Some(Role::Admin));
+        assert_eq!(Role::parse("root"), None);
+        assert_eq!(Role::User.as_str(), "user");
+    }
+
+    #[test]
+    fn computers_are_shared_between_users() {
+        let mut s = Store::new("pw", 0);
+        let tok = s.enroll_token.clone();
+        let (a, _, _) = s.register(Some(&tok), None, None, info("B-pc"), 0).unwrap();
+        let (b, _, _) = s.register(Some(&tok), None, None, info("a-pc"), 0).unwrap();
+        let (c, _, _) = s.register(Some(&tok), None, None, info("c-pc"), 0).unwrap();
+        let anna = s.create_user("Anna", "anna", "12345678", Role::User, 0).unwrap();
+        let olga = s.create_user("Olga", "olga", "12345678", Role::User, 0).unwrap();
+        s.set_user_machines(&anna.id, &[a.clone(), b.clone()]).unwrap();
+        s.set_user_machines(&olga.id, &[a.clone()]).unwrap();
+        assert_eq!(s.machines_of(&anna.id), [b.clone(), a.clone()], "sorted by name");
+        assert_eq!(s.machines[&a].users, [anna.id.clone(), olga.id.clone()]);
+        let (ann, olg) = (Who::User(anna.id.clone()), Who::User(olga.id.clone()));
+        assert!(s.can_access(&ann, &a) && s.can_access(&olg, &a));
+        assert!(s.can_access(&ann, &b) && !s.can_access(&olg, &b));
+        assert!(!s.can_access(&ann, &c));
+
+        // Taking one away leaves the others alone.
+        s.set_user_machines(&anna.id, &[b.clone()]).unwrap();
+        assert_eq!(s.machines[&a].users, [olga.id.clone()]);
+        assert!(s.set_user_machines(&anna.id, &["ghost".into()]).is_err());
+        assert_eq!(s.machines_of(&anna.id), [b.clone()], "a refused change changes nothing");
+        assert!(s.set_user_machines("ghost", &[]).is_err());
+
+        // From the computer's side: each once, only real accounts.
+        s.set_machine_users(&c, &[olga.id.clone(), anna.id.clone(), olga.id.clone()]).unwrap();
+        assert_eq!(s.machines[&c].users, [olga.id.clone(), anna.id.clone()]);
+        assert!(s.set_machine_users(&c, &["ghost".into()]).is_err());
+        assert!(s.set_machine_users("ghost", &[]).is_err());
+        s.set_machine_users(&c, &[]).unwrap();
+        assert!(!s.can_access(&olg, &c));
+
+        s.delete_user(&olga.id).unwrap();
+        assert!(s.machines[&a].users.is_empty());
+    }
+
+    #[test]
+    fn old_state_files_keep_their_owners_and_accounts_are_users() {
+        let old = serde_json::json!({
+            "admin_hash": "x", "enroll_token": "t",
+            "machines": {
+                "m1": {"id": "m1", "name": "a", "hostname": "a", "os": "", "version": "", "target": "",
+                       "secret_hash": "", "monitors": [], "first_seen": 0, "last_seen": 0, "owner": "u1"},
+                "m2": {"id": "m2", "name": "b", "hostname": "b", "os": "", "version": "", "target": "",
+                       "secret_hash": "", "monitors": [], "first_seen": 0, "last_seen": 0, "owner": null}
+            },
+            "users": {"u1": {"id": "u1", "name": "Anna", "login": "anna", "password_hash": "",
+                             "enroll_token": "e", "created": 0}}
+        });
+        let s: Store = serde_json::from_value(old).unwrap();
+        assert_eq!(s.machines["m1"].users, ["u1"]);
+        assert!(s.machines["m2"].users.is_empty());
+        assert_eq!(s.users["u1"].role, Role::User);
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(json["machines"]["m1"].get("owner").is_none());
+        assert_eq!(json["machines"]["m1"]["users"], serde_json::json!(["u1"]));
+        let back: Store = serde_json::from_value(json).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn own_password_change_keeps_this_sign_in_only() {
+        let mut s = Store::new("pw", 0);
+        let bro = s.create_user("Brother", "bro", "old-secret", Role::Admin, 0).unwrap();
+        let (here, _, _) = s.login_as("bro", "old-secret", 0).unwrap();
+        let (elsewhere, _, _) = s.login_as("bro", "old-secret", 0).unwrap();
+        s.set_user_password(&bro.id, "new-secret", Some(&here)).unwrap();
+        assert!(s.who(&here, 1).is_some(), "the one changing it stays signed in");
+        assert!(s.who(&elsewhere, 1).is_none());
+        s.set_user_password(&bro.id, "newer-secret", None).unwrap();
+        assert!(s.who(&here, 1).is_none());
+        assert!(s.set_user_password(&bro.id, "short", None).is_err());
+        assert!(s.login_as("bro", "newer-secret", 0).is_some());
     }
 
     #[test]

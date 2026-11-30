@@ -611,7 +611,7 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
     assert_eq!(o.machines.len(), 2);
     let anna_view = o.users.iter().find(|u| u.login == "anna").unwrap();
     assert_eq!(anna_view.machines, vec![anna_pc.clone()]);
-    assert_eq!(o.machines.iter().find(|m| m.machine.id == anna_pc).unwrap().owner_name.as_deref(), Some("Anna"));
+    assert_eq!(o.machines.iter().find(|m| m.machine.id == anna_pc).unwrap().user_names, ["Anna"]);
 
     // Anna signs in: only her computer, nothing else.
     let url = s.url.clone();
@@ -623,6 +623,11 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
     assert_eq!(mine.machines.len(), 1);
     assert_eq!(mine.machines[0].machine.id, anna_pc);
     assert!(mine.users.is_empty() && mine.grants.is_empty() && mine.install_url.is_empty());
+    // She is not a technical person: no technical details at all.
+    let pc = &mine.machines[0];
+    assert!(pc.machine.hostname.is_empty() && pc.machine.version.is_empty() && pc.machine.users.is_empty());
+    assert!(pc.stats.is_none() && pc.load.is_empty() && pc.disk_health.is_none() && pc.activity.is_none());
+    assert!(pc.user_names.is_empty() && pc.up_to_date && pc.update_error.is_none());
 
     // She cannot open the office computer or use admin functions.
     assert!(connect_async(s.ws(&format!("/ws/view/{office_pc}?token={anna}"))).await.is_err());
@@ -641,6 +646,10 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
     send(&mut viewer, &key).await;
     assert_eq!(next_json::<SessionMsg>(&mut host).await, key);
     assert_eq!(s.overview().await.sessions[0]["who"], "Anna");
+    let api = farlink::net::Api { server: s.url.clone(), token: anna.clone() };
+    let mine = blocking(move || api.overview().unwrap()).await;
+    assert!(mine.sessions.is_empty(), "who is connected is not hers to see");
+    assert_eq!(mine.machines[0].sessions, 1, "but that it is in use is");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -914,8 +923,12 @@ async fn notes_are_the_admins_and_heartbeats_bring_load_and_disks() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(seen, Some(stats.clone()));
+    // A user given it sees none of it: users are not technical people.
     let api = farlink::net::Api { server: s.url.clone(), token: mine_token(&s).await };
-    let theirs = blocking(move || api.overview().unwrap()).await;
+    let users_view = blocking(move || api.overview().unwrap()).await;
+    assert_eq!(users_view.machines.len(), 1);
+    assert!(users_view.machines[0].stats.is_none() && users_view.machines[0].load.is_empty());
+    let theirs = s.overview().await;
     assert_eq!(theirs.machines[0].stats, Some(stats.clone()));
     // ... including the network interfaces and their addresses.
     assert!(!stats.ifaces.is_empty());
@@ -1951,6 +1964,20 @@ async fn the_relay_allows_the_shell_only_in_the_administrators_sessions() {
     assert!(!view_only);
     assert!(!shell, "a temporary link with control still gets no shell");
 
+    // An account with the Administrator role gets it too; a user does not.
+    for (login, role, want) in [("bro", "admin", true), ("anna", "user", false)] {
+        let pw = format!("{login}-pass-1");
+        let (code, made) = post_json(&s, "/api/users", &s.admin, serde_json::json!({"name": login, "login": login, "password": pw, "role": role})).await;
+        assert_eq!(code, 200, "{made}");
+        let uid = made["id"].as_str().unwrap();
+        assert_eq!(post_json(&s, &format!("/api/users/{uid}/machines"), &s.admin, serde_json::json!({"machines": [id]})).await.0, 200);
+        let t = sign_in(&s, login, &pw).await;
+        let _v = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={t}"))));
+        let AgentMsg::OpenSession { shell, by, .. } = next_json::<AgentMsg>(&mut agent).await else { panic!("expected open_session") };
+        assert_eq!(shell, want, "{login}");
+        assert_eq!(matches!(by, farlink::proto::ConnectedBy::Admin { .. }), want, "{login}: {by:?}");
+    }
+
     // Older relays don't send the flag at all: no shell.
     let old: AgentMsg = serde_json::from_str(r#"{"t":"open_session","session_id":"x","view_only":false}"#).unwrap();
     assert!(matches!(old, AgentMsg::OpenSession { shell: false, .. }));
@@ -2664,7 +2691,7 @@ async fn sleeping_computers_are_woken_by_a_neighbour_in_their_network() {
     // Once it is Anna's, she may wake it too. With the server gone, the
     // computer behind the same router (same public address) is asked instead.
     let anna_id = anna_user["id"].as_str().unwrap().to_string();
-    assert_eq!(post_json(&s, &format!("/api/machines/{desk_id}/owner"), &s.admin, serde_json::json!({"user_id": anna_id})).await.0, 200);
+    assert_eq!(post_json(&s, &format!("/api/machines/{desk_id}/users"), &s.admin, serde_json::json!({"users": [anna_id]})).await.0, 200);
     srv.close(None).await.unwrap();
     drop(srv);
     overview_until(&s, "server offline", |o| o.machines.iter().filter(|m| m.online).count() == 1).await;
@@ -2924,16 +2951,17 @@ async fn the_audit_page_and_api_are_for_the_administrator() {
         };
         let all = lines(&search(""));
         let events: Vec<&str> = all.iter().map(|l| l["event"].as_str().unwrap()).collect();
-        assert_eq!(events, ["sign_in", "sign_in_failed", "sign_in"], "oldest first: {all:?}");
+        assert_eq!(events, ["sign_in", "sign_in_failed", "account_add", "sign_in"], "oldest first: {all:?}");
         assert_eq!((all[0]["role"].as_str(), all[0]["client"].as_str()), (Some("admin"), Some("app")));
         assert_eq!((all[1]["name"].as_str(), all[1]["client"].as_str()), (Some("admin"), Some("browser")));
         assert_eq!(all[1]["ip"], "127.0.0.1");
-        assert_eq!((all[2]["role"].as_str(), all[2]["user"].as_str()), (Some("person"), Some("Anna")));
+        assert_eq!((all[2]["role"].as_str(), all[2]["login"].as_str()), (Some("admin"), Some("anna")), "who added her");
+        assert_eq!((all[3]["role"].as_str(), all[3]["user"].as_str()), (Some("person"), Some("Anna")));
 
         // Filters: text (any case), days, how many.
-        assert_eq!(lines(&search("q=ANNA")).len(), 1);
+        assert_eq!(lines(&search("q=ANNA")).len(), 2, "added, then signed in");
         let today = farlink::audit::day_of(farlink::util::now_secs());
-        assert_eq!(lines(&search(&format!("from={today}&to={today}"))).len(), 3);
+        assert_eq!(lines(&search(&format!("from={today}&to={today}"))).len(), 4);
         assert_eq!(lines(&search("to=2001-01-01")).len(), 0);
         let newest = search("limit=1");
         assert_eq!((lines(&newest)[0]["user"].as_str(), newest["more"].as_bool()), (Some("Anna"), Some(true)));
@@ -2947,10 +2975,159 @@ async fn the_audit_page_and_api_are_for_the_administrator() {
         assert_eq!(files["files"][0]["name"], name, "{files}");
         let (status, body, ct) = get_as(&format!("{base}/api/audit/files/{name}"), &admin);
         assert_eq!((status, ct.as_str()), (200, "application/x-ndjson"));
-        assert_eq!(String::from_utf8_lossy(&body).lines().count(), 3);
+        assert_eq!(String::from_utf8_lossy(&body).lines().count(), 4);
         for bad in ["state.json", "..%2Fstate.json", "2026-11-30.txt", "x.jsonl"] {
             assert_eq!(get_as(&format!("{base}/api/audit/files/{bad}"), &admin).0, 404, "{bad}");
         }
     })
     .await;
+}
+
+async fn delete_as(s: &TestServer, path: &str, token: &str) -> (u16, serde_json::Value) {
+    let (url, token) = (format!("{}{path}", s.url), token.to_string());
+    blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut r = agent.delete(&url).header("Authorization", &format!("Bearer {token}")).call().unwrap();
+        (r.status().as_u16(), r.body_mut().read_json().unwrap_or_default())
+    })
+    .await
+}
+
+async fn sign_in(s: &TestServer, login: &str, password: &str) -> String {
+    let (url, login, password) = (s.url.clone(), login.to_string(), password.to_string());
+    blocking(move || farlink::net::Api::login(&url, &login, &password).unwrap()).await
+}
+
+async fn overview_as(s: &TestServer, token: &str) -> Result<Overview, String> {
+    let api = farlink::net::Api { server: s.url.clone(), token: token.to_string() };
+    blocking(move || api.overview().map_err(|e| e.to_string())).await
+}
+
+/// A second administrator (the owner's brother) and users who share
+/// computers: roles, computer lists, what each sees, and that nobody locks
+/// themselves out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrators_and_users_are_managed_on_the_relay() {
+    let s = start_server().await;
+    let (mut agent_a, pc_a, secret_a) = fake_host_with(&s, &s.relay.enroll_token(), "OFFICE-A").await;
+    let (_agent_b, pc_b, _) = fake_host_with(&s, &s.relay.enroll_token(), "OFFICE-B").await;
+    let (_agent_c, pc_c, _) = fake_host_with(&s, &s.relay.enroll_token(), "OFFICE-C").await;
+
+    // The built-in admin adds the brother as an administrator, and two users.
+    let (code, bro) = post_json(&s, "/api/users", &s.admin, serde_json::json!({"name": "Brother", "login": "bro", "password": "bro-pass-1", "role": "admin"})).await;
+    assert_eq!(code, 200, "{bro}");
+    assert_eq!(bro["role"], "admin");
+    let bro_id = bro["id"].as_str().unwrap().to_string();
+    let (_, anna) = post_json(&s, "/api/users", &s.admin, serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"})).await;
+    assert_eq!(anna["role"], "user", "a new account is a user unless said otherwise");
+    let anna_id = anna["id"].as_str().unwrap().to_string();
+    let (code, _) = post_json(&s, "/api/users", &s.admin, serde_json::json!({"name": "X", "login": "x", "password": "x-pass-12", "role": "root"})).await;
+    assert_eq!(code, 400, "only admin or user");
+
+    // The brother signs in (as the desktop app does) and is an administrator:
+    // every computer, every account, by his own name.
+    let bro_t = sign_in(&s, "bro", "bro-pass-1").await;
+    let o = overview_as(&s, &bro_t).await.unwrap();
+    assert_eq!((o.role.as_str(), o.user_name.as_str(), o.user_id.as_str()), ("admin", "Brother", bro_id.as_str()));
+    assert_eq!(o.machines.len(), 3);
+    assert!(!o.install_url.is_empty());
+    let roles: Vec<(String, String)> = o.users.iter().map(|u| (u.login.clone(), u.role.clone())).collect();
+    assert_eq!(roles, [("anna".to_string(), "user".to_string()), ("bro".into(), "admin".into())]);
+    assert_eq!(s.overview().await.user_id, "", "the built-in admin has no account id");
+
+    // He manages accounts too: adds Olga and gives computers out (shared).
+    let (code, olga) = post_json(&s, "/api/users", &bro_t, serde_json::json!({"name": "Olga", "login": "olga", "password": "olga-pass-1"})).await;
+    assert_eq!(code, 200, "{olga}");
+    let olga_id = olga["id"].as_str().unwrap().to_string();
+    assert_eq!(post_json(&s, &format!("/api/users/{anna_id}/machines"), &bro_t, serde_json::json!({"machines": [pc_a, pc_b]})).await.0, 200);
+    assert_eq!(post_json(&s, &format!("/api/machines/{pc_a}/users"), &bro_t, serde_json::json!({"users": [anna_id, olga_id]})).await.0, 200);
+    assert_eq!(post_json(&s, &format!("/api/users/{anna_id}/machines"), &bro_t, serde_json::json!({"machines": ["ghost"]})).await.0, 400);
+    let o = s.overview().await;
+    let names = |id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().user_names.clone();
+    assert_eq!(names(&pc_a), ["Anna", "Olga"]);
+    assert_eq!(names(&pc_b), ["Anna"]);
+    assert!(names(&pc_c).is_empty());
+    assert_eq!(o.users.iter().find(|u| u.id == anna_id).unwrap().machines.len(), 2);
+
+    // Anna sees her two, Olga the shared one; neither can manage anything.
+    let anna_t = sign_in(&s, "anna", "anna-pass-1").await;
+    let olga_t = sign_in(&s, "olga", "olga-pass-1").await;
+    let mut mine: Vec<String> = overview_as(&s, &anna_t).await.unwrap().machines.iter().map(|m| m.machine.id.clone()).collect();
+    mine.sort();
+    let mut want = vec![pc_a.clone(), pc_b.clone()];
+    want.sort();
+    assert_eq!(mine, want);
+    let olgas = overview_as(&s, &olga_t).await.unwrap();
+    assert_eq!(olgas.machines.len(), 1);
+    assert_eq!(olgas.role, "user");
+    assert_eq!(post_json(&s, "/api/users", &anna_t, serde_json::json!({"name": "Y", "login": "y", "password": "y-pass-123"})).await.0, 401);
+    assert_eq!(post_json(&s, &format!("/api/users/{anna_id}/role"), &anna_t, serde_json::json!({"role": "admin"})).await.0, 401);
+    assert_eq!(post_json(&s, &format!("/api/users/{anna_id}/machines"), &anna_t, serde_json::json!({"machines": [pc_c]})).await.0, 401);
+    assert_eq!(post_json(&s, &format!("/api/machines/{pc_c}/users"), &olga_t, serde_json::json!({"users": [olga_id]})).await.0, 401);
+    assert!(connect_async(s.ws(&format!("/ws/view/{pc_c}?token={anna_t}"))).await.is_err(), "not hers");
+
+    // The brother can't lock himself out; the built-in admin always stays.
+    assert_eq!(post_json(&s, &format!("/api/users/{bro_id}/role"), &bro_t, serde_json::json!({"role": "user"})).await.0, 400);
+    assert_eq!(delete_as(&s, &format!("/api/users/{bro_id}"), &bro_t).await.0, 400);
+    // Changing his own password keeps him signed in here, nowhere else.
+    let bro_elsewhere = sign_in(&s, "bro", "bro-pass-1").await;
+    assert_eq!(post_json(&s, &format!("/api/users/{bro_id}/password"), &bro_t, serde_json::json!({"password": "bro-pass-2"})).await.0, 200);
+    assert!(overview_as(&s, &bro_t).await.is_ok());
+    assert!(overview_as(&s, &bro_elsewhere).await.is_err());
+
+    // An administrator's session gets the shell; made a user, it is closed at
+    // once and he reaches no computer (none were given to him).
+    let url = s.ws(&format!("/ws/view/{pc_a}?token={bro_t}"));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host, _) = accept_session(&s, &mut agent_a, &pc_a, &secret_a).await;
+    let mut viewer = viewer_task.await.unwrap();
+    let _hello: SessionMsg = next_json(&mut viewer).await;
+    let in_session = s.overview().await.sessions;
+    assert_eq!(in_session[0]["who"], "Brother");
+    assert_eq!(post_json(&s, &format!("/api/users/{bro_id}/role"), &s.admin, serde_json::json!({"role": "user"})).await.0, 200);
+    let reason = loop {
+        if let SessionMsg::Closed { reason } = next_json::<SessionMsg>(&mut viewer).await {
+            break reason;
+        }
+    };
+    assert!(reason.contains("access was changed"), "{reason}");
+    let o = overview_as(&s, &bro_t).await.unwrap();
+    assert_eq!(o.role, "user", "the same sign-in, now a user");
+    assert!(o.machines.is_empty() && o.users.is_empty());
+    assert_eq!(post_json(&s, "/api/users", &bro_t, serde_json::json!({"name": "Z", "login": "z", "password": "z-pass-123"})).await.0, 401);
+
+    // Taking a computer from Anna disconnects her from it.
+    let url = s.ws(&format!("/ws/view/{pc_a}?token={anna_t}"));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host, _) = accept_session(&s, &mut agent_a, &pc_a, &secret_a).await;
+    let mut viewer = viewer_task.await.unwrap();
+    let _hello: SessionMsg = next_json(&mut viewer).await;
+    assert_eq!(post_json(&s, &format!("/api/users/{anna_id}/machines"), &s.admin, serde_json::json!({"machines": [pc_b]})).await.0, 200);
+    let reason = loop {
+        if let SessionMsg::Closed { reason } = next_json::<SessionMsg>(&mut viewer).await {
+            break reason;
+        }
+    };
+    assert!(reason.contains("can't use this computer"), "{reason}");
+    assert!(overview_as(&s, &olga_t).await.unwrap().machines.len() == 1, "Olga keeps the shared one");
+
+    // Removing an account ends its sign-in; the audit log names who did what.
+    assert_eq!(delete_as(&s, &format!("/api/users/{olga_id}"), &s.admin).await.0, 200);
+    assert!(overview_as(&s, &olga_t).await.is_err());
+    let mut found = Vec::new();
+    for _ in 0..100 {
+        found = s.relay.audit.search(&farlink::audit::Filter { text: Some("account".into()), ..Default::default() }, 100).0;
+        if found.iter().any(|l| l.contains("account_remove")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let line = |event: &str| found.iter().find(|l| l.contains(&format!("\"event\":\"{event}\""))).cloned().unwrap_or_default();
+    assert!(line("account_add").contains("\"account_role\":\"admin\""), "{found:?}");
+    let by_bro = found.iter().find(|l| l.contains("\"login\":\"olga\"") && l.contains("account_add")).unwrap();
+    assert!(by_bro.contains("\"role\":\"admin\"") && by_bro.contains("\"user\":\"Brother\""), "{by_bro}");
+    assert!(line("account_role").contains("\"account_role\":\"user\""));
+    assert!(line("account_password").contains("bro"));
+    assert!(line("account_computers").contains("OFFICE-B"));
+    assert!(line("account_remove").contains("olga"));
 }

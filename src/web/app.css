@@ -116,6 +116,8 @@ button.pctag:hover { border-color: var(--c); filter: brightness(1.15); }
 button.linkish { background: none; border: 0; padding: 2px 6px; color: var(--muted); font-size: 15px; }
 button.linkish:hover { color: var(--text); }
 .taglist { max-height: 300px; overflow: auto; display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.checklist label { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text); cursor: pointer; }
+.checklist input { width: auto; margin: 0; }
 .tagrow { display: flex; align-items: center; gap: 10px; }
 .tagrow input[type=checkbox] { width: auto; accent-color: var(--accent); }
 .swatches { display: flex; gap: 8px; margin-top: 12px; }

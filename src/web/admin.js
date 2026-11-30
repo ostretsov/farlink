@@ -96,17 +96,35 @@ function left(secs) {
   return 'in ' + Math.round(secs / 86400) + ' d';
 }
 
-function ownerSelect(m) {
-  const opts = ['<option value="">Administrator only</option>']
-    .concat(data.users.map((u) => `<option value="${u.id}" ${m.owner === u.id ? 'selected' : ''}>${esc(u.name)}</option>`));
-  return `<select onchange="setOwner('${m.id}', this.value)">${opts.join('')}</select>`;
+// Who besides administrators may use a computer, and a button to change it.
+function usersCell(m) {
+  const names = (m.user_names || []).map(esc).join(', ');
+  return `${names || '<span class="muted">Administrators only</span>'}
+    <button class="small" onclick="openAccess('machine', '${m.id}')" title="Choose the users who may use this computer">Choose…</button>`;
+}
+
+// A user's view: their computers, online or not, and how to reach them. No
+// technical details (users are not technical people).
+function renderSimple(ms) {
+  $('mhead').innerHTML = '';
+  $('machines').innerHTML = ms.map((m) => {
+    const state = m.online ? (m.sessions ? 'In use right now' : 'Ready')
+      : m.waking ? 'Waking up…' : m.asleep ? 'Asleep' : 'Switched off';
+    return `<tr id="pc-${m.id}"><td><span class="dot ${m.online ? 'on' : ''}"></span><b>${esc(m.name)}</b>
+      <div class="muted">${state}</div></td>
+      <td><div class="actions">
+        ${!m.online && m.can_wake ? `<button class="small" onclick="wake('${m.id}')" title="Switch it on from here">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
+        ${m.online ? `<a class="btn small primary" href="/view/${m.id}" target="_blank">Connect</a>
+        <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank">Only watch</a>` : ''}</div></td></tr>`;
+  }).join('') || `<tr><td colspan="2" class="muted">${data.machines.length ? 'No computer matches the search.' : 'No computers for you yet. Ask your administrator.'}</td></tr>`;
 }
 
 function render() {
   if (!data) return;
   const admin = data.role === 'admin';
   document.querySelectorAll('.admin-only').forEach((el) => el.classList.toggle('hidden', !admin));
-  $('me').textContent = admin ? 'Administrator' : data.user_name;
+  $('me').textContent = data.user_name;
+  $('filter').classList.toggle('hidden', !admin && data.machines.length < 8);
   $('mtitle').textContent = admin ? 'Computers' : 'My computers';
   renderServer(admin);
   $('installUrl').textContent = data.install_url;
@@ -117,7 +135,7 @@ function render() {
   const tags = data.tags || [];
   for (const id of [...tagFilter]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
   const tagNames = (m) => tagsOf(m).map((t) => t.name).join(' ');
-  let ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.owner_name || '') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
+  let ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.user_names || []).join(' ') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
     && [...tagFilter].every((id) => (m.tags || []).includes(id)));
   if (admin && sortActivity) ms = byActivity(ms);
   $('sortAct').checked = sortActivity;
@@ -134,6 +152,8 @@ function render() {
   $('updAll').textContent = 'Update ' + outdated + ' out of date';
   $('updAll').title = 'Install ' + (data.release_version || '') + ' on every connected computer with an older helper';
   $('mcount').textContent = (ms.length < data.machines.length ? ms.length + ' shown · ' : '') + data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
+  if (!admin) { $('mcount').textContent = ''; renderSimple(ms); return; }
+  $('mhead').innerHTML = '<tr><th>Name</th><th>System</th><th>Load and disks</th><th>Users</th><th>Version</th><th></th></tr>';
   if (document.activeElement !== $('locate')) $('locate').checked = !!data.locate;
   $('locateBox').classList.toggle('on', !!data.locate);
   $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''} ${m.added != null ? 'newpc' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
@@ -147,7 +167,7 @@ function render() {
       ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
       ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
     <td>${activityIcon(m)}${esc(m.os)}</td><td>${loadCell(m)}</td>
-    ${admin ? `<td>${ownerSelect(m)}</td>` : ''}
+    <td>${usersCell(m)}</td>
     <td>${versionCell(m, admin)}</td>
     <td><div class="actions">
       ${!m.online && m.can_wake ? `<button class="small" onclick="wake('${m.id}')" title="${WAKE_HINT}">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
@@ -156,19 +176,24 @@ function render() {
       ${admin ? `<button class="small more" title="More" onclick="rowMenu(event, '${m.id}')">⋯</button>` : ''}</div></td></tr>`).join('')
     || `<tr><td colspan="6" class="muted">${data.machines.length ? 'No computer matches the search and the picked tags.' : admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
 
-  if (!admin) return;
-
   const byId = (id) => data.machines.find((m) => m.id === id);
-  $('users').innerHTML = data.users.map((u) => {
+  const builtIn = `<tr><td><b>Administrator</b> <span class="muted">built-in${data.user_id ? '' : ' · you'}</span></td><td class="mono">admin</td>
+    <td>Administrator</td><td class="muted">All computers</td><td class="muted">—</td>
+    <td style="text-align:right" class="muted" title="Run on the server: farlink-server set-password">password: on the server</td></tr>`;
+  $('users').innerHTML = builtIn + data.users.map((u) => {
+    const me = u.id === data.user_id;
+    const isAdmin = u.role === 'admin';
     const pcs = u.machines.map(byId).filter(Boolean);
-    const installed = pcs.length
-      ? pcs.map((m) => `<span class="dot ${m.online ? 'on' : ''}"></span>${esc(m.name)} <span class="muted">installed</span>`).join('<br>')
-      : '<span class="tag view">waiting for install</span>';
-    return `<tr><td><b>${esc(u.name)}</b></td><td class="mono">${esc(u.login)}</td><td>${installed}</td>
-      <td><button class="small" onclick="copyText('${u.install_url}')">Copy link</button></td>
+    const computers = isAdmin ? '<span class="muted">All computers</span>'
+      : (pcs.length ? pcs.map((m) => `<span class="dot ${m.online ? 'on' : ''}"></span>${esc(m.name)}`).join('<br>') : '<span class="tag view">none yet</span>')
+        + ` <button class="small" onclick="openAccess('user', '${u.id}')" title="Choose the computers this user may use">Choose…</button>`;
+    const role = `<select ${me ? 'disabled title="You can\'t change your own role"' : ''} onchange="setRole('${u.id}', this.value)">
+      <option value="user" ${isAdmin ? '' : 'selected'}>User</option><option value="admin" ${isAdmin ? 'selected' : ''}>Administrator</option></select>`;
+    return `<tr><td><b>${esc(u.name)}</b>${me ? ' <span class="muted">you</span>' : ''}</td><td class="mono">${esc(u.login)}</td><td>${role}</td><td>${computers}</td>
+      <td>${isAdmin ? '<span class="muted">—</span>' : `<button class="small" onclick="copyText('${u.install_url}')" title="A computer installed with it is given to ${esc(u.name)}">Copy link</button>`}</td>
       <td style="text-align:right;white-space:nowrap"><button class="small" onclick="resetPw('${u.id}')">New password</button>
-      <button class="small danger" onclick="removeUser('${u.id}')">Remove</button></td></tr>`;
-  }).join('') || '<tr><td colspan="5" class="muted">Nobody yet. “Add person” gives someone access to their own computer only.</td></tr>';
+      ${me ? '' : `<button class="small danger" onclick="removeUser('${u.id}')">Remove</button>`}</td></tr>`;
+  }).join('');
 
   const shown = data.grants.filter((g) => g.status !== 'withdrawn');
   const gs = shown.filter((g) => g.status === 'active').concat(shown.filter((g) => g.status !== 'active').slice(0, 5));
@@ -315,7 +340,7 @@ async function setLocate(on) {
 function renderServer(admin) {
   const u = data.server_update || {};
   const when = (t) => t ? ago(data.now - t) : 'never';
-  $('ver').textContent = 'relay ' + data.server_version;
+  $('ver').textContent = admin ? 'relay ' + data.server_version : '';
   if (!admin) return;
   $('srvSource').innerHTML = u.source
     ? 'updates itself from <a href="https://github.com/' + esc(u.source) + '/releases" target="_blank">github.com/' + esc(u.source) + '</a>, hourly'
@@ -383,29 +408,73 @@ async function createGrant(e) {
 }
 function openUser() {
   ['uName', 'uLogin', 'uPw'].forEach((id) => { $(id).value = ''; });
+  $('uRole').value = 'user';
   $('uResult').classList.add('hidden');
   $('userDlg').showModal();
 }
 async function createUser(e) {
   e.preventDefault();
   try {
-    const u = await api('POST', '/api/users', { name: $('uName').value, login: $('uLogin').value, password: $('uPw').value });
-    $('uUrl').textContent = u.install_url; $('uResult').classList.remove('hidden'); refresh();
+    const u = await api('POST', '/api/users', { name: $('uName').value, login: $('uLogin').value, password: $('uPw').value, role: $('uRole').value });
+    const admin = u.role === 'admin';
+    $('uUrl').textContent = u.install_url;
+    ['uUserHint', 'uUrlBox'].forEach((id) => $(id).classList.toggle('hidden', admin));
+    $('uAdminHint').classList.toggle('hidden', !admin);
+    $('uResult').classList.remove('hidden'); refresh();
   } catch (err) { toast(err.message); }
 }
 async function resetPw(id) {
-  const pw = prompt('New password (at least 8 characters)');
+  const u = data.users.find((x) => x.id === id);
+  const pw = prompt('New password for ' + u.name + ' (at least 8 characters)');
   if (pw) { try { await api('POST', '/api/users/' + id + '/password', { password: pw }); toast('Password changed'); } catch (e) { toast(e.message); } }
 }
 async function removeUser(id) {
   const u = data.users.find((x) => x.id === id);
-  if (confirm('Remove ' + u.name + '? Their computers stay, visible to the administrator only.')) {
-    await api('DELETE', '/api/users/' + id); refresh();
+  if (confirm('Remove ' + u.name + '? They can no longer sign in. Computers stay.')) {
+    try { await api('DELETE', '/api/users/' + id); } catch (e) { toast(e.message); }
+    refresh();
   }
 }
-async function setOwner(machine, userId) {
-  try { await api('POST', '/api/machines/' + machine + '/owner', { user_id: userId || null }); toast('Saved'); } catch (e) { toast(e.message); }
+async function setRole(id, role) {
+  const u = data.users.find((x) => x.id === id);
+  const what = role === 'admin' ? 'an administrator: every computer, settings and users' : 'a user: only the computers given to them';
+  if (confirm('Make ' + u.name + ' ' + what + '?')) {
+    try { await api('POST', '/api/users/' + id + '/role', { role }); toast('Saved'); } catch (e) { toast(e.message); }
+  }
   document.activeElement.blur(); refresh();
+}
+
+// The checklist dialog: a user's computers, or a computer's users.
+let access = null;
+function openAccess(kind, id) {
+  access = { kind, id };
+  let items, picked;
+  if (kind === 'user') {
+    const u = data.users.find((x) => x.id === id);
+    $('aTitle').textContent = 'Computers for ' + u.name;
+    $('aHint').textContent = 'They see and use only the ticked computers.';
+    items = data.machines.map((m) => [m.id, m.name]);
+    picked = u.machines;
+  } else {
+    const m = data.machines.find((x) => x.id === id);
+    $('aTitle').textContent = 'Who may use ' + m.name;
+    $('aHint').textContent = 'Administrators always can. Tick the users who may use it too.';
+    items = data.users.filter((u) => u.role !== 'admin').map((u) => [u.id, u.name]);
+    picked = m.users || [];
+  }
+  items.sort((a, b) => a[1].toLowerCase().localeCompare(b[1].toLowerCase()));
+  $('aList').innerHTML = items.map(([v, n]) => `<label><input type="checkbox" value="${esc(v)}" ${picked.includes(v) ? 'checked' : ''}> ${esc(n)}</label>`).join('')
+    || `<p class="muted">${kind === 'user' ? 'No computers yet.' : 'No users yet: add them under Users.'}</p>`;
+  $('accessDlg').showModal();
+}
+async function saveAccess(e) {
+  e.preventDefault();
+  const ids = [...$('aList').querySelectorAll('input:checked')].map((c) => c.value);
+  try {
+    if (access.kind === 'user') await api('POST', '/api/users/' + access.id + '/machines', { machines: ids });
+    else await api('POST', '/api/machines/' + access.id + '/users', { users: ids });
+    $('accessDlg').close(); toast('Saved'); refresh();
+  } catch (err) { toast(err.message); }
 }
 async function revoke(t) { await api('DELETE', '/api/grants/' + t); toast('Access withdrawn'); refresh(); }
 async function endSession(id) { await api('POST', '/api/sessions/' + id + '/end'); refresh(); }

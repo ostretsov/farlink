@@ -1396,14 +1396,14 @@ pub fn sample_overview() -> Overview {
             version: crate::VERSION.into(),
             monitors: mons,
             last_seen: now - seen,
-            owner: None,
+            users: Vec::new(),
             notes: String::new(),
             tags: Vec::new(),
         },
         online,
         sessions: 0,
         up_to_date: true,
-        owner_name: None,
+        user_names: Vec::new(),
         updating: false,
         update_error: None,
         stats: online.then(crate::sysstat::demo_stats),
@@ -1419,8 +1419,8 @@ pub fn sample_overview() -> Overview {
     const G: u64 = 1 << 30;
     let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
     let mut anna = m("demo-anna", "Anna's laptop", "ANNA-NB", "Windows 11 Home", vec![mon(0, 0, 1920, 1080)], true, 0);
-    anna.machine.owner = Some("demo-user-anna".into());
-    anna.owner_name = Some("Anna".into());
+    anna.machine.users = vec!["demo-user-anna".into()];
+    anna.user_names = vec!["Anna".into()];
     // Someone is typing on Anna's laptop; the reception mostly uses the mouse.
     anna.activity = Some(crate::activity::Activity { mouse: 46.0, keys: 640 });
     // Hidden switch for screenshots: Anna just clicked the Locate icon.
@@ -1546,10 +1546,12 @@ pub fn sample_overview() -> Overview {
         now,
         role: "admin".into(),
         user_name: "Administrator".into(),
+        user_id: String::new(),
         users: vec![crate::server::UserView {
             id: "demo-user-anna".into(),
             name: "Anna".into(),
             login: "anna".into(),
+            role: "user".into(),
             install_url: "https://remote.example.com/install/sample-anna".into(),
             machines: vec!["demo-anna".into()],
         }],
@@ -1586,7 +1588,22 @@ pub fn sample_overview() -> Overview {
             mv.load = crate::sysstat::demo_load(now, s.cpu, mem, i as u32);
         }
     }
+    // Hidden switch for screenshots: what Anna (a user, not an administrator) sees.
+    if std::env::var_os("FARLINK_SHOT_USER").is_some() {
+        sample_as_user(&mut o);
+    }
     o
+}
+
+/// The sample as Anna sees it: a user given three of the computers.
+fn sample_as_user(o: &mut Overview) {
+    const ANNA: &str = "demo-user-anna";
+    for m in o.machines.iter_mut().filter(|m| ["demo-office", "demo-anna", "demo-front"].contains(&m.machine.id.as_str())) {
+        if !m.machine.users.iter().any(|u| u == ANNA) {
+            m.machine.users.push(ANNA.into());
+        }
+    }
+    crate::server::only_for_user(o, ANNA, "Anna".into());
 }
 
 impl ViewerApp {
@@ -2226,6 +2243,16 @@ impl ViewerApp {
         }
         let server = self.cfg.server_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
         let who = self.overview.as_ref().map(|o| o.user_name.clone()).unwrap_or_default();
+        // Users are not technical people: who they are, nothing about the relay.
+        if self.overview.as_ref().is_some_and(|o| o.role != "admin") {
+            let dot = if self.overview_err.is_some() { DANGER } else { OK };
+            let resp = status_text(ui, dot, &format!("Signed in as {who}"));
+            match &self.overview_err {
+                Some(_) => resp.on_hover_text("Can't reach the Farlink server right now. Check the internet connection."),
+                None => resp.on_hover_text(format!("Farlink server: {server}")),
+            };
+            return;
+        }
         let version = self.overview.as_ref().map(|o| format!(" {}", o.server_version)).unwrap_or_default();
         let text = if who.is_empty() { format!("{server}{version}") } else { format!("{server}{version} · {who}") };
         // Hover: the relay's version and updates; amber when something needs a look.
@@ -2571,7 +2598,8 @@ impl ViewerApp {
         let Some(release) = ov.release_version.clone() else { return };
         let is_admin = ov.role == "admin";
         let m = &mv.machine;
-        if m.version == release {
+        // Helpers are the administrators' business.
+        if !is_admin || m.version == release {
             return;
         }
         ui.horizontal(|ui| {
@@ -2821,7 +2849,7 @@ impl ViewerApp {
             ui.add_space(50.0);
             card(ui, 420.0, |ui| {
                 ui.label(RichText::new("Connect to your Farlink server").size(20.0).strong());
-                ui.label(RichText::new("The address of your server and your sign-in. People see only their own computers.").color(MUTED));
+                ui.label(RichText::new("The address of your server and your sign-in. Users see only the computers given to them.").color(MUTED));
                 ui.add_space(10.0);
                 ui.label(RichText::new("Server address").color(MUTED));
                 ui.add(egui::TextEdit::singleline(&mut self.server_input).hint_text("remote.example.com").desired_width(f32::INFINITY));
@@ -2903,9 +2931,12 @@ impl ViewerApp {
                     let what = if mv.asleep { "went to sleep" } else { "last seen" };
                     format!(" · {what} {} ago", human_duration(now.saturating_sub(m.last_seen)))
                 };
-                ui.label(RichText::new(format!("{} · {} · helper {}{seen}", m.hostname, m.os, m.version)).color(MUTED));
-                if let Some(owner) = &mv.owner_name {
-                    ui.label(RichText::new(format!("Belongs to {owner}: only {owner} and the administrator can reach it")).color(AMBER));
+                // Users see no hostname or helper version (the relay leaves them out).
+                let helper = (!m.version.is_empty()).then(|| format!("helper {}", m.version));
+                let parts: Vec<&str> = [m.hostname.as_str(), m.os.as_str()].into_iter().chain(helper.as_deref()).filter(|p| !p.is_empty()).collect();
+                ui.label(RichText::new(format!("{}{seen}", parts.join(" · "))).color(MUTED));
+                if !mv.user_names.is_empty() {
+                    ui.label(RichText::new(format!("Also for {}: they can reach it as well", mv.user_names.join(", "))).color(AMBER));
                 }
                 self.helper_update_row(ctx, ui, mv);
             });
@@ -3213,7 +3244,10 @@ impl ViewerApp {
                 }
                 let border = Stroke::new(1.5, if mon.primary { ACCENT } else { LINE });
                 painter.rect_stroke(r, CornerRadius::same(4), border, StrokeKind::Inside);
-                let label = format!("{}{}", mon.label(), if mon.primary { " · main" } else { "" });
+                // Users get no sizes: just which screen it is.
+                let simple = self.overview.as_ref().is_some_and(|o| o.role != "admin");
+                let name = if simple { format!("Screen {}", mon.index + 1) } else { mon.label() };
+                let label = format!("{name}{}", if mon.primary { " · main" } else { "" });
                 let galley = painter.layout_no_wrap(label, FontId::proportional(12.5), TEXT);
                 let lp = r.left_bottom() + Vec2::new(8.0, -8.0 - galley.size().y);
                 painter.rect_filled(
@@ -4662,7 +4696,7 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         );
     }
     paint_job(p, Pos2::new(x, rect.min.y + 18.0), name, text_w);
-    let owner = m.owner_name.as_ref().map(|o| format!("{o} · ")).unwrap_or_default();
+    let owner = if m.user_names.is_empty() { String::new() } else { format!("{} · ", m.user_names.join(", ")) };
     let sub = if m.online {
         format!("{owner}{}", m.machine.os)
     } else {
@@ -5855,6 +5889,27 @@ mod tests {
         let o = sample_overview();
         assert!(o.machines.iter().any(|m| m.machine.monitors.len() == 2));
         assert!(o.machines.iter().any(|m| !m.online));
+    }
+
+    #[test]
+    fn a_users_sample_shows_their_computers_without_technical_details() {
+        let mut o = sample_overview();
+        sample_as_user(&mut o);
+        assert_eq!(o.role, "user");
+        assert_eq!(o.user_name, "Anna");
+        let ids: Vec<&str> = o.machines.iter().map(|m| m.machine.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert!(ids.contains(&"demo-office") && !ids.contains(&"demo-srv"));
+        for m in &o.machines {
+            assert!(m.machine.hostname.is_empty() && m.machine.version.is_empty() && m.machine.tags.is_empty());
+            assert!(m.stats.is_none() && m.load.is_empty() && m.activity.is_none() && m.disk_health.is_none());
+            assert!(m.user_names.is_empty() && m.added.is_none() && m.up_to_date);
+            assert!(!m.machine.os.is_empty(), "the system stays: it is the icon");
+        }
+        assert!(o.users.is_empty() && o.tags.is_empty() && o.sessions.is_empty() && o.install_url.is_empty());
+        // Searching finds nothing technical any more (no addresses, no host names).
+        let office = o.machines.iter().find(|m| m.machine.id == "demo-office").unwrap();
+        assert!(matches_search(office, "office"));
     }
 
     #[test]

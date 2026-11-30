@@ -41,12 +41,12 @@
   <div class="card">
     <h2><span id="mtitle">Computers</span> <small id="mcount"></small><span class="spacer"></span><button id="updAll" class="small hidden" onclick="updateAll()"></button> <label id="sortActBox" class="locate-switch activity-switch admin-only hidden" title="Busiest computers first: how far the mouse moved and how many keys were pressed in the last 5 minutes by the person at the computer (not through Farlink). The square next to the system shows it too: black = nobody, red = very busy."><input type="checkbox" id="sortAct" onchange="setSortActivity(this.checked)"> Sort by activity</label> <label id="locateBox" class="locate-switch admin-only hidden" title="Show a Locate icon in the tray of every Windows computer. When someone clicks it, their computer is highlighted here for 30 seconds, so you can find the one they are using."><input type="checkbox" id="locate" onchange="setLocate(this.checked)"> Locate</label> <input id="filter" placeholder="Search" oninput="render()"></h2>
     <div id="tagbar" class="tagbar hidden"></div>
-    <table><thead><tr><th>Name</th><th>System</th><th>Load and disks</th><th class="admin-only">Belongs to</th><th>Version</th><th></th></tr></thead><tbody id="machines"></tbody></table>
+    <table><thead id="mhead"><tr><th>Name</th><th>System</th><th>Load and disks</th><th>Users</th><th>Version</th><th></th></tr></thead><tbody id="machines"></tbody></table>
   </div>
 
   <div class="card admin-only">
-    <h2>People <small>each person signs in and sees only their own computers</small><span class="spacer"></span><button class="small primary" onclick="openUser()">Add person</button></h2>
-    <table><thead><tr><th>Name</th><th>Sign-in</th><th>Their computers</th><th>Personal install link</th><th></th></tr></thead><tbody id="users"></tbody></table>
+    <h2>Users <small>administrators manage everything; users only reach the computers you give them, with no technical details</small><span class="spacer"></span><button class="small primary" onclick="openUser()">Add user</button></h2>
+    <table><thead><tr><th>Name</th><th>Sign-in</th><th>Role</th><th>Computers</th><th>Personal install link</th><th></th></tr></thead><tbody id="users"></tbody></table>
   </div>
 
   <div class="grid2 admin-only">
@@ -108,16 +108,29 @@
 
 <dialog id="userDlg">
   <form method="dialog" onsubmit="createUser(event)">
-    <h2 style="margin-top:0">Add a person</h2>
+    <h2 style="margin-top:0">Add a user</h2>
     <label>Name</label><input id="uName" placeholder="Anna" required>
     <label>Sign-in name</label><input id="uLogin" placeholder="anna" required>
     <label>Password (at least 8 characters)</label><input id="uPw" type="text" required minlength="8">
+    <label>Role</label>
+    <select id="uRole"><option value="user" selected>User: only the computers you give them, no technical details</option>
+      <option value="admin">Administrator: every computer, settings and users</option></select>
     <div class="row" style="margin-top:20px"><button class="primary">Add</button><button type="button" onclick="userDlg.close()">Close</button></div>
     <div id="uResult" class="hidden" style="margin-top:17.5px">
-      <p class="muted">Open this personal install link on the person's computer. When it is installed it appears in their row
-        and only they (and you) can see and control it.</p>
-      <div class="copybox"><code class="mono" id="uUrl"></code><button type="button" class="small" onclick="copyText(uUrl.textContent)">Copy</button></div>
+      <p class="muted" id="uUserHint">Choose their computers with “Choose…” in the Users list. Or open this personal install link
+        on their computer: when it is installed it is theirs at once.</p>
+      <div class="copybox" id="uUrlBox"><code class="mono" id="uUrl"></code><button type="button" class="small" onclick="copyText(uUrl.textContent)">Copy</button></div>
+      <p class="muted hidden" id="uAdminHint">They sign in here or in the Farlink app with this server's address, their sign-in name and password.</p>
     </div>
+  </form>
+</dialog>
+
+<dialog id="accessDlg">
+  <form method="dialog" onsubmit="saveAccess(event)">
+    <h2 style="margin-top:0" id="aTitle"></h2>
+    <p class="muted" id="aHint"></p>
+    <div id="aList" class="taglist checklist"></div>
+    <div class="row" style="margin-top:20px"><button class="primary">Save</button><button type="button" onclick="accessDlg.close()">Cancel</button></div>
   </form>
 </dialog>
 

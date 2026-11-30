@@ -53,6 +53,9 @@ const code = (s) => `<code class="mono">${esc(s)}</code>`;
 const failed = (e) => (e.error ? ` <span class="tag bad">failed</span> <span class="muted">${esc(e.error)}</span>` : '');
 
 // [label, tag class, details html] for one line.
+const roleWord = (r) => r === 'admin' ? 'administrator' : 'user';
+const account = (e) => `${esc(e.account)} <span class="muted mono">${esc(e.login)}</span>`;
+
 function describe(e) {
   switch (e.event) {
     case 'connect': return ['Connected', 'ctrl', e.mode === 'view' ? 'watching only' : 'control'];
@@ -87,6 +90,12 @@ function describe(e) {
     case 'end_session': return ['Ended a connection', 'bad', ''];
     case 'remove_computer': return ['Removed computer', 'bad', ''];
     case 'locate': return ['Locate', '', e.on ? 'switched on' : 'switched off'];
+    case 'account_add': return ['Added user', 'ctrl', `${account(e)} as ${roleWord(e.account_role)}`];
+    case 'account_remove': return ['Removed user', 'bad', account(e)];
+    case 'account_role': return ['Changed role', 'view', `${account(e)} is now ${roleWord(e.account_role)}`];
+    case 'account_password': return ['Changed password', 'view', `of ${account(e)}`];
+    case 'account_computers': return ['Gave computers', '', `${account(e)}: ${e.computers ? esc(e.computers) : 'none'}`];
+    case 'computer_users': return ['Who may use it', '', e.users ? esc(e.users) : 'administrators only'];
     default: {
       const known = ['ts', 'event', 'machine', 'computer', 'session', 'role', 'user', 'client', 'ip'];
       const rest = Object.fromEntries(Object.entries(e).filter(([k]) => !known.includes(k)));
