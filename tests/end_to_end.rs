@@ -2803,3 +2803,86 @@ async fn the_audit_log_hears_what_happens_on_the_direct_path() {
     assert!(!log.contains("secret"), "typed and copied text never reach the log:\n{log}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The audit page and its API: administrator only, filters, files, the
+/// client a sign-in came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_page_and_api_are_for_the_administrator() {
+    let s = start_server().await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        // The page and its script; the web admin links to it.
+        let (status, page, _) = get_as(&format!("{base}/audit"), "");
+        assert_eq!(status, 200);
+        let page = String::from_utf8_lossy(&page);
+        assert!(page.contains("/assets/audit.js") && page.contains("Audit log"), "{page}");
+        let (status, js, ct) = get_as(&format!("{base}/assets/audit.js"), "");
+        assert_eq!((status, ct.as_str()), (200, "text/javascript; charset=utf-8"));
+        assert!(String::from_utf8_lossy(&js).contains("/api/audit?"));
+        let r = agent.get(&format!("{base}/audit")).call().unwrap();
+        assert!(r.headers().get("content-security-policy").is_some(), "the usual protections");
+        let (_, admin_html, _) = get_as(&format!("{base}/"), "");
+        assert!(String::from_utf8_lossy(&admin_html).contains("location.href='/audit'"));
+        let (_, admin_js, _) = get_as(&format!("{base}/assets/admin.js"), "");
+        assert!(String::from_utf8_lossy(&admin_js).contains("'/audit#machine='"), "each computer's menu links to its log");
+
+        // A wrong password from a browser, then the people.
+        let wrong = agent
+            .post(&format!("{base}/api/login"))
+            .header("Origin", base.as_str())
+            .send_json(serde_json::json!({"username": "", "password": "nope"}))
+            .unwrap();
+        assert_eq!(wrong.status().as_u16(), 401);
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap();
+        let anna = farlink::net::Api::login(&base, "anna", "anna-pass-1").unwrap();
+
+        // Nobody else reads it.
+        for path in ["/api/audit", "/api/audit/files", "/api/audit/files/2026-11-30.jsonl"] {
+            assert_eq!(get_as(&format!("{base}{path}"), "").0, 401, "{path} without a sign-in");
+            assert_eq!(get_as(&format!("{base}{path}"), &anna).0, 401, "{path} for a person");
+        }
+
+        let search = |q: &str| -> serde_json::Value {
+            let (status, body, _) = get_as(&format!("{base}/api/audit?{q}"), &admin);
+            assert_eq!(status, 200, "{q}: {}", String::from_utf8_lossy(&body));
+            serde_json::from_slice(&body).unwrap()
+        };
+        let lines = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+            v["lines"].as_array().unwrap().iter().map(|l| serde_json::from_str(l.as_str().unwrap()).unwrap()).collect()
+        };
+        let all = lines(&search(""));
+        let events: Vec<&str> = all.iter().map(|l| l["event"].as_str().unwrap()).collect();
+        assert_eq!(events, ["sign_in", "sign_in_failed", "sign_in"], "oldest first: {all:?}");
+        assert_eq!((all[0]["role"].as_str(), all[0]["client"].as_str()), (Some("admin"), Some("app")));
+        assert_eq!((all[1]["name"].as_str(), all[1]["client"].as_str()), (Some("admin"), Some("browser")));
+        assert_eq!(all[1]["ip"], "127.0.0.1");
+        assert_eq!((all[2]["role"].as_str(), all[2]["user"].as_str()), (Some("person"), Some("Anna")));
+
+        // Filters: text (any case), days, how many.
+        assert_eq!(lines(&search("q=ANNA")).len(), 1);
+        let today = farlink::audit::day_of(farlink::util::now_secs());
+        assert_eq!(lines(&search(&format!("from={today}&to={today}"))).len(), 3);
+        assert_eq!(lines(&search("to=2001-01-01")).len(), 0);
+        let newest = search("limit=1");
+        assert_eq!((lines(&newest)[0]["user"].as_str(), newest["more"].as_bool()), (Some("Anna"), Some(true)));
+        assert_eq!(get_as(&format!("{base}/api/audit?from=30.11.2026"), &admin).0, 400);
+        assert_eq!(lines(&search("machine=nothing-here")).len(), 0);
+
+        // Files: today's, as stored; nothing else is served.
+        let (_, files, _) = get_as(&format!("{base}/api/audit/files"), &admin);
+        let files: serde_json::Value = serde_json::from_slice(&files).unwrap();
+        let name = format!("{today}.jsonl");
+        assert_eq!(files["files"][0]["name"], name, "{files}");
+        let (status, body, ct) = get_as(&format!("{base}/api/audit/files/{name}"), &admin);
+        assert_eq!((status, ct.as_str()), (200, "application/x-ndjson"));
+        assert_eq!(String::from_utf8_lossy(&body).lines().count(), 3);
+        for bad in ["state.json", "..%2Fstate.json", "2026-11-30.txt", "x.jsonl"] {
+            assert_eq!(get_as(&format!("{base}/api/audit/files/{bad}"), &admin).0, 404, "{bad}");
+        }
+    })
+    .await;
+}

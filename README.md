@@ -56,7 +56,8 @@ its connection to the server. The log is kept on the server only, in `<data>/aud
 (`2026-11-30.jsonl`, one JSON object per line, UTC times), finished days compressed (`.jsonl.gz`). All
 files together stay under 50 MB, the oldest go first; change it in the server config with
 `"audit": {"max_mb": 100, "keep_days": 365}` (`keep_days` 0 = no age limit). Read it with the MCP tools
-`audit_log` / `download_audit_logs`, or as the administrator from `/api/audit?machine=&from=&to=&q=`.
+`audit_log` / `download_audit_logs`, on the web admin's **Audit log** page (also in each computer's menu: filter by
+computer, days and text, follow one connection, download the day files), or from `/api/audit?machine=&from=&to=&q=`.
 
 ### Light on the remote computer
 

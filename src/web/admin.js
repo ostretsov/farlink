@@ -498,6 +498,7 @@ function rowMenu(ev, id) {
     ['Rename…', () => rename(id)],
     ['Notes…', () => openNotes(id)],
     ['Tags…', () => openTags(id)],
+    ['Audit log', () => { location.href = '/audit#machine=' + encodeURIComponent(id); }],
     ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],
   ];

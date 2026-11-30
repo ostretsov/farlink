@@ -800,6 +800,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// One of every helper action (adding a variant breaks the match below,
+    /// so it can't be forgotten here).
+    pub fn every_action() -> Vec<Action> {
+        let all = vec![
+            Action::Upload { path: "/x".into(), size: 1, error: None },
+            Action::Download { path: "/x".into(), size: Some(1), error: None },
+            Action::Mkdir { path: "/x".into(), error: None },
+            Action::Command { req: 1, command: "ls".into(), shell: "sh".into(), cwd: "/".into() },
+            Action::CommandDone { req: 1, code: Some(0), error: None, secs: 0 },
+            Action::ClipboardIn { chars: 1 },
+            Action::ClipboardOut { chars: 1 },
+            Action::CtrlAltDel,
+            Action::Input { keys: 1, clicks: 0, chars: 0, scrolls: 0 },
+        ];
+        for a in &all {
+            match a {
+                Action::Upload { .. }
+                | Action::Download { .. }
+                | Action::Mkdir { .. }
+                | Action::Command { .. }
+                | Action::CommandDone { .. }
+                | Action::ClipboardIn { .. }
+                | Action::ClipboardOut { .. }
+                | Action::CtrlAltDel
+                | Action::Input { .. } => {}
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_audit_page_describes_every_helper_action() {
+        let js = include_str!("web/audit.js");
+        for a in every_action() {
+            assert!(js.contains(&format!("case '{}':", a.event())), "web/audit.js has no words for {}", a.event());
+            // The fields it reads are the ones the line has.
+            for key in a.details().keys() {
+                assert!(js.contains(&format!("e.{key}")) || key == "req", "web/audit.js never shows {key} of {}", a.event());
+            }
+        }
+    }
+
     #[test]
     fn input_is_counted_never_kept() {
         use crate::proto::{InputEvent, MouseButton};

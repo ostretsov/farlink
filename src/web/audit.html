@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audit log · Farlink</title>
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="top">
+  <div class="logo"><i></i>Farlink</div>
+  <a href="/">← Computers</a>
+</header>
+
+<main>
+  <div id="signin" class="card hidden">
+    <h2>Sign in first</h2>
+    <p class="muted">The audit log is for the administrator. <a href="/">Sign in on the main page</a>, then come back.</p>
+  </div>
+
+  <div id="list" class="card hidden">
+    <h2>Audit log <small id="acount"></small><span class="spacer"></span>
+      <button class="small" onclick="load()" title="Look again now">Refresh</button>
+      <button class="small" onclick="toggleFiles()">Files…</button></h2>
+    <div class="auditbar">
+      <select id="fmachine" onchange="changed()" title="Only this computer"><option value="">All computers</option></select>
+      <label title="UTC days, both included">From <input type="date" id="ffrom" onchange="changed()"></label>
+      <label>to <input type="date" id="fto" onchange="changed()"></label>
+      <input id="fsearch" placeholder="Search: user, IP, command, file, session…" oninput="changedSoon()">
+      <label class="locate-switch" title="The per-minute counts of key presses, clicks and typed characters (never what was typed)"><input type="checkbox" id="finput" onchange="saveInputChoice(); render()"> Mouse &amp; keyboard</label>
+      <button class="small linkish" onclick="clearFilters()">Clear</button>
+    </div>
+    <p class="muted" id="fsession"></p>
+    <table class="audit"><thead><tr><th>Time</th><th>Computer</th><th>Who</th><th>What</th></tr></thead>
+      <tbody id="lines"></tbody></table>
+    <p id="more" class="hidden"><span class="muted">Older lines match too.</span>
+      <button class="small" onclick="loadMore()">Show older</button></p>
+    <p class="muted">Who connected to which computer and what they did there, as the server recorded it (also for
+      connections that went directly between viewer and computer). Never recorded: what was typed, copied text,
+      file contents, command output, the screen. Times here are your local time; the day filter and the files use UTC days.</p>
+  </div>
+
+  <div id="files" class="card hidden">
+    <h2>Audit log files <small id="fcount"></small><span class="spacer"></span>
+      <button class="small" onclick="toggleFiles()">Close</button></h2>
+    <p class="muted">One file per UTC day, one JSON object per line; finished days are compressed (<code>.jsonl.gz</code>:
+      <code>zgrep</code>, <code>zcat … | jq</code>). The oldest files are removed once all of them pass the size limit.</p>
+    <table><thead><tr><th>Day</th><th>File</th><th>Size</th><th></th></tr></thead>
+      <tbody id="filelist"></tbody></table>
+  </div>
+</main>
+
+<script src="/assets/audit.js"></script>
+</body>
+</html>

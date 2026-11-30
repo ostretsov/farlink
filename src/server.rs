@@ -35,6 +35,8 @@ const VIEWER_HTML: &str = include_str!("web/viewer.html");
 const INSTALL_HTML: &str = include_str!("web/install.html");
 const LOGS_HTML: &str = include_str!("web/logs.html");
 const LOGS_JS: &str = include_str!("web/logs.js");
+const AUDIT_HTML: &str = include_str!("web/audit.html");
+const AUDIT_JS: &str = include_str!("web/audit.js");
 const MESSAGE_HTML: &str = include_str!("web/message.html");
 const APP_CSS: &str = include_str!("web/app.css");
 const ICON_SVG: &str = include_str!("web/icon.svg");
@@ -845,6 +847,16 @@ pub fn router(relay: Shared) -> Router {
         )
         .route("/install/{token}/log", post(install_log_upload))
         .route("/logs", get(|| async { Html(LOGS_HTML) }))
+        .route("/audit", get(|| async { Html(AUDIT_HTML) }))
+        .route(
+            "/assets/audit.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    AUDIT_JS,
+                )
+            }),
+        )
         .route(
             "/assets/logs.js",
             get(|| async {
@@ -3219,6 +3231,30 @@ mod tests {
         r.set_locate(true);
         let saved: Store = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert!(saved.locate, "kept over a restart");
+    }
+
+    /// Every event the relay writes (its name is a string literal in this
+    /// file) has words on the audit page.
+    #[test]
+    fn the_audit_page_describes_every_relay_event() {
+        let src = include_str!("server.rs");
+        let js = include_str!("web/audit.js");
+        let mut events = std::collections::BTreeSet::new();
+        for call in ["Entry::new(\"", "api_entry(\"", "session_entry(\"", "down_entry(\""] {
+            for (i, _) in src.match_indices(call) {
+                let rest = &src[i + call.len()..];
+                let name = &rest[..rest.find('"').unwrap()];
+                if !name.contains('{') && !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    events.insert(name.to_string());
+                }
+            }
+        }
+        for must in ["connect", "connect_failed", "disconnect", "mode", "path", "sign_in", "sign_in_failed", "screenshot", "rename"] {
+            assert!(events.contains(must), "{must} not found in {events:?}");
+        }
+        for e in &events {
+            assert!(js.contains(&format!("case '{e}':")), "web/audit.js has no words for {e}");
+        }
     }
 
     #[test]
