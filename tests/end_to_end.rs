@@ -598,9 +598,9 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
     let install_url = created["install_url"].as_str().unwrap().to_string();
     let anna_token = install_url.rsplit('/').next().unwrap().to_string();
 
-    // Her install page says whose computer it becomes.
+    // Her install link opens the install page.
     let page = blocking(move || ureq::get(&install_url).call().unwrap().body_mut().read_to_string().unwrap()).await;
-    assert!(page.contains("Anna's"), "install page names the owner");
+    assert!(page.contains(&format!("/install/{anna_token}/install-windows.cmd")), "install page for her link");
 
     // One computer installed with her link, one with the general link.
     let (mut anna_agent, anna_pc, anna_secret) = fake_host_with(&s, &anna_token, "ANNA-PC").await;

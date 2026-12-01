@@ -1242,27 +1242,15 @@ fn valid_enroll(r: &Relay, token: &str) -> bool {
 }
 
 async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Response {
-    let Some(owner) = r.read_store(|s| {
-        s.enroll_owner(&token)
-            .map(|o| o.and_then(|id| s.users.get(&id).map(|u| u.name.clone())))
-    }) else {
+    if !valid_enroll(&r, &token) {
         return message_page(
             "Install link not valid",
             "Ask the administrator for a fresh install link.",
         )
         .into_response();
-    };
+    }
     let base = r.cfg.public_url.trim_end_matches('/').to_string();
-    let for_whom = match owner {
-        Some(name) => format!(
-            "This computer will be <b>{}'s</b> computer: only {} and the administrator will see and control it.",
-            html_escape(&name),
-            html_escape(&name)
-        ),
-        None => "This computer will be visible to the administrator.".to_string(),
-    };
     let page = INSTALL_HTML
-        .replace("{{FOR}}", &for_whom)
         .replace("{{SERVER}}", &html_escape(&base))
         .replace("{{TOKEN}}", &html_escape(&token))
         .replace(
