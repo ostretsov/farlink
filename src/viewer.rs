@@ -3517,6 +3517,7 @@ impl ViewerApp {
         let mut new_hidden = None;
         let mut files_moved = false;
         let mut mute_changed = false;
+        let mut no_screen: Vec<String> = Vec::new();
         for s in &mut self.sessions {
             // The window holding the keyboard didn't draw its picture last
             // frame (closed, view only, gone): give the keyboard back.
@@ -3546,6 +3547,14 @@ impl ViewerApp {
                 continue;
             }
             let Some(key) = s.key.clone() else { continue };
+            // A screen connection to a helper with no screen (nobody signed
+            // in to an X11 desktop): nothing to open; say why and close it.
+            if monitors.is_empty() && !s.files_only && s.shell.is_none() {
+                let why = s.handle.shared.lock().unwrap().notice.clone();
+                no_screen.push(format!("{}: {}", s.name, why.unwrap_or_else(|| "no screen to show".into())));
+                to_close.push(s.id);
+                continue;
+            }
             s.load_controls(&self.cfg);
             if std::mem::take(&mut s.mute_toggled) {
                 self.cfg.toggle_muted(&key);
@@ -3639,6 +3648,9 @@ impl ViewerApp {
         }
         if !to_close.is_empty() {
             self.sessions.retain(|s| !to_close.contains(&s.id));
+        }
+        if let Some(text) = no_screen.pop() {
+            self.toast(text);
         }
         if files_moved || mute_changed {
             self.save_cfg();

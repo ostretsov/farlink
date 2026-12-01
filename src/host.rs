@@ -906,6 +906,18 @@ pub fn run_screen(
             send_json(&SessionMsg::Notice {
                 text: format!("Cannot show this screen: {e:#}"),
             });
+            // No screen (e.g. nobody signed in to an X11 desktop): the
+            // session still goes live without monitors, so the shell and
+            // files work (viewers wait for the hello before using them).
+            send_json(&SessionMsg::Hello {
+                hostname: hostname(),
+                os: os_label(),
+                version: crate::VERSION.into(),
+                monitors: Vec::new(),
+                view_only,
+                video: false,
+                audio: false,
+            });
             return;
         }
     };
@@ -2212,6 +2224,27 @@ mod tests {
         );
         assert!(!idle.recheck_due(t0 + Duration::from_millis(500)));
         assert!(idle.recheck_due(t0 + IdleTracker::RECHECK));
+    }
+
+    #[test]
+    fn without_a_screen_the_session_still_goes_live_for_the_shell_and_files() {
+        let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
+        let no_desktop = || -> Result<Box<dyn Desktop>> { anyhow::bail!("no desktop is running on this computer") };
+        run_screen(&no_desktop, false, cmd_rx, out_tx, Arc::new(AtomicBool::new(false)));
+        let mut got = Vec::new();
+        while let Ok(Message::Text(t)) = out_rx.try_recv() {
+            got.push(serde_json::from_str::<SessionMsg>(&t).unwrap());
+        }
+        assert!(
+            matches!(&got[0], SessionMsg::Notice { text } if text.contains("no desktop is running")),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], SessionMsg::Hello { monitors, audio: false, video: false, .. } if monitors.is_empty()),
+            "{got:?}"
+        );
+        assert_eq!(got.len(), 2);
     }
 
     /// Runs the real capture loop on the pretend two-screen computer.
