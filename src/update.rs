@@ -355,6 +355,33 @@ pub fn newer_copy(exe: &Path, own: &str) -> Option<String> {
     (exe.is_file() && crate::version::is_newer(v, own)).then(|| v.to_string())
 }
 
+/// What a starting app does about the per-user copy (`main::run_newer_copy`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Launch {
+    /// The copy is newer: run it instead (it gets `LAUNCHER_ENV` = `me`).
+    Copy,
+    /// Run this program; `forget` = remove the copy (this one caught up).
+    Here { forget: bool },
+}
+
+/// `me` = this program, `copy` = [`user_copy`], `own` = this version,
+/// `started_by_copy` = `LAUNCHER_ENV` is set. Only the path says "this is
+/// the copy": the variable alone does not, since a copy restarting the
+/// installed program could pass it on, and an older installed program then
+/// ran itself instead of the newer copy. Set, it still keeps the copy from
+/// being removed (it may be the copy under another path).
+pub fn launch_choice(me: &Path, copy: &Path, own: &str, started_by_copy: bool) -> Launch {
+    let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if me == copy || resolved(me) == resolved(copy) {
+        return Launch::Here { forget: false };
+    }
+    if newer_copy(copy, own).is_some() {
+        Launch::Copy
+    } else {
+        Launch::Here { forget: !started_by_copy }
+    }
+}
+
 /// A finished copy at `exe` that is not newer than `own` (a newer package
 /// was installed since) is of no use any more: remove it.
 pub fn forget_old_copy(exe: &Path, own: &str) {
@@ -524,6 +551,34 @@ mod tests {
         forget_old_copy(&exe, "1.3.0");
         assert!(!exe.exists());
         assert!(!copy_version_file(&exe).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_installed_app_starts_a_newer_copy_whoever_started_it() {
+        let dir = crate::util::unique_temp_dir("farlink-launch");
+        let installed = dir.join("usr-bin-farlink");
+        std::fs::write(&installed, "").unwrap();
+        let copy = dir.join("bin").join("farlink");
+        // No copy yet.
+        assert_eq!(launch_choice(&installed, &copy, "0.1.38", false), Launch::Here { forget: true });
+        install_copy(&copy, &script(r#"[ "$1" = version ] && echo 0.1.47"#), "0.1.47").unwrap();
+        assert_eq!(launch_choice(&installed, &copy, "0.1.38", false), Launch::Copy);
+        // Restarted by the copy (which used to pass LAUNCHER_ENV on): still the copy.
+        assert_eq!(launch_choice(&installed, &copy, "0.1.38", true), Launch::Copy);
+        // The copy itself, by its path or through a symlinked folder, runs as it is.
+        assert_eq!(launch_choice(&copy, &copy, "0.1.47", true), Launch::Here { forget: false });
+        #[cfg(unix)]
+        {
+            let link = dir.join("linked");
+            std::os::unix::fs::symlink(dir.join("bin"), &link).unwrap();
+            assert_eq!(launch_choice(&link.join("farlink"), &copy, "0.1.47", true), Launch::Here { forget: false });
+        }
+        // A newer package caught up: the copy is removed, but never by a
+        // program the copy started (it may be the copy under another path).
+        assert_eq!(launch_choice(&installed, &copy, "0.1.47", false), Launch::Here { forget: true });
+        assert_eq!(launch_choice(&installed, &copy, "0.1.50", true), Launch::Here { forget: false });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

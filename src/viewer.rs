@@ -3881,10 +3881,24 @@ fn restart_app(ctx: &egui::Context, hidden: bool) {
         .skip(1)
         .filter(|a| a != crate::autostart::TRAY_SWITCH && !a.to_string_lossy().contains("/g/"))
         .chain(hidden.then(|| crate::autostart::TRAY_SWITCH.into()));
-    match app_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()) {
+    match app_exe().and_then(|exe| restart_command(exe, args).spawn()) {
         Ok(_) => quit_app(ctx),
         Err(e) => log::warn!("restart: {e}"),
     }
+}
+
+/// The command that starts the app again. `LAUNCHER_ENV` is not passed on:
+/// it tells the per-user copy that it is the copy, and the program restarted
+/// is the installed one (`app_exe`), which must look for a newer copy again.
+/// Kept, an older installed program (from the .deb) took itself for the
+/// copy and ran its own old version again after every update.
+fn restart_command(
+    exe: PathBuf,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).env_remove(crate::update::LAUNCHER_ENV);
+    cmd
 }
 
 /// Start-up size of the main window on a `monitor`-sized screen (points),
@@ -5483,6 +5497,15 @@ mod tests {
         assert!(!restart_for_update(true, true, true, min(60)));
         // Nothing installed: nothing to do.
         assert!(!restart_for_update(false, false, true, min(60)));
+    }
+
+    #[test]
+    fn a_restart_starts_the_installed_program_looking_for_the_copy_again() {
+        let cmd = restart_command("/usr/bin/farlink".into(), ["--tray".into()]);
+        assert_eq!(cmd.get_program(), "/usr/bin/farlink");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--tray"]);
+        let launcher = cmd.get_envs().find(|(k, _)| *k == crate::update::LAUNCHER_ENV);
+        assert_eq!(launcher, Some((std::ffi::OsStr::new(crate::update::LAUNCHER_ENV), None)), "removed, not passed on");
     }
 
     #[test]

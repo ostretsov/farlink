@@ -48,16 +48,16 @@ fn main() -> eframe::Result<()> {
 /// this very file.
 fn run_newer_copy() {
     use farlink::update;
-    if std::env::var_os(update::LAUNCHER_ENV).is_some() {
-        return; // this is the copy
-    }
     let (Ok(me), Some(copy)) = (std::env::current_exe(), update::user_copy()) else { return };
-    if me == copy {
-        return;
-    }
-    if update::newer_copy(&copy, farlink::VERSION).is_none() {
-        update::forget_old_copy(&copy, farlink::VERSION);
-        return;
+    let started_by_copy = std::env::var_os(update::LAUNCHER_ENV).is_some();
+    match update::launch_choice(&me, &copy, farlink::VERSION, started_by_copy) {
+        update::Launch::Copy => {}
+        update::Launch::Here { forget } => {
+            if forget {
+                update::forget_old_copy(&copy, farlink::VERSION);
+            }
+            return;
+        }
     }
     let mut cmd = std::process::Command::new(&copy);
     cmd.args(std::env::args_os().skip(1)).env(update::LAUNCHER_ENV, &me);
