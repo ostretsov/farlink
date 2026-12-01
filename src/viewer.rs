@@ -1297,6 +1297,13 @@ struct Renaming {
     focus: bool,
 }
 
+/// A choice in the status bar's account menu.
+enum AccountAction {
+    Switch(usize),
+    Add,
+    SignOut,
+}
+
 struct GrantForm {
     open: bool,
     minutes: u64,
@@ -1806,6 +1813,70 @@ impl ViewerApp {
         Some(Api { server: self.cfg.server_url.clone(), token: self.cfg.admin_token.clone()? })
     }
 
+    /// How the server named the sign-in in use, and whether it is an
+    /// administrator (from the last overview; guessed before one came).
+    fn current_who(&self) -> (String, bool) {
+        match &self.overview {
+            Some(o) if !self.demo => (o.user_name.clone(), o.role == "admin"),
+            _ => (String::new(), self.cfg.user_name.is_empty()),
+        }
+    }
+
+    /// Forget everything shown for the account in use: another one (or the
+    /// sign-in card) comes next. Open connections keep running.
+    fn leave_account(&mut self) {
+        self.overview = None;
+        self.overview_err = None;
+        self.job_overview = None;
+        self.job_login = None;
+        self.job_preview = None;
+        self.preview = None;
+        self.preview_memory.clear();
+        self.selected = None;
+        self.tag_filter.clear();
+        self.located_until.clear();
+        self.scroll_to = None;
+        self.renaming = None;
+        self.notes_edit = None;
+        self.tags_edit = None;
+        self.grant = GrantForm::default();
+        self.search.clear();
+        self.last_refresh = None;
+        self.password_input.clear();
+        self.server_input = self.cfg.server_url.clone();
+    }
+
+    /// Use the remembered sign-in number `i` (status bar menu or sign-in card).
+    fn switch_account(&mut self, ctx: &egui::Context, i: usize) {
+        let (display, admin) = self.current_who();
+        self.leave_account();
+        if self.cfg.switch_account(i, &display, admin) {
+            self.demo = false;
+            self.server_input = self.cfg.server_url.clone();
+            self.save_cfg();
+            self.refresh(ctx);
+        }
+    }
+
+    /// "Add account": the one in use is kept for switching back, the
+    /// sign-in card asks for the new one (same server filled in).
+    fn add_account(&mut self) {
+        let (display, admin) = self.current_who();
+        self.cfg.set_current_aside(&display, admin);
+        self.leave_account();
+        self.save_cfg();
+    }
+
+    /// "Sign out": ends the sign-in in use on the server; the others stay.
+    fn sign_out(&mut self) {
+        if let Some(api) = self.api() {
+            std::thread::spawn(move || api.logout());
+        }
+        self.cfg.admin_token = None;
+        self.leave_account();
+        self.save_cfg();
+    }
+
     fn save_cfg(&self) {
         self.updater.set_server(&self.cfg.server_url);
         if let Some(p) = &self.cfg_path
@@ -2044,6 +2115,7 @@ impl ViewerApp {
             match r {
                 Ok(token) => {
                     self.cfg.admin_token = Some(token);
+                    self.cfg.signed_in_now();
                     self.password_input.clear();
                     self.save_cfg();
                     self.overview_err = None;
@@ -2239,17 +2311,13 @@ impl ViewerApp {
             return;
         }
         if !self.signed_in() {
+            if !self.cfg.accounts.is_empty() {
+                self.account_menu(ui);
+            }
             status_text(ui, MUTED, "Not signed in");
             return;
         }
-        if ui.add(egui::Link::new(small("Sign out", ACCENT))).clicked() {
-            if let Some(api) = self.api() {
-                std::thread::spawn(move || api.logout());
-            }
-            self.cfg.admin_token = None;
-            self.overview = None;
-            self.save_cfg();
-        }
+        self.account_menu(ui);
         let server = self.cfg.server_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
         let who = self.overview.as_ref().map(|o| o.user_name.clone()).unwrap_or_default();
         // Users are not technical people: who they are, nothing about the relay.
@@ -2273,6 +2341,43 @@ impl ViewerApp {
             None if !tip.is_empty() => resp.on_hover_text(tip),
             None => resp,
         };
+    }
+
+    /// "Account ▾" in the status bar: the remembered sign-ins to switch to,
+    /// "Add account…" and "Sign out".
+    fn account_menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let button = egui::Button::new(RichText::new("Account ⏷").color(ACCENT).size(12.0)).frame(false);
+        let mut action = None;
+        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+            if self.signed_in() {
+                let (display, admin) = self.current_who();
+                let cur = self.cfg.current_account(&display, admin).map(|a| a.label()).unwrap_or_default();
+                ui.label(RichText::new(format!("✔ {cur}")).strong());
+            }
+            for (i, a) in self.cfg.accounts.iter().enumerate() {
+                let kind = if a.admin { "administrator" } else { "simple view" };
+                if ui.button(a.label()).on_hover_text(format!("Switch to this account ({kind})")).clicked() {
+                    action = Some(AccountAction::Switch(i));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Add account…").on_hover_text("Sign in to another server, or as someone else; this account stays one click away").clicked() {
+                action = Some(AccountAction::Add);
+                ui.close();
+            }
+            if self.signed_in() && ui.button("Sign out").clicked() {
+                action = Some(AccountAction::SignOut);
+                ui.close();
+            }
+        });
+        match action {
+            Some(AccountAction::Switch(i)) => self.switch_account(&ctx, i),
+            Some(AccountAction::Add) => self.add_account(),
+            Some(AccountAction::SignOut) => self.sign_out(),
+            None => {}
+        }
     }
 
     /// "Farlink x.y.z · up to date · Check for updates" in the bottom bar.
@@ -2871,6 +2976,20 @@ impl ViewerApp {
                 }
                 if let Some(e) = &self.overview_err {
                     ui.label(RichText::new(e).color(DANGER));
+                }
+                if !self.cfg.accounts.is_empty() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.label(RichText::new("Or use an account signed in before:").color(MUTED));
+                    let mut pick = None;
+                    for (i, a) in self.cfg.accounts.iter().enumerate() {
+                        if ui.link(a.label()).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                    if let Some(i) = pick {
+                        self.switch_account(&ctx, i);
+                    }
                 }
                 ui.add_space(12.0);
                 ui.separator();
@@ -5147,7 +5266,7 @@ fn relay_details(o: &Overview) -> (String, bool) {
         tip.push_str(&format!("\nLast check: {} — {}{}", ago(t), if u.last_check_ok { "" } else { "failed: " }, u.last_check_result));
     }
     match (u.last_update, &u.last_update_from) {
-        (Some(t), Some(from)) => tip.push_str(&format!("\nLast update: {} ({from} → {})", ago(t), u.version)),
+        (Some(t), Some(from)) => tip.push_str(&format!("\nLast update: {} (from {from} to {})", ago(t), u.version)),
         (Some(t), None) => tip.push_str(&format!("\nLast update: {}", ago(t))),
         _ => tip.push_str("\nNot updated since it was installed"),
     }
@@ -5972,6 +6091,110 @@ mod tests {
         let cfg = ViewerConfig { sort_by_activity: true, ..Default::default() };
         let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(back.sort_by_activity);
+    }
+
+    /// An app with no settings file, signed in to `server` (nothing listens there).
+    fn signed_in_app(ctx: &egui::Context, server: &str) -> ViewerApp {
+        let opts = ViewerOptions { screenshot: Some(PathBuf::from("unused.png")), ..Default::default() };
+        let mut app = ViewerApp::new(ctx, opts);
+        app.demo = false;
+        app.sessions.clear();
+        app.cfg.server_url = server.into();
+        app.cfg.admin_token = Some("token-a".into());
+        app
+    }
+
+    fn overview_as(name: &str, role: &str) -> Overview {
+        let mut o = sample_overview();
+        o.user_name = name.into();
+        o.role = role.into();
+        o
+    }
+
+    #[test]
+    fn accounts_are_added_switched_and_signed_out() {
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.overview = Some(overview_as("Administrator", "admin"));
+        app.selected = Some("demo-office".into());
+        app.tag_filter.insert("t1".into());
+        app.search = "office".into();
+
+        // "Add account": the administrator is kept, the sign-in card comes with the same server.
+        app.add_account();
+        assert!(!app.signed_in());
+        assert!(app.overview.is_none() && app.selected.is_none() && app.tag_filter.is_empty() && app.search.is_empty());
+        assert_eq!(app.server_input, "http://127.0.0.1:9");
+        assert_eq!(app.cfg.accounts.len(), 1);
+        assert_eq!(app.cfg.accounts[0].label(), "Administrator · 127.0.0.1:9");
+        assert!(app.cfg.accounts[0].admin);
+
+        // A person signs in on another server (what the login job's answer does).
+        app.cfg.server_url = "http://127.0.0.1:7".into();
+        app.cfg.user_name = "anna".into();
+        app.cfg.admin_token = Some("token-b".into());
+        app.cfg.signed_in_now();
+        app.overview = Some(overview_as("Anna", "user"));
+        app.selected = Some("demo-office".into());
+
+        // Back to the administrator: Anna stays one click away.
+        app.switch_account(&ctx, 0);
+        assert!(app.signed_in());
+        assert_eq!(app.cfg.server_url, "http://127.0.0.1:9");
+        assert_eq!(app.cfg.admin_token.as_deref(), Some("token-a"));
+        assert_eq!(app.cfg.user_name, "");
+        assert!(app.overview.is_none(), "nothing of Anna's list is shown for the administrator");
+        assert!(app.selected.is_none());
+        assert!(app.job_overview.is_some(), "the administrator's list is asked for at once");
+        assert_eq!(app.cfg.accounts.len(), 1);
+        assert_eq!(app.cfg.accounts[0].label(), "Anna · 127.0.0.1:7");
+        assert!(!app.cfg.accounts[0].admin);
+
+        // A wrong number changes nothing.
+        app.switch_account(&ctx, 5);
+        assert_eq!(app.cfg.admin_token.as_deref(), Some("token-a"));
+
+        // Sign out ends only the account in use.
+        app.sign_out();
+        assert!(!app.signed_in());
+        assert_eq!(app.cfg.accounts.len(), 1);
+        app.switch_account(&ctx, 0);
+        assert_eq!(app.cfg.admin_token.as_deref(), Some("token-b"));
+        assert!(app.cfg.accounts.is_empty(), "the signed-out administrator is not remembered");
+    }
+
+    #[test]
+    fn switching_from_the_demo_leaves_it() {
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.cfg.set_current_aside("Administrator", true);
+        app.demo = true;
+        app.overview = Some(sample_overview());
+        app.switch_account(&ctx, 0);
+        assert!(!app.demo);
+        assert!(app.signed_in());
+        assert!(app.overview.is_none());
+        assert!(app.cfg.accounts.is_empty(), "the demo is not an account");
+    }
+
+    #[test]
+    fn account_menu_and_sign_in_card_draw() {
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.overview = Some(overview_as("Administrator", "admin"));
+        app.add_account();
+        // Signed out with a remembered account: the menu and the card's list are shown.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                app.bottom_bar(ui);
+                app.central(ui);
+            });
+            out.textures_delta.clear();
+        }
+        app.switch_account(&ctx, 0);
+        let mut out = ctx.run_ui(Default::default(), |ui| app.bottom_bar(ui));
+        out.textures_delta.clear();
+        assert!(app.signed_in());
     }
 
     #[test]

@@ -162,6 +162,51 @@ pub struct ViewerConfig {
     /// use of the last 5 minutes, see `crate::activity`), else sorts by name.
     #[serde(default)]
     pub sort_by_activity: bool,
+    /// The other sign-ins this app remembers (other servers, or another
+    /// account on the same one); the one in use is `server_url` /
+    /// `admin_token` / `user_name`. Switched in the status bar's account menu.
+    #[serde(default)]
+    pub accounts: Vec<SavedAccount>,
+}
+
+/// A sign-in kept for switching to later (the session token, never the password).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedAccount {
+    pub server_url: String,
+    /// Sign-in name (empty = the built-in administrator).
+    #[serde(default)]
+    pub user_name: String,
+    pub token: String,
+    /// The name the server showed for it ("Administrator", "Anna"), for the menu.
+    #[serde(default)]
+    pub display: String,
+    /// Signed in as an administrator (else a person with the simple view).
+    #[serde(default)]
+    pub admin: bool,
+}
+
+impl SavedAccount {
+    /// Server address without `https://` and the trailing `/`.
+    pub fn host(&self) -> &str {
+        self.server_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/')
+    }
+
+    /// "Anna · relay.example.com".
+    pub fn label(&self) -> String {
+        let who = if !self.display.is_empty() {
+            self.display.clone()
+        } else if self.user_name.is_empty() {
+            "Administrator".into()
+        } else {
+            self.user_name.clone()
+        };
+        format!("{who} · {}", self.host())
+    }
+
+    fn same(&self, server_url: &str, user_name: &str) -> bool {
+        crate::util::normalize_server_url(&self.server_url) == crate::util::normalize_server_url(server_url)
+            && self.user_name.trim().eq_ignore_ascii_case(user_name.trim())
+    }
 }
 
 impl ViewerConfig {
@@ -270,7 +315,61 @@ impl Default for ViewerConfig {
             video_default: true,
             muted: Default::default(),
             sort_by_activity: false,
+            accounts: Vec::new(),
         }
+    }
+}
+
+impl ViewerConfig {
+    /// The sign-in in use, as it would be remembered (`display`/`admin` as
+    /// the server last said). None when not signed in.
+    pub fn current_account(&self, display: &str, admin: bool) -> Option<SavedAccount> {
+        let token = self.admin_token.clone()?;
+        (!self.server_url.is_empty()).then(|| SavedAccount {
+            server_url: self.server_url.clone(),
+            user_name: self.user_name.clone(),
+            token,
+            display: display.to_string(),
+            admin,
+        })
+    }
+
+    /// Put the sign-in in use aside (kept in [`ViewerConfig::accounts`]) so
+    /// another one can be signed in: "Add account".
+    pub fn set_current_aside(&mut self, display: &str, admin: bool) {
+        if let Some(cur) = self.current_account(display, admin) {
+            self.remember_account(cur);
+        }
+        self.admin_token = None;
+        self.user_name.clear();
+    }
+
+    /// Use the remembered sign-in number `i`; the one in use (if any) takes
+    /// its place in the list. False when there is no such account.
+    pub fn switch_account(&mut self, i: usize, display: &str, admin: bool) -> bool {
+        if i >= self.accounts.len() {
+            return false;
+        }
+        let to = self.accounts.remove(i);
+        if let Some(cur) = self.current_account(display, admin) {
+            self.accounts.insert(i, cur);
+        }
+        self.server_url = to.server_url;
+        self.user_name = to.user_name;
+        self.admin_token = Some(to.token);
+        true
+    }
+
+    /// A new sign-in is in use: it is no longer one of the others (signing
+    /// in again with a remembered account replaces it).
+    pub fn signed_in_now(&mut self) {
+        let (server, user) = (self.server_url.clone(), self.user_name.clone());
+        self.accounts.retain(|a| !a.same(&server, &user));
+    }
+
+    fn remember_account(&mut self, a: SavedAccount) {
+        self.accounts.retain(|o| !o.same(&a.server_url, &a.user_name));
+        self.accounts.push(a);
     }
 }
 
@@ -408,6 +507,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn accounts_switch_and_come_back() {
+        let mut v = ViewerConfig {
+            server_url: "https://a.example.com".into(),
+            admin_token: Some("ta".into()),
+            ..Default::default()
+        };
+        assert!(!v.switch_account(0, "Administrator", true), "nothing to switch to");
+        // "Add account": the admin sign-in is put aside, a person signs in on another server.
+        v.set_current_aside("Administrator", true);
+        assert_eq!(v.admin_token, None);
+        assert_eq!(v.accounts.len(), 1);
+        v.server_url = "https://b.example.com".into();
+        v.user_name = "anna".into();
+        v.admin_token = Some("tb".into());
+        v.signed_in_now();
+        assert_eq!(v.accounts.len(), 1);
+        assert_eq!(v.accounts[0].label(), "Administrator · a.example.com");
+        // Switch back: anna is remembered in its place.
+        assert!(v.switch_account(0, "Anna", false));
+        assert_eq!((v.server_url.as_str(), v.user_name.as_str(), v.admin_token.as_deref()), ("https://a.example.com", "", Some("ta")));
+        assert_eq!(v.accounts, vec![SavedAccount {
+            server_url: "https://b.example.com".into(),
+            user_name: "anna".into(),
+            token: "tb".into(),
+            display: "Anna".into(),
+            admin: false,
+        }]);
+        // Signing in again as anna (expired token) does not keep two of her.
+        v.set_current_aside("Administrator", true);
+        v.server_url = "b.example.com".into();
+        v.user_name = "Anna".into();
+        v.admin_token = Some("tb2".into());
+        v.signed_in_now();
+        assert_eq!(v.accounts.len(), 1);
+        assert_eq!(v.accounts[0].host(), "a.example.com");
+        // Old settings have no list.
+        let old: ViewerConfig = serde_json::from_str(r#"{"server_url":"x"}"#).unwrap();
+        assert!(old.accounts.is_empty());
+        let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back, v);
+    }
 
     #[test]
     fn muted_computers_are_remembered() {
