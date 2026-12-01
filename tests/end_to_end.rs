@@ -2991,11 +2991,13 @@ async fn the_audit_log_hears_what_happens_on_the_direct_path() {
     assert!(h.shared.lock().unwrap().route.is_direct(), "all of this on the direct path");
     drop(h);
 
+    // The helper's last reports (the input count) may come after the
+    // disconnect entry: the relay reads them for up to 5 s more.
     let mut lines = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..200 {
         let (l, _) = s.relay.audit.search(&farlink::audit::Filter { machine: Some(machine.clone()), ..Default::default() }, 100);
         lines = l;
-        if lines.iter().any(|l| l.contains(r#""event":"disconnect""#)) {
+        if ["disconnect", "input"].iter().all(|e| lines.iter().any(|l| l.contains(&format!(r#""event":"{e}""#)))) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
