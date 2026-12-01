@@ -2300,9 +2300,8 @@ impl ViewerApp {
     /// Where and as whom this app is signed in, and "Sign out": the right end
     /// of the status bar (call inside a right-to-left layout).
     fn account_status(&mut self, ui: &mut egui::Ui) {
-        let small = |t: &str, c: Color32| RichText::new(t).color(c).size(12.0);
         if self.demo {
-            if !self.opts.demo && self.opts.screenshot.is_none() && ui.add(egui::Link::new(small("Leave demo", ACCENT))).clicked() {
+            if !self.opts.demo && self.opts.screenshot.is_none() && bar_text(ui, "Leave demo", ACCENT, false, Sense::click()).clicked() {
                 self.demo = false;
                 self.overview = None;
                 self.selected = None;
@@ -2347,13 +2346,17 @@ impl ViewerApp {
     /// "Add account…" and "Sign out".
     fn account_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let button = egui::Button::new(RichText::new("Account ⏷").color(ACCENT).size(12.0)).frame(false);
+        let button = bar_text(ui, "Account", ACCENT, true, Sense::click());
         let mut action = None;
-        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+        egui::Popup::menu(&button).show(|ui| {
             if self.signed_in() {
                 let (display, admin) = self.current_who();
                 let cur = self.cfg.current_account(&display, admin).map(|a| a.label()).unwrap_or_default();
-                ui.label(RichText::new(format!("✔ {cur}")).strong());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                    paint_check(ui.painter(), r.shrink(1.5), ui.visuals().strong_text_color());
+                    ui.label(RichText::new(cur).strong());
+                });
             }
             for (i, a) in self.cfg.accounts.iter().enumerate() {
                 let kind = if a.admin { "administrator" } else { "simple view" };
@@ -2392,25 +2395,26 @@ impl ViewerApp {
             if std::mem::take(&mut first) { t.trim_start_matches("· ").to_string() } else { t }
         };
         let st = self.updater.status();
-        let small = |t: String, c: Color32| RichText::new(t).color(c).size(12.0);
+        let label = |ui: &mut egui::Ui, t: String, c: Color32| bar_text(ui, &t, c, false, Sense::hover());
+        let link = |ui: &mut egui::Ui, t: &str| bar_text(ui, t, ACCENT, false, Sense::click());
         if st.checking {
-            ui.label(small(dot("· checking for updates...".into()), MUTED));
+            label(ui, dot("· checking for updates...".into()), MUTED);
         } else if let Some(v) = &st.installed {
-            ui.label(small(dot(format!("· updated to {v}")), ACCENT));
+            label(ui, dot(format!("· updated to {v}")), ACCENT);
             let tip = "Close Farlink and start the new version now.\nIt also restarts by itself when no connection is open \
                        and Farlink is in the tray or not used for 10 minutes.";
-            if ui.add(egui::Link::new(small("Restart".into(), ACCENT))).on_hover_text(tip).clicked() {
+            if link(ui, "Restart").on_hover_text(tip).clicked() {
                 restart_app(ui.ctx(), false);
             }
         } else {
             if !st.text.is_empty() {
-                ui.label(small(dot(format!("· {}", st.text)), if st.error { AMBER } else { MUTED }));
+                label(ui, dot(format!("· {}", st.text)), if st.error { AMBER } else { MUTED });
             }
             let tip = match st.last_check {
                 Some(t) => format!("Last checked {} ago; checks every hour by itself", human_duration(t.elapsed().as_secs())),
                 None => "Checks every hour by itself".into(),
             };
-            if ui.add(egui::Link::new(small("Check for updates".into(), ACCENT))).on_hover_text(tip).clicked() {
+            if link(ui, "Check for updates").on_hover_text(tip).clicked() {
                 self.updater.check_now();
             }
         }
@@ -2423,7 +2427,7 @@ impl ViewerApp {
     /// not listed here; their screen windows have the controls.
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status")
-            .exact_size(28.0)
+            .exact_size(36.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(14, 4)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -2435,7 +2439,7 @@ impl ViewerApp {
                         self.account_status(ui);
                         if let Some((t, _)) = &self.toast {
                             ui.add_space(12.0);
-                            ui.label(RichText::new(t.clone()).color(AMBER).size(12.0));
+                            bar_text(ui, &t.clone(), AMBER, false, Sense::hover());
                         }
                     });
                 });
@@ -4546,11 +4550,43 @@ fn loading_animation(painter: &egui::Painter, r: Rect, t: f32) {
 /// same inside right-to-left rows.
 fn status_text(ui: &mut egui::Ui, dot: Color32, text: &str) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), MUTED);
-    let size = Vec2::new(14.0 + galley.size().x, galley.size().y.max(16.0));
+    let size = Vec2::new(14.0 + galley.size().x, ui.available_height().max(galley.size().y));
     let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().circle_filled(Pos2::new(r.min.x + 4.0, r.center().y), 3.5, dot);
     ui.painter().galley(Pos2::new(r.min.x + 14.0, r.center().y - galley.size().y / 2.0), galley, MUTED);
     resp
+}
+
+/// Small text in the status bar (with `sense` click: a link, underlined on
+/// hover), centred on the bar's whole height so every piece lines up.
+/// `chevron` adds a painted ▾ after it (fonts lack that glyph).
+fn bar_text(ui: &mut egui::Ui, text: &str, color: Color32, chevron: bool, sense: Sense) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
+    let extra = if chevron { 14.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + extra, ui.available_height().max(galley.size().y));
+    let (r, resp) = ui.allocate_exact_size(size, sense);
+    let resp = if sense.senses_click() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let top = Pos2::new(r.min.x, r.center().y - galley.size().y / 2.0);
+    let text_w = galley.size().x;
+    let bottom = top.y + galley.size().y;
+    ui.painter().galley(top, galley, color);
+    if sense.senses_click() && resp.hovered() {
+        ui.painter().line_segment([Pos2::new(r.min.x, bottom - 1.0), Pos2::new(r.min.x + text_w, bottom - 1.0)], Stroke::new(1.0, color));
+    }
+    if chevron {
+        let c = Pos2::new(r.min.x + text_w + 8.0, r.center().y + 1.0);
+        ui.painter().add(egui::Shape::convex_polygon(vec![c + Vec2::new(-4.0, -2.5), c + Vec2::new(4.0, -2.5), c + Vec2::new(0.0, 2.5)], color, Stroke::NONE));
+    }
+    resp
+}
+
+/// A check mark filling `r`.
+fn paint_check(p: &egui::Painter, r: Rect, color: Color32) {
+    let s = Stroke::new(1.8, color);
+    let a = Pos2::new(r.left(), r.top() + r.height() * 0.55);
+    let b = Pos2::new(r.left() + r.width() * 0.38, r.bottom() - r.height() * 0.1);
+    p.line_segment([a, b], s);
+    p.line_segment([b, Pos2::new(r.right(), r.top() + r.height() * 0.15)], s);
 }
 
 fn pill(ui: &mut egui::Ui, c: Color32, text: &str) {
