@@ -174,6 +174,9 @@ struct OpenSession {
     /// the way in and maximised again on the way out.
     max_before_fullscreen: HashSet<u8>,
     minimized: HashSet<u8>,
+    /// Bring this connection's screen windows to the front (Control on a
+    /// computer that is already open); kept until its windows exist.
+    raise: bool,
     /// Original size or fit to window (all screens of this session).
     scale: ScaleMode,
     /// The user picked another scale mode: remember it as the default.
@@ -916,6 +919,7 @@ impl OpenSession {
             scroll_acc: Vec2::ZERO,
             max_before_fullscreen: HashSet::new(),
             minimized: HashSet::new(),
+            raise: false,
             scale: cfg.scale_mode,
             scale_changed: false,
             quality_changed: false,
@@ -2085,7 +2089,7 @@ impl ViewerApp {
 
     /// Exchange files with a computer without seeing or controlling its screens.
     fn files_machine(&mut self, ctx: &egui::Context, m: &MachineSummary) {
-        self.connect_machine(ctx, m, false);
+        self.open_machine(ctx, m, false);
         if let Some(s) = self.sessions.last_mut().filter(|s| s.machine_id.as_deref() == Some(m.id.as_str())) {
             s.files_only = true;
             s.open_files();
@@ -2093,6 +2097,27 @@ impl ViewerApp {
     }
 
     fn connect_machine(&mut self, ctx: &egui::Context, m: &MachineSummary, view_only: bool) {
+        // Control on a computer whose screens are open already: bring those
+        // windows to the front (and take control if they only watched)
+        // instead of connecting again.
+        if !view_only
+            && let Some(s) = self
+                .sessions
+                .iter_mut()
+                .find(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none() && !s.files_only)
+        {
+            if s.handle.shared.lock().unwrap().view_only {
+                s.handle.set_view_only(false);
+            }
+            s.raise = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.open_machine(ctx, m, view_only);
+    }
+
+    /// A new connection to a computer, replacing the one open to it.
+    fn open_machine(&mut self, ctx: &egui::Context, m: &MachineSummary, view_only: bool) {
         if self.demo {
             self.open_session(ctx, Target::Demo, Some(m.id.clone()), m.name.clone(), view_only);
             return;
@@ -3594,6 +3619,14 @@ impl ViewerApp {
                     })
                     .clone();
                 let vid = ViewportId::from_hash_of(("farlink-monitor", s.id, mon.index));
+                if s.raise {
+                    // Every screen window back from minimised and to the front;
+                    // the first one last, so it ends up with the focus.
+                    ctx.send_viewport_cmd_to(vid, ViewportCommand::Minimized(false));
+                    if mon.index != monitors[0].index {
+                        ctx.send_viewport_cmd_to(vid, ViewportCommand::Focus);
+                    }
+                }
                 let layouts = &mut self.layouts;
                 let result = ctx.show_viewport_immediate(vid, builder, |ui, _class| monitor_window(ui, s, mon, &key, &fp, layouts));
                 match result {
@@ -3601,6 +3634,11 @@ impl ViewerApp {
                     MonitorResult::Disconnect => to_close.push(s.id),
                     MonitorResult::Nothing => {}
                 }
+            }
+            if std::mem::take(&mut s.raise)
+                && let Some(first) = monitors.first().filter(|_| !s.files_only)
+            {
+                ctx.send_viewport_cmd_to(ViewportId::from_hash_of(("farlink-monitor", s.id, first.index)), ViewportCommand::Focus);
             }
             // Tell the helper which screens are actually visible here; it stops
             // capturing closed or minimised ones.
@@ -6355,6 +6393,36 @@ mod tests {
         let cfg = ViewerConfig { sort_by_activity: true, ..Default::default() };
         let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(back.sort_by_activity);
+    }
+
+    #[test]
+    fn control_on_an_open_computer_raises_its_windows_instead_of_reconnecting() {
+        let ctx = egui::Context::default();
+        let opts = ViewerOptions { screenshot: Some(PathBuf::from("unused.png")), demo: true, ..Default::default() };
+        let mut app = ViewerApp::new(&ctx, opts);
+        app.sessions.clear();
+        let m = sample_overview().machines[0].machine.clone();
+        app.connect_machine(&ctx, &m, true);
+        let first = app.sessions[0].id;
+        assert!(!app.sessions[0].raise);
+        // Control: the same connection, brought to the front and controlling.
+        app.connect_machine(&ctx, &m, false);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].id, first);
+        assert!(app.sessions[0].raise);
+        assert!(!app.sessions[0].handle.shared.lock().unwrap().view_only);
+        // "View only" still opens a new connection in place of the old one.
+        app.connect_machine(&ctx, &m, true);
+        assert_eq!(app.sessions.len(), 1);
+        assert_ne!(app.sessions[0].id, first);
+        // A files-only connection isn't a screen one: Control opens screens.
+        app.sessions.clear();
+        app.files_machine(&ctx, &m);
+        let files = app.sessions[0].id;
+        app.connect_machine(&ctx, &m, false);
+        assert_eq!(app.sessions.len(), 1);
+        assert_ne!(app.sessions[0].id, files);
+        assert!(!app.sessions[0].files_only);
     }
 
     /// An app with no settings file, signed in to `server` (nothing listens there).
