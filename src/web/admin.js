@@ -177,9 +177,15 @@ function render() {
     || `<tr><td colspan="6" class="muted">${data.machines.length ? 'No computer matches the search and the picked tags.' : admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
 
   const byId = (id) => data.machines.find((m) => m.id === id);
-  const builtIn = `<tr><td><b>Administrator</b> <span class="muted">built-in${data.user_id ? '' : ' · you'}</span></td><td class="mono">admin</td>
+  const otherAdmins = data.users.some((u) => u.role === 'admin');
+  const builtIn = data.admin_off
+    ? `<tr class="muted"><td><b>Administrator</b> <span class="tag view">built-in · turned off</span></td><td class="mono"><s>admin</s></td>
+    <td>Administrator</td><td>Can't sign in</td><td>—</td>
+    <td style="text-align:right"><button class="small" onclick="adminOn()" title="Let the built-in admin sign in again, with a new password">Turn on…</button></td></tr>`
+    : `<tr><td><b>Administrator</b> <span class="muted">built-in${data.user_id ? '' : ' · you'}</span></td><td class="mono">admin</td>
     <td>Administrator</td><td class="muted">All computers</td><td class="muted">—</td>
-    <td style="text-align:right" class="muted" title="Run on the server: farlink-server set-password">password: on the server</td></tr>`;
+    <td style="text-align:right;white-space:nowrap"><button class="small" onclick="adminPw()">New password</button>
+    <button class="small danger" onclick="adminOff()" ${otherAdmins ? '' : 'disabled'} title="${otherAdmins ? 'Nobody can sign in as admin until it is turned on again' : 'Add another administrator first'}">Turn off</button></td></tr>`;
   $('users').innerHTML = builtIn + data.users.map((u) => {
     const me = u.id === data.user_id;
     const isAdmin = u.role === 'admin';
@@ -422,6 +428,23 @@ async function createUser(e) {
     $('uAdminHint').classList.toggle('hidden', !admin);
     $('uResult').classList.remove('hidden'); refresh();
   } catch (err) { toast(err.message); }
+}
+// The built-in "admin" sign-in: new password, off (another administrator
+// does its work), on again with a new password. On the server,
+// `farlink-server set-password` always turns it on again.
+async function adminPw() {
+  const pw = prompt('New password for the built-in admin (at least 8 characters)');
+  if (pw) { try { await api('POST', '/api/admin/password', { password: pw }); toast('Password changed'); } catch (e) { toast(e.message); } }
+}
+async function adminOff() {
+  const me = data.user_id ? '' : '\n\nYou are signed in as admin: you will be signed out. Sign in with your own account then.';
+  if (!confirm('Turn off the built-in admin? Nobody can sign in as "admin" until an administrator turns it on again (or "farlink-server set-password" is run on the server).' + me)) return;
+  try { await api('POST', '/api/admin/off', { off: true }); toast('The built-in admin is turned off'); } catch (e) { toast(e.message); return; }
+  if (!data.user_id) location.reload(); else refresh();
+}
+async function adminOn() {
+  const pw = prompt('Turn the built-in admin on again. Its new password (at least 8 characters):');
+  if (pw) { try { await api('POST', '/api/admin/off', { off: false, password: pw }); toast('The built-in admin is on again'); refresh(); } catch (e) { toast(e.message); } }
 }
 async function resetPw(id) {
   const u = data.users.find((x) => x.id === id);

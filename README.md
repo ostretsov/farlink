@@ -102,7 +102,11 @@ reading the screen over and over.
    (Let's Encrypt only checks domains on port 443):
    `sudo ./farlink-server install --domain remote.example.com --port 8443 --tls-cert fullchain.pem --tls-key privkey.pem`
    The administrator password is printed and saved in
-   `/var/lib/farlink-server/initial-admin-password.txt`.
+   `/var/lib/farlink-server/initial-admin-password.txt`. Change it in the web admin (Users → the
+   built-in *Administrator* row → **New password**). Rather sign in with your own name? Add yourself
+   under Users as an *Administrator*, sign in with that account and **Turn off** the built-in admin
+   (only possible while another administrator exists); any administrator can **Turn on…** it again
+   with a new password, and `sudo farlink-server set-password NEW` on the server always does.
 
    Other HTTPS setups, in `/etc/farlink-server/config.json` or on the `serve` command line:
    your own certificate files (`--tls-cert fullchain.pem --tls-key key.pem`), or plain HTTP behind

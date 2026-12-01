@@ -1636,6 +1636,7 @@ pub fn sample_overview() -> Overview {
             Tag { id: "demo-tag-servers".into(), name: "Servers".into(), color: "red".into() },
             Tag { id: "demo-tag-wol".into(), name: "WoL".into(), color: "teal".into() },
         ],
+        admin_off: false,
     };
     for (id, tags) in [
         ("demo-office", &["demo-tag-office", "demo-tag-wol"][..]),

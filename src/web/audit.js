@@ -94,6 +94,8 @@ function describe(e) {
     case 'account_remove': return ['Removed user', 'bad', account(e)];
     case 'account_role': return ['Changed role', 'view', `${account(e)} is now ${roleWord(e.account_role)}`];
     case 'account_password': return ['Changed password', 'view', `of ${account(e)}`];
+    case 'admin_password': return ['Changed password', 'view', 'of the built-in admin'];
+    case 'admin_off': return [e.on ? 'Built-in admin on' : 'Built-in admin off', e.on ? 'view' : 'bad', e.on ? 'with a new password' : 'nobody can sign in as admin'];
     case 'account_computers': return ['Gave computers', '', `${account(e)}: ${e.computers ? esc(e.computers) : 'none'}`];
     case 'computer_users': return ['Who may use it', '', e.users ? esc(e.users) : 'administrators only'];
     default: {

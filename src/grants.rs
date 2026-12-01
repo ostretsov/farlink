@@ -260,6 +260,10 @@ pub struct Store {
     /// tag id -> tag
     #[serde(default)]
     pub tags: BTreeMap<String, Tag>,
+    /// The built-in "admin" sign-in is turned off: Administrator accounts do
+    /// its work. `farlink-server set-password` turns it on again.
+    #[serde(default)]
+    pub admin_off: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +299,14 @@ fn unknown_user_hash() -> &'static str {
     &HASH
 }
 
+/// Every password set on the server has at least 8 characters.
+fn check_password_length(pw: &str) -> Result<(), StoreError> {
+    if pw.chars().count() < 8 {
+        return Err(StoreError::InvalidRequest("password needs at least 8 characters".into()));
+    }
+    Ok(())
+}
+
 pub fn verify_password(pw: &str, hash: &str) -> bool {
     match PasswordHash::new(hash) {
         Ok(parsed) => Argon2::default()
@@ -314,14 +326,72 @@ impl Store {
         }
     }
 
+    /// New password for the built-in "admin" (on the server's command line):
+    /// everyone signed in as "admin" is signed out, and a turned-off "admin"
+    /// is on again, so nobody can lock themselves out for good.
     pub fn set_password(&mut self, pw: &str) {
         self.admin_hash = hash_password(pw);
         self.admin_sessions.clear();
+        self.admin_off = false;
+    }
+
+    /// New password for the built-in "admin" from the web page: it is signed
+    /// out everywhere except the session `keep` (the admin changing it).
+    pub fn change_admin_password(&mut self, pw: &str, keep: Option<&str>) -> Result<(), StoreError> {
+        if self.admin_off {
+            return Err(StoreError::InvalidRequest("the built-in admin is turned off".into()));
+        }
+        check_password_length(pw)?;
+        self.admin_hash = hash_password(pw);
+        let keep = keep.map(|t| sha256_hex(t.as_bytes()));
+        self.admin_sessions.retain(|k, _| keep.as_deref() == Some(k.as_str()));
+        Ok(())
+    }
+
+    /// Accounts with the Administrator role.
+    pub fn admin_accounts(&self) -> usize {
+        self.users.values().filter(|u| u.role == Role::Admin).count()
+    }
+
+    /// Turn the built-in "admin" sign-in off (only while another
+    /// administrator exists: someone must be able to sign in) or on again
+    /// with a new password. Off signs it out everywhere.
+    pub fn set_admin_off(&mut self, off: bool, new_password: Option<&str>) -> Result<(), StoreError> {
+        if off {
+            if self.admin_accounts() == 0 {
+                return Err(StoreError::InvalidRequest(
+                    "add another administrator first: someone must be able to sign in".into(),
+                ));
+            }
+            self.admin_off = true;
+            self.admin_sessions.clear();
+        } else if self.admin_off {
+            let pw = new_password.ok_or(StoreError::InvalidRequest(
+                "choose a new password for the built-in admin".into(),
+            ))?;
+            check_password_length(pw)?;
+            self.admin_hash = hash_password(pw);
+            self.admin_off = false;
+            self.admin_sessions.clear();
+        }
+        Ok(())
+    }
+
+    /// With the built-in "admin" off, the last Administrator account must
+    /// stay one: nobody could manage the server otherwise.
+    fn keeps_an_administrator(&self, id: &str) -> Result<(), StoreError> {
+        let is_admin = self.users.get(id).is_some_and(|u| u.role == Role::Admin);
+        if self.admin_off && is_admin && self.admin_accounts() <= 1 {
+            return Err(StoreError::InvalidRequest(
+                "this is the last administrator: turn the built-in admin on first".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Check the password and open an admin session. Returns the session token.
     pub fn login(&mut self, pw: &str, now: u64) -> Option<String> {
-        if !verify_password(pw, &self.admin_hash) {
+        if self.admin_off || !verify_password(pw, &self.admin_hash) {
             return None;
         }
         let token = random_token(24);
@@ -331,7 +401,8 @@ impl Store {
     }
 
     pub fn check_admin(&self, token: &str, now: u64) -> bool {
-        !token.is_empty()
+        !self.admin_off
+            && !token.is_empty()
             && self
                 .admin_sessions
                 .get(&sha256_hex(token.as_bytes()))
@@ -445,11 +516,7 @@ impl Store {
                 "sign-in name '{login}' is already used"
             )));
         }
-        if password.chars().count() < 8 {
-            return Err(StoreError::InvalidRequest(
-                "password needs at least 8 characters".into(),
-            ));
-        }
+        check_password_length(password)?;
         let u = User {
             id: random_token(8),
             name: name.to_string(),
@@ -466,11 +533,7 @@ impl Store {
     /// Change an account's password: it is signed out everywhere, except
     /// for the session `keep` (someone changing their own password).
     pub fn set_user_password(&mut self, id: &str, password: &str, keep: Option<&str>) -> Result<(), StoreError> {
-        if password.chars().count() < 8 {
-            return Err(StoreError::InvalidRequest(
-                "password needs at least 8 characters".into(),
-            ));
-        }
+        check_password_length(password)?;
         let u = self
             .users
             .get_mut(id)
@@ -485,6 +548,9 @@ impl Store {
     /// Make an account an administrator or a user. Their sign-ins stay: the
     /// role is looked up on every request ([`Store::who`]).
     pub fn set_user_role(&mut self, id: &str, role: Role) -> Result<(), StoreError> {
+        if role != Role::Admin {
+            self.keeps_an_administrator(id)?;
+        }
         self.users
             .get_mut(id)
             .ok_or(StoreError::InvalidRequest("no such person".into()))?
@@ -494,6 +560,7 @@ impl Store {
 
     /// Remove an account: computers stay, their sign-ins end.
     pub fn delete_user(&mut self, id: &str) -> Result<(), StoreError> {
+        self.keeps_an_administrator(id)?;
         self.users
             .remove(id)
             .ok_or(StoreError::InvalidRequest("no such person".into()))?;
@@ -565,6 +632,9 @@ impl Store {
     pub fn credentials(&self, login: &str) -> (String, Option<Who>, String) {
         let login = login.trim().to_lowercase();
         if login.is_empty() || login == "admin" {
+            if self.admin_off {
+                return (unknown_user_hash().to_string(), None, String::new());
+            }
             return (
                 self.admin_hash.clone(),
                 Some(Who::BUILT_IN),
@@ -584,6 +654,9 @@ impl Store {
         let key = sha256_hex(token.as_bytes());
         match who {
             Who::Admin(None) => {
+                if self.admin_off {
+                    return None;
+                }
                 self.admin_sessions.insert(key, now + ADMIN_SESSION_SECS);
             }
             Who::Admin(Some(id)) | Who::User(id) => {
@@ -870,6 +943,82 @@ mod tests {
             "changing password signs everyone out"
         );
         assert!(s.login("new", 0).is_some());
+    }
+
+    #[test]
+    fn admin_password_changed_from_the_web_keeps_that_sign_in_only() {
+        let mut s = Store::new("first-pass", 0);
+        let mine = s.login("first-pass", 0).unwrap();
+        let other = s.login("first-pass", 0).unwrap();
+        assert!(s.change_admin_password("short", Some(&mine)).is_err());
+        s.change_admin_password("second-pass", Some(&mine)).unwrap();
+        assert!(s.check_admin(&mine, 1), "the one changing it stays signed in");
+        assert!(!s.check_admin(&other, 1), "every other admin sign-in ends");
+        assert!(s.login_as("admin", "first-pass", 1).is_none());
+        assert!(s.login_as("admin", "second-pass", 1).is_some());
+    }
+
+    #[test]
+    fn the_built_in_admin_turns_off_only_with_another_administrator() {
+        let mut s = Store::new("admin-pass", 0);
+        let atok = s.login("admin-pass", 0).unwrap();
+        let err = s.set_admin_off(true, None).unwrap_err();
+        assert!(err.to_string().contains("another administrator"), "{err}");
+        let person = s.create_user("Anna", "anna", "anna-pass", Role::User, 0).unwrap();
+        assert!(s.set_admin_off(true, None).is_err(), "a user is not an administrator");
+        assert!(!s.admin_off);
+
+        let me = s.create_user("Artem", "artem", "artem-pass", Role::Admin, 0).unwrap();
+        s.set_admin_off(true, None).unwrap();
+        assert!(s.admin_off);
+        assert!(!s.check_admin(&atok, 1), "its sign-ins end");
+        assert_eq!(s.who(&atok, 1), None);
+        assert!(s.login("admin-pass", 1).is_none());
+        assert!(s.login_as("admin", "admin-pass", 1).is_none());
+        assert!(s.login_as("", "admin-pass", 1).is_none());
+        assert_eq!(s.credentials("admin").1, None, "looks like an unknown name");
+        assert!(s.start_session(&Who::BUILT_IN, 1).is_none());
+        assert!(s.change_admin_password("another-pass", None).is_err());
+        let (mtok, who, _) = s.login_as("artem", "artem-pass", 1).unwrap();
+        assert_eq!(s.who(&mtok, 1), Some(who));
+
+        // The last administrator stays one while "admin" is off.
+        assert!(s.set_user_role(&me.id, Role::User).is_err());
+        assert!(s.delete_user(&me.id).is_err());
+        assert!(s.set_user_role(&person.id, Role::Admin).is_ok());
+        s.set_user_role(&me.id, Role::User).unwrap();
+        assert!(s.delete_user(&person.id).is_err(), "now Anna is the last one");
+        s.set_user_role(&me.id, Role::Admin).unwrap();
+        s.delete_user(&person.id).unwrap();
+
+        // On again: only with a new password.
+        assert!(s.set_admin_off(false, None).is_err());
+        assert!(s.set_admin_off(false, Some("short")).is_err());
+        assert!(s.admin_off);
+        s.set_admin_off(false, Some("fresh-admin-pass")).unwrap();
+        assert!(!s.admin_off);
+        assert!(s.login_as("admin", "admin-pass", 1).is_none(), "the old password is gone");
+        assert!(s.login_as("admin", "fresh-admin-pass", 1).is_some());
+        s.set_user_role(&me.id, Role::User).unwrap();
+        assert!(s.set_admin_off(false, Some("whatever-pass")).is_ok(), "already on: nothing changes");
+        assert!(s.login_as("admin", "fresh-admin-pass", 1).is_some());
+    }
+
+    #[test]
+    fn set_password_on_the_server_turns_the_built_in_admin_on_again() {
+        let mut s = Store::new("admin-pass", 0);
+        s.create_user("Artem", "artem", "artem-pass", Role::Admin, 0).unwrap();
+        s.set_admin_off(true, None).unwrap();
+        s.set_password("rescue-pass");
+        assert!(!s.admin_off);
+        assert!(s.login_as("admin", "rescue-pass", 1).is_some());
+    }
+
+    #[test]
+    fn admin_is_on_in_state_saved_before_it_could_be_turned_off() {
+        let old = serde_json::json!({"admin_hash": "x", "enroll_token": "t"});
+        let s: Store = serde_json::from_value(old).unwrap();
+        assert!(!s.admin_off);
     }
 
     #[test]

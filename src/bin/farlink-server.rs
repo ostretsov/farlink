@@ -35,6 +35,7 @@ USAGE:
   farlink-server publish VERSION DIR [--config FILE]
       Publish programs from DIR/<target>/... as VERSION; computers update themselves.
   farlink-server set-password PASSWORD [--config FILE]
+      New password for the built-in \"admin\" (also turns it on again if it was turned off).
   farlink-server version";
 
 fn load_config(args: &Args) -> Result<ServerConfig> {

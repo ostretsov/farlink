@@ -907,6 +907,8 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/wake", post(api_wake))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
+        .route("/api/admin/password", post(api_admin_password))
+        .route("/api/admin/off", post(api_admin_off))
         .route("/api/users", post(api_create_user))
         .route("/api/users/{id}", delete(api_delete_user))
         .route("/api/users/{id}/password", post(api_user_password))
@@ -2027,6 +2029,9 @@ pub struct Overview {
     /// The administrator's tags, sorted by name (admin only).
     #[serde(default)]
     pub tags: Vec<crate::grants::Tag>,
+    /// The built-in "admin" sign-in is turned off (admin only).
+    #[serde(default)]
+    pub admin_off: bool,
 }
 
 fn admin_role() -> String {
@@ -2100,6 +2105,7 @@ pub fn only_for_user(o: &mut Overview, uid: &str, name: String) {
     o.install_created = 0;
     o.slow_after_pause_fix = None;
     o.locate = false;
+    o.admin_off = false;
     o.role = "user".into();
     o.user_id = uid.to_string();
     if !o.server_update.last_check_ok && o.server_update.last_check.is_some() {
@@ -2222,6 +2228,7 @@ pub fn overview(r: &Relay) -> Overview {
             .then(|| crate::install::TCP_WARM_FIX.to_string()),
         locate: r.read_store(|s| s.locate),
         tags: r.read_store(|s| s.sorted_tags()),
+        admin_off: r.read_store(|s| s.admin_off),
     }
 }
 
@@ -2349,6 +2356,72 @@ async fn api_user_password(
             let (name, login) = account_names(&r, &id);
             r.audit.record(r.api_entry("account_password", &ext, &headers, "").with("account", name).with("login", login));
             Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// A built-in "admin" sign-in's open connections (not links, not accounts).
+fn built_in_admin_session(s: &SessionView) -> bool {
+    s.user.is_none() && s.grant.is_none()
+}
+
+/// New password for the built-in "admin" (any administrator). Everyone
+/// signed in as "admin" is signed out, except the admin changing it.
+async fn api_admin_password(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(req): Json<PasswordReq>,
+) -> Response {
+    let Some(me) = who(&r, &headers).filter(|w| w.is_admin()) else {
+        return unauthorized();
+    };
+    let own = me == Who::BUILT_IN;
+    let token = bearer(&headers);
+    match r.with_store(|s| s.change_admin_password(&req.password, own.then_some(token.as_str()))) {
+        Ok(()) => {
+            if !own {
+                r.kill_sessions("The admin password was changed. Please sign in again", built_in_admin_session);
+            }
+            r.audit.record(r.api_entry("admin_password", &ext, &headers, "").with("login", "admin"));
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminOffReq {
+    off: bool,
+    /// The new password when turning it on again.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// Turn the built-in "admin" sign-in off (needs another administrator
+/// account) or on again with a new password.
+async fn api_admin_off(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(req): Json<AdminOffReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    // Who asked, before turning "admin" off makes the request nobody's.
+    let entry = r.api_entry("admin_off", &ext, &headers, "").with("on", !req.off);
+    let was_off = r.read_store(|s| s.admin_off);
+    match r.with_store(|s| s.set_admin_off(req.off, req.password.as_deref())) {
+        Ok(()) => {
+            if req.off && !was_off {
+                r.kill_sessions("The built-in admin sign-in was turned off", built_in_admin_session);
+            }
+            if req.off != was_off {
+                r.audit.record(entry);
+            }
+            Json(json!({"ok": true, "admin_off": req.off})).into_response()
         }
         Err(e) => bad(e),
     }

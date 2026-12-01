@@ -3246,3 +3246,85 @@ async fn administrators_and_users_are_managed_on_the_relay() {
     assert!(line("account_computers").contains("OFFICE-B"));
     assert!(line("account_remove").contains("olga"));
 }
+
+/// The built-in "admin": its password changes from the web page, and it is
+/// turned off once the owner has an Administrator account of their own
+/// (and on again later, with a new password).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_built_in_admin_changes_password_and_can_be_turned_off_and_on() {
+    let s = start_server().await;
+    let (mut agent, pc, secret) = fake_host(&s).await;
+
+    // A new password: this sign-in stays, the others end.
+    let other_admin = sign_in(&s, "admin", &{
+        assert_eq!(post_json(&s, "/api/admin/password", &s.admin, serde_json::json!({"password": "short"})).await.0, 400);
+        assert_eq!(post_json(&s, "/api/admin/password", &s.admin, serde_json::json!({"password": "admin-pass-1"})).await.0, 200);
+        "admin-pass-1".to_string()
+    })
+    .await;
+    assert!(overview_as(&s, &s.admin).await.is_ok(), "the one changing it stays signed in");
+    assert_eq!(login_status(&s.url, "admin", "admin-pass-1"), 200);
+
+    // Off needs another administrator; a user doesn't count.
+    let off = serde_json::json!({"off": true});
+    let (status, body) = post_json(&s, "/api/admin/off", &s.admin, off.clone()).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(post_json(&s, "/api/users", &s.admin, serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1", "role": "user"})).await.0, 200);
+    let anna = sign_in(&s, "anna", "anna-pass-1").await;
+    assert_eq!(post_json(&s, "/api/admin/off", &s.admin, off.clone()).await.0, 400);
+    assert_eq!(post_json(&s, "/api/admin/off", &anna, off.clone()).await.0, 401, "users never");
+    assert_eq!(post_json(&s, "/api/admin/password", &anna, serde_json::json!({"password": "anna-owns-it"})).await.0, 401);
+    let (_, me) = post_json(&s, "/api/users", &s.admin, serde_json::json!({"name": "Owner", "login": "owner", "password": "owner-pass-1", "role": "admin"})).await;
+    let me_id = me["id"].as_str().unwrap().to_string();
+    let owner = sign_in(&s, "owner", "owner-pass-1").await;
+    assert!(!overview_as(&s, &owner).await.unwrap().admin_off);
+    assert!(!overview_as(&s, &anna).await.unwrap().admin_off);
+
+    // "admin" has a screen open: turning it off ends that too.
+    let url = s.ws(&format!("/ws/view/{pc}?token={}", s.admin));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host, _) = accept_session(&s, &mut agent, &pc, &secret).await;
+    let mut viewer = viewer_task.await.unwrap();
+    let _hello: SessionMsg = next_json(&mut viewer).await;
+    assert_eq!(post_json(&s, "/api/admin/off", &s.admin, off.clone()).await.0, 200);
+    let reason = loop {
+        if let SessionMsg::Closed { reason } = next_json::<SessionMsg>(&mut viewer).await {
+            break reason;
+        }
+    };
+    assert!(reason.contains("turned off"), "{reason}");
+    assert!(overview_as(&s, &s.admin).await.is_err(), "its sign-ins end");
+    assert!(overview_as(&s, &other_admin).await.is_err());
+    assert_eq!(login_status(&s.url, "admin", "admin-pass-1"), 401);
+    assert_eq!(login_status(&s.url, "", "admin-pass-1"), 401);
+    assert!(overview_as(&s, &owner).await.unwrap().admin_off, "the owner sees it is off");
+    assert!(!overview_as(&s, &anna).await.unwrap().admin_off, "users don't");
+    assert_eq!(post_json(&s, "/api/admin/password", &owner, serde_json::json!({"password": "admin-pass-2"})).await.0, 400);
+
+    // The last administrator stays one while "admin" is off.
+    assert_eq!(post_json(&s, &format!("/api/users/{me_id}/role"), &owner, serde_json::json!({"role": "user"})).await.0, 400);
+
+    // On again, later: only with a new password.
+    assert_eq!(post_json(&s, "/api/admin/off", &owner, serde_json::json!({"off": false})).await.0, 400);
+    assert_eq!(post_json(&s, "/api/admin/off", &owner, serde_json::json!({"off": false, "password": "admin-pass-3"})).await.0, 200);
+    assert_eq!(login_status(&s.url, "admin", "admin-pass-1"), 401, "the old password is gone");
+    let admin = sign_in(&s, "admin", "admin-pass-3").await;
+    assert!(!overview_as(&s, &admin).await.unwrap().admin_off);
+
+    // The audit log says who did it.
+    let mut found = Vec::new();
+    for _ in 0..100 {
+        found = s.relay.audit.search(&farlink::audit::Filter { text: Some("admin_".into()), ..Default::default() }, 100).0;
+        if found.iter().filter(|l| l.contains("\"event\":\"admin_off\"")).count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(found.iter().any(|l| l.contains("\"event\":\"admin_password\"")), "{found:?}");
+    assert!(found.iter().any(|l| l.contains("\"event\":\"admin_off\"") && l.contains("\"on\":false") && l.contains("\"user\":\"admin\"")), "{found:?}");
+    assert!(found.iter().any(|l| l.contains("\"event\":\"admin_off\"") && l.contains("\"on\":true") && l.contains("\"user\":\"Owner\"")), "{found:?}");
+    let page = include_str!("../src/web/audit.js");
+    for event in ["admin_password", "admin_off"] {
+        assert!(page.contains(&format!("case '{event}':")), "web/audit.js has no words for {event}");
+    }
+}
