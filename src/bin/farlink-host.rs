@@ -14,6 +14,7 @@
 use anyhow::{Context, Result};
 use farlink::config::{HostConfig, load_host_config, save_json};
 use farlink::host::{FileLogger, HostOptions, run_agent};
+use farlink::instance::HelperLock;
 use farlink::util::Args;
 
 const HELP: &str = "farlink-host — Farlink helper for remote computers
@@ -23,6 +24,11 @@ USAGE:
   farlink-host run [--demo] [--server URL --token TOKEN]
   farlink-host uninstall [--dry-run]
   farlink-host version";
+
+#[cfg(windows)]
+const STOP_HINT: &str = "sc stop FarlinkHost";
+#[cfg(not(windows))]
+const STOP_HINT: &str = "systemctl --user stop farlink-host";
 
 fn main() {
     let args = Args::parse(std::env::args().skip(1), &["server", "token", "user", "install-id"]);
@@ -41,6 +47,29 @@ fn real_main(args: &Args) -> Result<i32> {
     match args.command().unwrap_or("run") {
         "run" => {
             let (path, mut cfg) = load_host_config();
+            if std::env::var_os("FARLINK_LOG_STDERR").is_some() || args.has("verbose") {
+                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                    .init();
+            } else {
+                let _ = FileLogger::install(&path.with_file_name("host.log"));
+            }
+            // One helper per computer: a second copy would push this one off the
+            // relay (same computer id) and the computer would look offline.
+            let lock_path = farlink::instance::lock_path(&path);
+            let Some(_lock) = HelperLock::take(&lock_path)
+                .with_context(|| format!("cannot take {}", lock_path.display()))?
+            else {
+                let pid = HelperLock::holder(&lock_path)
+                    .map(|p| format!(" (process {p})"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "another Farlink helper is already running on this computer{pid}; this copy stops. \
+                     To run one by hand, stop the installed one first ({STOP_HINT})"
+                );
+                log::warn!("{msg}");
+                eprintln!("{msg}");
+                return Ok(0);
+            };
             if let (Some(s), Some(t)) = (args.get("server"), args.get("token")) {
                 cfg = HostConfig {
                     server_url: farlink::util::normalize_server_url(s),
@@ -48,12 +77,6 @@ fn real_main(args: &Args) -> Result<i32> {
                     ..Default::default()
                 };
                 save_json(&path, &cfg)?;
-            }
-            if std::env::var_os("FARLINK_LOG_STDERR").is_some() || args.has("verbose") {
-                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-                    .init();
-            } else {
-                let _ = FileLogger::install(&path.with_file_name("host.log"));
             }
             log::info!("Farlink helper {} starting", farlink::VERSION);
             let opts = HostOptions {

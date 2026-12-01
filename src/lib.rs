@@ -22,6 +22,7 @@ pub mod grants;
 pub mod guard;
 pub mod host;
 pub mod install;
+pub mod instance;
 pub mod install_log;
 pub mod keygrab;
 pub mod keys;

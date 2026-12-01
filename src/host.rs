@@ -1928,6 +1928,11 @@ pub mod service {
     //! the active console session with a SYSTEM token, so the helper can see
     //! the sign-in screen and UAC prompts, restarts it when the session
     //! changes, and sends Ctrl+Alt+Del on the helper's request.
+    //!
+    //! The helper runs in a job object that ends it together with the service
+    //! (`helper_job`): a helper left running by a killed or crashed service
+    //! would otherwise keep its old session, and the restarted service could
+    //! not start its own (`instance::HelperLock`).
 
     use crate::desktop::windows::{SAS_EVENT, send_sas, wide};
     use crate::install::WIN_SERVICE;
@@ -1945,6 +1950,11 @@ pub mod service {
     use windows_service::{define_windows_service, service_dispatcher};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows_sys::Win32::System::Threading::*;
 
@@ -2011,6 +2021,7 @@ pub mod service {
             }
         });
 
+        let job = helper_job();
         let mut child: Option<Child> = None;
         let mut exit_code = 0;
         loop {
@@ -2042,7 +2053,7 @@ pub mod service {
                 }
             }
             if child.is_none() && session != 0xFFFF_FFFF {
-                match spawn_in_session(session) {
+                match spawn_in_session(session, job) {
                     Ok(p) => {
                         child = Some(Child {
                             process: p,
@@ -2066,8 +2077,36 @@ pub mod service {
         Ok(())
     }
 
-    /// Start `farlink-host run` in `session` as SYSTEM on winsta0\default.
-    fn spawn_in_session(session: u32) -> anyhow::Result<HANDLE> {
+    /// A job whose processes end when its last handle closes, i.e. when the
+    /// service process ends in any way. Null when it can't be made (the helper
+    /// then runs without it, as before).
+    fn helper_job() -> HANDLE {
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                log::warn!("no job object for the helper ({})", GetLastError());
+                return null_mut();
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                log::warn!("helper job: SetInformationJobObject failed ({})", GetLastError());
+                CloseHandle(job);
+                return null_mut();
+            }
+            job
+        }
+    }
+
+    /// Start `farlink-host run` in `session` as SYSTEM on winsta0\default,
+    /// inside `job` (put there before it runs a single instruction).
+    fn spawn_in_session(session: u32, job: HANDLE) -> anyhow::Result<HANDLE> {
         unsafe {
             let mut token: HANDLE = null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token) == 0 {
@@ -2109,7 +2148,7 @@ pub mod service {
                 null(),
                 null(),
                 0,
-                CREATE_NO_WINDOW,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 null(),
                 null(),
                 &si,
@@ -2119,6 +2158,10 @@ pub mod service {
             if ok == 0 {
                 anyhow::bail!("CreateProcessAsUserW failed ({})", GetLastError());
             }
+            if !job.is_null() && AssignProcessToJobObject(job, pi.hProcess) == 0 {
+                log::warn!("helper not in its job ({})", GetLastError());
+            }
+            ResumeThread(pi.hThread);
             CloseHandle(pi.hThread);
             Ok(pi.hProcess)
         }

@@ -2976,7 +2976,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
             public: public.clone(),
         },
     ) {
-        drop(old); // an older connection of the same machine; it will notice and stop
+        drop(old); // an older connection of the same machine: its loop ends (rx gives None)
     }
     r.asleep.lock().unwrap().remove(&id);
     log::info!("'{name}' online ({version})");
@@ -3002,6 +3002,12 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
             force: false,
         });
     }
+    // Only the `agents` entry may keep the channel open: when a newer connection
+    // of the same machine replaces it, `rx` ends and this socket is closed, so
+    // that helper reconnects. Kept open, it went on answering pings while the
+    // relay had forgotten it, and showed as offline for good once the newer
+    // connection (a second copy of the helper) went away.
+    drop(tx);
     // A sleeping or unplugged computer leaves its connection open but silent:
     // only our own pings show that nobody is there any more.
     let ping_every = r.cfg.agent_ping.unwrap_or(Duration::from_secs(crate::proto::AGENT_PING_SECS));
@@ -3020,7 +3026,10 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                     let text = Message::Text(serde_json::to_string(&m).unwrap().into());
                     if !matches!(tokio::time::timeout(send_limit, sink.send(text)).await, Ok(Ok(()))) || stop { break; }
                 }
-                None => break,
+                None => {
+                    why = "replaced by a newer connection";
+                    break;
+                }
             },
             _ = ping.tick() => {
                 if heard.elapsed() >= silent_limit {

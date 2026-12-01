@@ -392,6 +392,112 @@ async fn offline_machine_and_bad_credentials_are_refused() {
     }
 }
 
+/// Two copies of a helper with the same credentials (a second one started by
+/// hand): the newer connection takes over and the older one is closed, so it
+/// reconnects. It used to stay open but forgotten, and when the newer copy
+/// stopped the computer showed as offline although a helper was still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_helper_connection_is_closed() {
+    let s = start_server().await;
+    let (mut first, id, secret) = fake_host(&s).await;
+    let (mut second, _) = connect_async(s.ws("/ws/agent")).await.unwrap();
+    send(
+        &mut second,
+        &AgentMsg::Register {
+            enroll_token: None,
+            machine_id: Some(id.clone()),
+            secret: Some(secret.clone()),
+            hostname: "SRV2016".into(),
+            os: "Windows Server 2016".into(),
+            version: farlink::VERSION.into(),
+            target: "x86_64-pc-windows-gnu".into(),
+            monitors: farlink::desktop::TestPattern::dual().monitors,
+            install_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(next_json::<AgentMsg>(&mut second).await, AgentMsg::Registered { .. }));
+    // The first connection ends (a close or end of stream), it is not left hanging.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match first.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the replaced connection stayed open");
+    // The newer one is the computer now.
+    assert!(s.overview().await.machines.iter().any(|m| m.machine.id == id && m.online));
+}
+
+/// The real `farlink-host run`, started twice with the same settings: the
+/// second copy stops at once (it would push the first off the relay with the
+/// same computer id) and the computer stays online through the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_helper_on_the_same_computer_stops() {
+    let s = start_server().await;
+    let dir = std::env::temp_dir().join(format!("farlink-two-helpers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("host.json");
+    let helper = |extra: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_farlink-host"));
+        c.args(["run", "--demo", "--no-update"]).args(extra)
+            .env("FARLINK_HOST_CONFIG", &cfg)
+            .env("FARLINK_LOG_STDERR", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    let token = s.relay.enroll_token();
+    let mut first = helper(&["--server", &s.url, "--token", &token]).spawn().unwrap();
+    let online = |o: &Overview| o.machines.iter().filter(|m| m.online).count();
+    let mut waited = 0;
+    while online(&s.overview().await) == 0 {
+        assert!(waited < 150, "the first helper never came online");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
+    }
+    let saved = std::fs::read_to_string(&cfg).unwrap();
+
+    // The second copy, even with an install token, stops without touching the settings.
+    let mut second = helper(&["--server", &s.url, "--token", &token]).spawn().unwrap();
+    let mut waited = 0;
+    while second.try_wait().unwrap().is_none() {
+        if waited == 100 {
+            let _ = second.kill();
+            let _ = first.kill();
+            panic!("the second helper kept running");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
+    }
+    let out = second.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("already running"), "{err}");
+    assert!(err.contains(&format!("process {}", first.id())), "names the running one: {err}");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), saved, "settings left alone");
+
+    // Still one computer, still online through the first helper.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let o = s.overview().await;
+    assert_eq!(o.machines.len(), 1);
+    assert_eq!(online(&o), 1);
+    assert!(first.try_wait().unwrap().is_none(), "the first helper keeps running");
+
+    // Once it is gone, a new copy may run.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let mut third = helper(&[]).spawn().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(third.try_wait().unwrap().is_none(), "the lock was left behind by a killed helper");
+    third.kill().unwrap();
+    third.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn published_updates_are_offered_and_verified() {
     let s = start_server().await;
