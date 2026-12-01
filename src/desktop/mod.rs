@@ -127,6 +127,12 @@ impl PointerImage {
 pub fn open_desktop() -> Result<Box<dyn Desktop>> {
     #[cfg(target_os = "linux")]
     {
+        if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+            anyhow::bail!(
+                "no desktop is running on this computer (nobody is signed in to an X11 desktop, \
+                 a text console is shown, or the sign-in screen uses Wayland)"
+            );
+        }
         Ok(Box::new(x11::X11Desktop::open()?))
     }
     #[cfg(windows)]

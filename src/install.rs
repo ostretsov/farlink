@@ -34,6 +34,14 @@ pub enum Step {
         args: Vec<String>,
         ignore_failure: bool,
     },
+    /// Set `key=value` in `[section]` of an INI-style file that exists
+    /// (nothing happens when the file is not there).
+    SetIni {
+        path: PathBuf,
+        section: String,
+        key: String,
+        value: String,
+    },
     Note(String),
 }
 
@@ -72,6 +80,9 @@ impl Step {
                     args.join(" "),
                     if *ignore_failure { "  (may fail)" } else { "" }
                 )
+            }
+            Step::SetIni { path, section, key, value } => {
+                format!("set {key}={value} in [{section}] of {}", path.display())
             }
             Step::Note(n) => format!("note: {n}"),
         }
@@ -284,80 +295,173 @@ pub fn host_windows_uninstall_plan(program_files: &Path, program_data: &Path) ->
 // ------------------------------------------------------------------ Linux host
 
 pub const LINUX_HOST_DIR: &str = "/opt/farlink";
+/// Where the helper's user service was installed before the system service
+/// (removed when a computer is moved over).
 pub const LINUX_USER_UNIT: &str = "/etc/systemd/user/farlink-host.service";
+/// The helper's system service (root): `linux_service`.
+pub const LINUX_SYSTEM_UNIT: &str = "/etc/systemd/system/farlink-host.service";
+/// GDM's settings: `WaylandEnable=false` makes its sign-in screen X11.
+pub const GDM_CONF: &str = "/etc/gdm3/custom.conf";
 
-pub fn linux_user_unit() -> String {
+pub fn linux_system_unit() -> String {
     format!(
-        "[Unit]\nDescription=Farlink remote desktop host\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n\
-         [Service]\nExecStart={LINUX_HOST_DIR}/farlink-host run\nRestart=always\nRestartSec=3\n\n\
-         [Install]\nWantedBy=graphical-session.target\n"
+        "[Unit]\nDescription=Farlink remote desktop host\n\
+         After=network-online.target systemd-logind.service display-manager.service\nWants=network-online.target\n\n\
+         [Service]\nEnvironment=FARLINK_HOST_CONFIG={}\nExecStart={LINUX_HOST_DIR}/farlink-host service\n\
+         Restart=always\nRestartSec=2\n\n\
+         [Install]\nWantedBy=multi-user.target\n",
+        crate::config::LINUX_HOST_CONFIG
     )
 }
 
-/// Install the host on Ubuntu (X11 session), run with sudo. The helper runs in
-/// the desktop session of `user`; the program folder belongs to that user so
-/// background updates need no password.
-pub fn host_linux_plan(
+/// The desktop user of a helper installed before the system service.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OldLinuxUser {
+    pub name: String,
+    pub uid: u32,
+    pub home: PathBuf,
+}
+
+/// What the Linux installer needs to know about this computer.
+#[derive(Debug, Clone, Default)]
+pub struct LinuxHost {
+    /// Settings found on this computer (an earlier install: system service,
+    /// user service, its seed): an enrolled one for the same server keeps
+    /// the computer's identity, so it doesn't come back as a new computer.
+    pub previous: Vec<crate::config::HostConfig>,
+    /// The user whose desktop ran the helper before (to stop and remove it).
+    pub old_user: Option<OldLinuxUser>,
+    /// GDM is installed: its sign-in screen is switched to X11.
+    pub gdm: bool,
+}
+
+/// The settings to write: a fresh enrolment, or the identity this computer
+/// already has with `server`.
+pub fn linux_host_config(
     server: &str,
     token: &str,
     install_id: Option<&str>,
-    user: &str,
-    uid: u32,
-) -> Vec<Step> {
+    previous: &[crate::config::HostConfig],
+) -> crate::config::HostConfig {
+    let server = server.trim_end_matches('/');
+    let mut cfg = crate::config::HostConfig {
+        server_url: server.to_string(),
+        enroll_token: Some(token.to_string()),
+        machine_id: None,
+        secret: None,
+        install_id: install_id.map(str::to_string),
+    };
+    if let Some(old) = previous
+        .iter()
+        .find(|p| p.is_enrolled() && p.server_url.trim_end_matches('/') == server)
+    {
+        cfg.machine_id = old.machine_id.clone();
+        cfg.secret = old.secret.clone();
+    }
+    cfg
+}
+
+/// Install the host on Linux (X11), run as root. The helper runs as a
+/// system service that follows the active graphical session, sign-in screen
+/// included (`linux_service`); a helper installed before as the desktop
+/// user's service is stopped and removed, keeping the computer's identity.
+pub fn host_linux_plan(server: &str, token: &str, install_id: Option<&str>, here: &LinuxHost) -> Vec<Step> {
     let exe = PathBuf::from(LINUX_HOST_DIR).join("farlink-host");
-    let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
-    let bus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus");
-    vec![
+    let cfg = linux_host_config(server, token, install_id, &here.previous);
+    let keeps = cfg.is_enrolled();
+    let mut steps = vec![
         Step::Mkdir(LINUX_HOST_DIR.into()),
         Step::CopySelf(exe),
-        Step::run("chown", &["-R", &format!("{user}:{user}"), LINUX_HOST_DIR]),
-        Step::Mkdir("/etc/farlink".into()),
+        // Root's only: the root service runs what is in it.
+        Step::run("chown", &["-R", "root:root", LINUX_HOST_DIR]),
+        Step::run("chmod", &["755", LINUX_HOST_DIR]),
+        Step::Mkdir(LINUX_HOST_DATA.into()),
+        Step::run("chmod", &["700", LINUX_HOST_DATA]),
         Step::WriteFile {
-            path: crate::config::LINUX_HOST_SEED.into(),
-            contents: host_json(server, token, install_id),
-            mode: Some(0o644),
+            path: crate::config::LINUX_HOST_CONFIG.into(),
+            contents: serde_json::to_string_pretty(&cfg).unwrap(),
+            mode: Some(0o600),
         },
-        Step::WriteFile {
-            path: LINUX_USER_UNIT.into(),
-            contents: linux_user_unit(),
-            mode: Some(0o644),
-        },
-        Step::run("systemctl", &["--global", "enable", "farlink-host.service"]),
-        Step::try_run(
-            "runuser",
-            &[
-                "-u",
-                user,
-                "--",
-                "env",
-                &runtime,
-                &bus,
-                "systemctl",
-                "--user",
-                "daemon-reload",
-            ],
-        ),
-        Step::try_run(
-            "runuser",
-            &[
-                "-u",
-                user,
-                "--",
-                "env",
-                &runtime,
-                &bus,
-                "systemctl",
-                "--user",
-                "restart",
-                "farlink-host.service",
-            ],
-        ),
+        // The old seed was readable by everyone.
+        Step::try_run("rm", &["-rf", "/etc/farlink"]),
+    ];
+    // The helper as the desktop user's service (before the system service).
+    steps.push(Step::try_run("systemctl", &["--global", "disable", "farlink-host.service"]));
+    if let Some(u) = &here.old_user {
+        let runtime = format!("XDG_RUNTIME_DIR=/run/user/{}", u.uid);
+        let bus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{}/bus", u.uid);
+        let user_ctl = |what: &[&str]| {
+            let mut a = vec!["-u", &u.name, "--", "env", &runtime, &bus, "systemctl", "--user"];
+            a.extend_from_slice(what);
+            Step::try_run("runuser", &a)
+        };
+        steps.push(user_ctl(&["stop", "farlink-host.service"]));
+        steps.push(Step::try_run("pkill", &["-u", &u.name, "-x", "farlink-host"]));
+        steps.push(Step::try_run("rm", &["-f", LINUX_USER_UNIT]));
+        steps.push(user_ctl(&["daemon-reload"]));
+        let old_cfg = u.home.join(".config/farlink/host.json").display().to_string();
+        steps.push(Step::try_run("rm", &["-f", &old_cfg]));
+    } else {
+        steps.push(Step::try_run("rm", &["-f", LINUX_USER_UNIT]));
+    }
+    if here.gdm {
+        steps.push(Step::SetIni {
+            path: GDM_CONF.into(),
+            section: "daemon".into(),
+            key: "WaylandEnable".into(),
+            value: "false".into(),
+        });
+    }
+    steps.extend([
+        Step::WriteFile { path: LINUX_SYSTEM_UNIT.into(), contents: linux_system_unit(), mode: Some(0o644) },
+        Step::run("systemctl", &["daemon-reload"]),
+        Step::run("systemctl", &["enable", "farlink-host.service"]),
+        Step::run("systemctl", &["restart", "farlink-host.service"]),
+        Step::Note(if keeps {
+            "Installed. This computer keeps its place in Farlink (same computer, same name).".into()
+        } else {
+            "Installed. The computer appears in Farlink in a few seconds.".into()
+        }),
         Step::Note(
-            "Installed. The helper runs whenever this user is signed in to the desktop (X11)."
+            "The helper now runs all the time as a system service: the sign-in screen, the lock screen \
+             and whoever is signed in to the X11 desktop can be seen and used."
                 .into(),
         ),
-        Step::Note("For unattended access turn on automatic login in Settings > Users.".into()),
+    ]);
+    if here.gdm {
+        steps.push(Step::Note(
+            "The sign-in screen switches to X11 (WaylandEnable=false) after the next restart of this computer."
+                .into(),
+        ));
+    }
+    steps
+}
+
+/// Remove the Linux helper (system service, and the user service of older installs).
+pub fn host_linux_uninstall_plan() -> Vec<Step> {
+    vec![
+        Step::try_run("systemctl", &["disable", "--now", "farlink-host.service"]),
+        Step::try_run("rm", &["-f", LINUX_SYSTEM_UNIT]),
+        Step::try_run("systemctl", &["daemon-reload"]),
+        Step::try_run("systemctl", &["--global", "disable", "farlink-host.service"]),
+        Step::try_run("rm", &["-f", LINUX_USER_UNIT]),
+        Step::try_run("pkill", &["-x", "farlink-host"]),
+        Step::try_run("rm", &["-rf", LINUX_HOST_DIR, LINUX_HOST_DATA, "/etc/farlink"]),
+        Step::Note(format!(
+            "Removed. {GDM_CONF} keeps WaylandEnable=false if the installer set it (remove that line for Wayland)."
+        )),
     ]
+}
+
+/// Settings folder of the Linux helper (root only).
+pub const LINUX_HOST_DATA: &str = "/var/lib/farlink";
+
+/// The `/etc/passwd` line of `user`: uid and home folder.
+pub fn passwd_entry(user: &str, passwd: &str) -> Option<(u32, PathBuf)> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 6 && f[0] == user).then(|| Some((f[2].parse().ok()?, PathBuf::from(f[5]))))?
+    })
 }
 
 // ------------------------------------------------------------------ server
@@ -666,6 +770,15 @@ fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Res
                     Err(e) => bail!("`{}` could not start: {e}", step.describe()),
                 }
             }
+            Step::SetIni { path, section, key, value } => {
+                if let Ok(current) = std::fs::read_to_string(path) {
+                    if let Some(updated) = with_ini_value(&current, section, key, value) {
+                        std::fs::write(path, updated).with_context(|| format!("writing {}", path.display()))?;
+                    }
+                } else {
+                    say(&format!("    ({} is not there, not needed)", path.display()));
+                }
+            }
             Step::Note(n) => say(&format!("    {n}")),
         }
     }
@@ -752,6 +865,63 @@ pub fn install_log_header(args: &[String], dry_run: bool) -> String {
         s.push_str("Dry run: nothing is changed.\n");
     }
     s
+}
+
+/// The INI text with `key=value` in `[section]` (a commented-out or other
+/// value of `key` there replaced, the section added when missing), or
+/// `None` when it is already so.
+pub fn with_ini_value(current: &str, section: &str, key: &str, value: &str) -> Option<String> {
+    let wanted = format!("{key}={value}");
+    let header = format!("[{section}]");
+    let lines: Vec<&str> = current.lines().collect();
+    let key_of = |l: &str| -> Option<String> {
+        let t = l.trim().trim_start_matches(['#', ';']).trim();
+        Some(t.split_once('=')?.0.trim().to_string())
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut found_section = false;
+    let mut done = false;
+    for l in &lines {
+        let t = l.trim();
+        if t.starts_with('[') {
+            if in_section && !done {
+                out.push(wanted.clone());
+                done = true;
+            }
+            in_section = t == header;
+            found_section |= in_section;
+            out.push(l.to_string());
+            continue;
+        }
+        if in_section && done && key_of(l).as_deref() == Some(key) && !t.starts_with(['#', ';']) {
+            continue; // a later value would win over ours
+        }
+        if in_section && !done && key_of(l).as_deref() == Some(key) {
+            let active = !t.starts_with(['#', ';']);
+            if active && t.replace(' ', "") == wanted {
+                return None;
+            }
+            out.push(wanted.clone());
+            done = true;
+            continue;
+        }
+        out.push(l.to_string());
+    }
+    if !done {
+        if found_section {
+            out.push(wanted);
+        } else {
+            if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.push(header);
+            out.push(wanted);
+        }
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    Some(text)
 }
 
 /// The text with `line` added, or `None` if it's already present.
@@ -883,18 +1053,123 @@ mod tests {
         assert!(cmds.iter().any(|c| c.contains("delete rule")));
     }
 
+    fn old_user() -> OldLinuxUser {
+        OldLinuxUser { name: "ana".into(), uid: 1000, home: "/home/ana".into() }
+    }
+
+    fn written_host_config(steps: &[Step]) -> crate::config::HostConfig {
+        let json = steps
+            .iter()
+            .find_map(|s| match s {
+                Step::WriteFile { path, contents, .. } if path.ends_with("host.json") => Some(contents.clone()),
+                _ => None,
+            })
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
     #[test]
-    fn linux_plan_uses_user_session_service() {
-        let steps = host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), "ana", 1000);
+    fn linux_plan_installs_a_root_system_service() {
+        let here = LinuxHost { gdm: true, ..Default::default() };
+        let steps = host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), &here);
         let cmds = runs(&steps);
-        assert!(
-            cmds.contains(&"chown -R ana:ana /opt/farlink".to_string()),
-            "user can self-update"
-        );
-        assert!(cmds.contains(&"systemctl --global enable farlink-host.service".to_string()));
-        assert!(cmds.iter().any(|c| c.contains("/run/user/1000") && c.contains("restart farlink-host.service")));
-        assert!(linux_user_unit().contains("ExecStart=/opt/farlink/farlink-host run"));
-        assert!(linux_user_unit().contains("Restart=always"));
+        assert!(cmds.contains(&"chown -R root:root /opt/farlink".to_string()), "nobody else may change the program");
+        assert!(cmds.contains(&"systemctl enable farlink-host.service".to_string()));
+        assert!(cmds.contains(&"systemctl restart farlink-host.service".to_string()));
+        assert!(steps.iter().any(|s| matches!(s, Step::WriteFile { path, mode: Some(0o600), .. }
+            if path == Path::new("/var/lib/farlink/host.json"))));
+        assert!(steps.iter().any(|s| matches!(s, Step::SetIni { path, key, value, .. }
+            if path == Path::new(GDM_CONF) && key == "WaylandEnable" && value == "false")));
+        let unit = linux_system_unit();
+        assert!(unit.contains("ExecStart=/opt/farlink/farlink-host service"));
+        assert!(unit.contains("Environment=FARLINK_HOST_CONFIG=/var/lib/farlink/host.json"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("WantedBy=multi-user.target"), "runs without anyone signed in");
+        // The unit is written before it is enabled and started.
+        let pos = |f: &dyn Fn(&Step) -> bool| steps.iter().position(f).unwrap();
+        let unit_at = pos(&|s| matches!(s, Step::WriteFile { path, .. } if path == Path::new(LINUX_SYSTEM_UNIT)));
+        let start_at = pos(&|s| s.describe().contains("restart farlink-host.service"));
+        assert!(unit_at < start_at);
+        // No GDM: nothing to switch.
+        let steps = host_linux_plan("https://rd.example.com", "tok", None, &LinuxHost::default());
+        assert!(!steps.iter().any(|s| matches!(s, Step::SetIni { .. })));
+    }
+
+    #[test]
+    fn linux_plan_moves_the_old_user_service_over_keeping_the_computer() {
+        let enrolled = crate::config::HostConfig {
+            server_url: "https://rd.example.com/".into(),
+            enroll_token: None,
+            machine_id: Some("m-1".into()),
+            secret: Some("s-1".into()),
+            install_id: None,
+        };
+        let here = LinuxHost { previous: vec![enrolled.clone()], old_user: Some(old_user()), gdm: false };
+        let steps = host_linux_plan("https://rd.example.com", "tok", Some("inst-2"), &here);
+        let cmds = runs(&steps);
+        let stop = cmds.iter().position(|c| c.contains("/run/user/1000") && c.ends_with("stop farlink-host.service")).unwrap();
+        let kill = cmds.iter().position(|c| c == "pkill -u ana -x farlink-host").unwrap();
+        let start = cmds.iter().position(|c| c == "systemctl restart farlink-host.service").unwrap();
+        assert!(stop < kill && kill < start, "the old helper is gone before the new one starts");
+        assert!(cmds.contains(&"systemctl --global disable farlink-host.service".to_string()));
+        assert!(cmds.contains(&format!("rm -f {LINUX_USER_UNIT}")));
+        assert!(cmds.contains(&"rm -f /home/ana/.config/farlink/host.json".to_string()));
+        let cfg = written_host_config(&steps);
+        assert_eq!(cfg.machine_id.as_deref(), Some("m-1"));
+        assert_eq!(cfg.secret.as_deref(), Some("s-1"));
+        // Another server: a new computer there.
+        let cfg = linux_host_config("https://other.example.com", "tok", None, &[enrolled.clone()]);
+        assert!(!cfg.is_enrolled());
+        assert_eq!(cfg.enroll_token.as_deref(), Some("tok"));
+        // Not enrolled yet: nothing to keep.
+        let fresh = crate::config::HostConfig { machine_id: None, ..enrolled };
+        assert!(!linux_host_config("https://rd.example.com", "tok", None, &[fresh]).is_enrolled());
+    }
+
+    #[test]
+    fn linux_uninstall_removes_both_kinds_of_service() {
+        let cmds = runs(&host_linux_uninstall_plan());
+        assert!(cmds.contains(&"systemctl disable --now farlink-host.service".to_string()));
+        assert!(cmds.contains(&"systemctl --global disable farlink-host.service".to_string()));
+        assert!(cmds.iter().any(|c| c.starts_with("rm -rf /opt/farlink /var/lib/farlink")));
+    }
+
+    #[test]
+    fn ini_values_are_set_in_their_section() {
+        let gdm = "# GDM configuration storage\n\n[daemon]\n# Uncomment the line below to force the login screen to use Xorg\n#WaylandEnable=false\n\n# Enabling automatic login\nAutomaticLoginEnable = true\nAutomaticLogin = velox\n\n[security]\n\n[debug]\n#Enable=true\n";
+        let out = with_ini_value(gdm, "daemon", "WaylandEnable", "false").unwrap();
+        assert!(out.contains("[daemon]\n# Uncomment the line below to force the login screen to use Xorg\nWaylandEnable=false\n"));
+        assert!(out.contains("AutomaticLogin = velox"));
+        assert_eq!(with_ini_value(&out, "daemon", "WaylandEnable", "false"), None, "already set");
+        // Another value of it, a later duplicate, a missing key, a missing section.
+        let out = with_ini_value("[daemon]\nWaylandEnable=true\n", "daemon", "WaylandEnable", "false").unwrap();
+        assert_eq!(out, "[daemon]\nWaylandEnable=false\n");
+        let out = with_ini_value("[daemon]\n#WaylandEnable=false\nWaylandEnable=true\n[x]\n", "daemon", "WaylandEnable", "false").unwrap();
+        assert_eq!(out, "[daemon]\nWaylandEnable=false\n[x]\n");
+        let out = with_ini_value("[daemon]\nA=1\n[security]\n", "daemon", "WaylandEnable", "false").unwrap();
+        assert_eq!(out, "[daemon]\nA=1\nWaylandEnable=false\n[security]\n");
+        let out = with_ini_value("[security]\n", "daemon", "WaylandEnable", "false").unwrap();
+        assert_eq!(out, "[security]\n\n[daemon]\nWaylandEnable=false\n");
+        // Another section's key of the same name is left alone.
+        let out = with_ini_value("[debug]\nWaylandEnable=true\n[daemon]\n", "daemon", "WaylandEnable", "false").unwrap();
+        assert_eq!(out, "[debug]\nWaylandEnable=true\n[daemon]\nWaylandEnable=false\n");
+    }
+
+    #[test]
+    fn set_ini_step_changes_only_existing_files() {
+        let dir = crate::util::unique_temp_dir("farlink-ini");
+        let conf = dir.join("custom.conf");
+        std::fs::write(&conf, "[daemon]\n#WaylandEnable=false\n").unwrap();
+        let step = |path: &Path| Step::SetIni {
+            path: path.into(),
+            section: "daemon".into(),
+            key: "WaylandEnable".into(),
+            value: "false".into(),
+        };
+        execute(&[step(&conf), step(&dir.join("missing.conf"))], false).unwrap();
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "[daemon]\nWaylandEnable=false\n");
+        assert!(!dir.join("missing.conf").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn written_config(steps: &[Step]) -> crate::config::ServerConfig {
@@ -1086,7 +1361,7 @@ mod tests {
     #[test]
     fn host_config_written_by_the_installer_carries_the_install_id() {
         for steps in [
-            host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), "ana", 1000),
+            host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), &LinuxHost::default()),
             host_windows_plan(
                 "https://rd.example.com",
                 "tok",
@@ -1116,5 +1391,7 @@ mod tests {
         assert_eq!(uid_of("ana", passwd), Some(1000));
         assert_eq!(uid_of("root", passwd), Some(0));
         assert_eq!(uid_of("bob", passwd), None);
+        assert_eq!(passwd_entry("ana", passwd), Some((1000, PathBuf::from("/home/ana"))));
+        assert_eq!(passwd_entry("bob", passwd), None);
     }
 }

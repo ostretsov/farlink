@@ -55,7 +55,9 @@ fn json(m: &SessionMsg) -> Message {
 /// Where a new shell starts: the home folder (Windows SYSTEM service: the
 /// system drive instead of the service profile).
 pub fn start_folder() -> PathBuf {
-    let home = dirs::home_dir().filter(|h| h.is_dir());
+    // Linux system service: the signed-in person's home, not root's.
+    let session_home = std::env::var_os("FARLINK_SESSION_HOME").map(PathBuf::from);
+    let home = session_home.or_else(dirs::home_dir).filter(|h| h.is_dir());
     if cfg!(windows) {
         let system = home
             .as_ref()

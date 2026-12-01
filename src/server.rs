@@ -1263,7 +1263,8 @@ async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Res
 pub fn linux_script(server: &str, token: &str) -> String {
     format!(
         r#"#!/bin/sh
-# Farlink helper installer for Ubuntu (X11 desktop).
+# Farlink helper installer for Ubuntu (X11 desktop): a root system service that
+# follows the sign-in screen and whoever is signed in.
 # What it shows is also sent to the server as this computer's installation log
 # (the sudo password is typed straight to sudo and never part of it).
 SERVER='{server}'

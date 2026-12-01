@@ -72,10 +72,16 @@ impl HostConfig {
 
 /// Where the host keeps its settings.
 /// Windows: `%ProgramData%\Farlink\host.json` (only SYSTEM/Administrators).
-/// Linux: `~/.config/farlink/host.json`, seeded from `/etc/farlink/host.json`.
+/// Linux: [`LINUX_HOST_CONFIG`] (system service, root only; the unit sets
+/// `FARLINK_HOST_CONFIG` too); installs from before it:
+/// `~/.config/farlink/host.json`, seeded from `/etc/farlink/host.json`.
 pub fn host_config_path() -> PathBuf {
     if let Ok(p) = std::env::var("FARLINK_HOST_CONFIG") {
         return PathBuf::from(p);
+    }
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::geteuid() } == 0 && Path::new(LINUX_HOST_CONFIG).exists() {
+        return PathBuf::from(LINUX_HOST_CONFIG);
     }
     if cfg!(windows) {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
@@ -88,7 +94,10 @@ pub fn host_config_path() -> PathBuf {
     }
 }
 
-/// System-wide seed written by the Linux installer.
+/// Settings of the Linux helper's system service (`linux_service`).
+pub const LINUX_HOST_CONFIG: &str = "/var/lib/farlink/host.json";
+
+/// System-wide seed written by the Linux installer before the system service.
 pub const LINUX_HOST_SEED: &str = "/etc/farlink/host.json";
 
 /// Load the host settings, falling back to the installer's seed file.

@@ -119,6 +119,47 @@ pub fn listing(req: u32, path: &str) -> SessionMsg {
 }
 
 /// A plain file name (no folders, no `..`).
+/// The Linux helper runs as root (`linux_service`): a file or folder it makes
+/// gets the owner of the folder it is in, so an upload to someone's home is
+/// theirs and one to `/etc` stays root's. Does nothing unless run as root.
+pub fn own_like_parent(path: &Path) {
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0
+        && let Some(parent) = path.parent()
+        && let Err(e) = own_like(path, parent)
+    {
+        log::warn!("cannot give {} its folder's owner: {e}", path.display());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Give `path` the owner and group of `like`.
+#[cfg(unix)]
+pub fn own_like(path: &Path, like: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(like)?;
+    std::os::unix::fs::lchown(path, Some(m.uid()), Some(m.gid()))
+}
+
+/// `create_dir_all`, each new folder owned like its parent (`own_like_parent`).
+pub fn make_dirs(path: &Path) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut p = path;
+    while !p.exists() {
+        missing.push(p.to_path_buf());
+        match p.parent() {
+            Some(parent) => p = parent,
+            None => break,
+        }
+    }
+    std::fs::create_dir_all(path)?;
+    for dir in missing.iter().rev() {
+        own_like_parent(dir);
+    }
+    Ok(())
+}
+
 pub fn safe_name(name: &str) -> Option<String> {
     let n = name.trim();
     let bad = n.is_empty()
@@ -180,7 +221,7 @@ impl FileService {
                 let _ = out.send(json(&reply)).await;
             }
             SessionMsg::FsMkdir { req, path } => {
-                let error = std::fs::create_dir_all(&path).err().map(|e| e.to_string());
+                let error = make_dirs(Path::new(&path)).err().map(|e| e.to_string());
                 let _ = out
                     .send(json(&SessionMsg::FsDone { req, path, error }))
                     .await;
@@ -228,6 +269,7 @@ impl FileService {
         }
         let path = unique_path(dir, &name);
         let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        own_like_parent(&path);
         self.uploads.insert(
             req,
             Upload {
@@ -340,6 +382,23 @@ pub async fn send_file(req: u32, path: PathBuf, out: mpsc::Sender<Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_folders_are_made_and_owned_like_their_parent() {
+        let dir = crate::util::unique_temp_dir("farlink-mkdirs");
+        let deep = dir.join("a").join("b").join("c");
+        make_dirs(&deep).unwrap();
+        assert!(deep.is_dir());
+        make_dirs(&deep).unwrap(); // already there: fine
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            own_like(&deep, &dir).unwrap();
+            let (a, b) = (std::fs::metadata(&deep).unwrap(), std::fs::metadata(&dir).unwrap());
+            assert_eq!((a.uid(), a.gid()), (b.uid(), b.gid()));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn names_and_unique_paths() {

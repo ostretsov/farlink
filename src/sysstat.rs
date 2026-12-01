@@ -541,9 +541,14 @@ fn real_mounts(mounts: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The user running the helper (on Linux it runs in the signed-in user's session).
+/// The signed-in user: the one the system service says (`linux_service`,
+/// `FARLINK_SESSION_USER`, empty on the sign-in screen), else the user
+/// running the helper (installed before the service, or run by hand).
 #[cfg(not(windows))]
 fn signed_in_user() -> Option<String> {
+    if let Ok(u) = std::env::var("FARLINK_SESSION_USER") {
+        return (!u.is_empty()).then_some(u);
+    }
     let pw = unsafe { libc::getpwuid(libc::geteuid()) };
     if !pw.is_null() {
         let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned();

@@ -114,9 +114,42 @@ Open `https://remote.example.com`, sign in, copy the **Add a computer** link and
 
 * **Windows**: click *Download installer*, open it, allow changes. It installs a background service
   (works at the sign-in screen, lock screen and UAC prompts), adds firewall rules and starts it.
-* **Ubuntu (X11)**: paste the one-line command into a Terminal.
+* **Ubuntu (X11)**: paste the one-line command into a Terminal (it asks for your password: the helper
+  is installed as a system service). It runs all the time, follows whoever is at the screen — the
+  sign-in screen, the lock screen, a signed-in desktop — and stays online without a screen otherwise
+  (text console), so the shell, files, wake-up and updates still work.
 
 The computer appears in your list within seconds. It updates itself in the background.
+
+### Linux: the sign-in screen
+
+Since 0.1.43 the Linux helper is a root system service (`farlink-host.service` in `/etc/systemd/system`)
+instead of a service of the desktop user. Nobody needs to be signed in any more, and automatic login is no
+longer needed: after a restart or a Wake-on-LAN wake you get the sign-in screen and can sign in remotely.
+
+* **Only X11 can be shown.** GDM's sign-in screen uses Wayland by default; the installer sets
+  `WaylandEnable=false` in `/etc/gdm3/custom.conf`, which counts **from the next restart** (it also makes
+  desktops X11, which Farlink needs anyway). LightDM and SDDM already use X11.
+* Settings: `/var/lib/farlink/host.json` (root only). Logs: `/var/lib/farlink/service.log` (which session
+  it follows) and `host.log`. `sudo systemctl status farlink-host` shows it.
+* The helper runs as root, like the SYSTEM service on Windows: the shell runs as root (it starts in the
+  signed-in person's home), and uploaded files get the owner of the folder they land in.
+
+**Moving a computer installed before 0.1.43.** Self-update can't do it (the old helper runs as the desktop
+user and can't become root), so run the install command once more, as a user who may use `sudo`:
+
+1. Copy the **Add a computer** command from the web admin (any install link of this server works).
+2. On the computer, in a Terminal, over SSH, or in Farlink's own **Shell** window:
+   `curl -fsSL https://remote.example.com/install/TOKEN/linux.sh | sh` and type the password when asked.
+   In Farlink's **Shell** window sudo can't show its password prompt, so download first and let sudo read
+   the password from the input: run `curl -fsSL https://remote.example.com/install/TOKEN/linux.sh -o /tmp/fl.sh`,
+   then `sudo -S sh /tmp/fl.sh` and type the password while it runs (typed input isn't put in the audit log;
+   never put the password into the command itself, commands are). From Farlink's shell the installer goes on
+   in the background and the connection drops for ~10 s.
+3. The computer keeps its place in your list (same id, name, notes, tags); the old user service is
+   stopped and removed.
+4. On GDM computers, restart once so the sign-in screen is X11. After that automatic login can be
+   switched off if you like.
 
 ## 3. Use it
 

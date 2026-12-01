@@ -27,6 +27,7 @@ pub mod install_log;
 pub mod keygrab;
 pub mod keys;
 pub mod layout;
+pub mod linux_service;
 pub mod locate;
 pub mod mcp;
 pub mod net;
