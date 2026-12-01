@@ -7,7 +7,9 @@
 //! (a Windows notification) without sound, from a tray icon that is there only
 //! while the notice is ([`NOTICE_FOR`]). Other systems only log it for now
 //! ([`show`]). [`Notices`] keeps the same viewer from being announced again
-//! and again (the AI assistant, for one, reconnects after every idle pause).
+//! and again, and never announces the administrator's AI assistant
+//! (`farlink mcp`): it does checks and background commands, often without
+//! touching the screen, and shouldn't distract the person.
 
 use crate::proto::ConnectedBy;
 use std::collections::HashMap;
@@ -73,7 +75,8 @@ pub fn shorten(text: &str, max: usize) -> String {
     out
 }
 
-/// Which sessions get a notice: each viewer once per [`REPEAT_AFTER`].
+/// Which sessions get a notice: each viewer once per [`REPEAT_AFTER`], the
+/// AI assistant never.
 #[derive(Default)]
 pub struct Notices {
     last: HashMap<(ConnectedBy, bool), Instant>,
@@ -81,8 +84,12 @@ pub struct Notices {
 
 impl Notices {
     /// A session opened at `now`: the notice to show, or `None` when the same
-    /// viewer was announced a moment ago.
+    /// viewer was announced a moment ago or it is the AI assistant.
     pub fn opened(&mut self, by: &ConnectedBy, view_only: bool, now: Instant) -> Option<Notice> {
+        if matches!(by, ConnectedBy::Admin { assistant: true }) {
+            log::info!("no notice: the administrator's AI assistant connected");
+            return None;
+        }
         self.last.retain(|_, at| now.saturating_duration_since(*at) < REPEAT_AFTER);
         let key = (by.clone(), view_only);
         if self.last.contains_key(&key) {
@@ -312,10 +319,20 @@ mod tests {
         let t = Instant::now();
         assert!(n.opened(&admin(), true, t).is_some());
         assert!(n.opened(&admin(), false, t).is_some(), "now with mouse and keyboard");
-        assert!(n.opened(&ConnectedBy::Admin { assistant: true }, false, t).is_some(), "the assistant");
         assert!(n.opened(&ConnectedBy::Link { label: "x".into() }, false, t).is_some());
         assert!(n.opened(&ConnectedBy::Link { label: "y".into() }, false, t).is_some(), "another link");
         assert!(n.opened(&ConnectedBy::Link { label: "y".into() }, false, t).is_none());
+    }
+
+    #[test]
+    fn the_ai_assistant_is_never_announced() {
+        let mut n = Notices::default();
+        let t = Instant::now();
+        let assistant = ConnectedBy::Admin { assistant: true };
+        assert!(n.opened(&assistant, false, t).is_none());
+        assert!(n.opened(&assistant, true, t).is_none());
+        assert!(n.opened(&assistant, false, t + REPEAT_AFTER * 2).is_none());
+        assert!(n.opened(&admin(), false, t).is_some(), "the administrator themselves still is");
     }
 
     #[test]

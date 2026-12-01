@@ -1984,8 +1984,8 @@ async fn the_relay_allows_the_shell_only_in_the_administrators_sessions() {
 }
 
 /// The relay tells the helper who opens each session, so the person at the
-/// computer is told (`notice.rs`): the administrator, their AI assistant,
-/// a temporary link by its label, a person by name.
+/// computer is told (`notice.rs`): the administrator, a temporary link by its
+/// label, a person by name — but not the administrator's AI assistant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_relay_tells_the_helper_who_connects() {
     use farlink::proto::ConnectedBy;
@@ -1999,7 +1999,14 @@ async fn the_relay_tells_the_helper_who_connects() {
     let _admin = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={}&view_only=1", s.admin))));
     assert_eq!(next_by(&mut agent).await, (ConnectedBy::Admin { assistant: false }, true));
     let _mcp = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={}&client=mcp", s.admin))));
-    assert_eq!(next_by(&mut agent).await, (ConnectedBy::Admin { assistant: true }, false));
+    let (mcp_by, mcp_view_only) = next_by(&mut agent).await;
+    assert_eq!((&mcp_by, mcp_view_only), (&ConnectedBy::Admin { assistant: true }, false));
+    // The helper shows no notice for the assistant (checks and background
+    // commands shouldn't distract the person), but does for the administrator.
+    let mut notices = farlink::notice::Notices::default();
+    let now = std::time::Instant::now();
+    assert!(notices.opened(&mcp_by, mcp_view_only, now).is_none(), "no notice for farlink mcp");
+    assert!(notices.opened(&ConnectedBy::Admin { assistant: false }, false, now).is_some());
 
     for label in ["IT support", ""] {
         let api = s.api();
