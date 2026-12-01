@@ -8,7 +8,7 @@ use crate::config::{HostConfig, save_json};
 use crate::desktop::{Desktop, TestPattern, open_desktop};
 use crate::proto::{AgentMsg, MonitorInfo, PREVIEW_MAX, PreviewShot, SessionMsg};
 use crate::power::PowerEvent;
-use crate::quality::Quality;
+use crate::quality::{Codec, Quality};
 use crate::update::EXIT_UPDATED;
 use crate::util::{current_target, hostname, os_label, url_encode, ws_url};
 use anyhow::{Context, Result, bail};
@@ -938,7 +938,7 @@ pub fn run_screen(
     // Monitors the viewer has on screen (None = all).
     let mut watch: Option<Vec<u8>> = None;
     let mut idle = IdleTracker::new(Instant::now());
-    let mut pace = AutoPace::new(Instant::now());
+    let mut pace = AutoPace::new(Instant::now(), &quality);
     let mut seq: u32 = 0;
     let mut flow = FlowControl::new(Instant::now());
     let mut timing = TimingStats::default();
@@ -981,7 +981,11 @@ pub fn run_screen(
                 };
                 match msg {
                     SessionMsg::Quality { quality: q } => {
+                        let was_video = quality.codec == Codec::Video;
                         quality = q.clamped();
+                        if quality.codec == Codec::Video && !was_video {
+                            pace.go_fast(&quality);
+                        }
                         encoders.iter_mut().for_each(|e| e.reset());
                         prev_raw.iter_mut().for_each(|p| *p = None);
                     }
@@ -1590,12 +1594,25 @@ impl AutoPace {
     /// The pace is reconsidered this often.
     pub const EVERY: Duration = Duration::from_millis(500);
 
-    pub fn new(now: Instant) -> AutoPace {
-        AutoPace {
+    /// Pictures start at [`Self::START`] apart and go faster while they
+    /// arrive without queueing. Video frames of a changing screen are small,
+    /// so video starts at the highest rate (backing off only if they pile up):
+    /// the first moves after connecting are as quick as later ones.
+    pub fn new(now: Instant, q: &Quality) -> AutoPace {
+        let mut pace = AutoPace {
             gap: Self::START,
             cost: (Duration::ZERO, 0),
             next: now + Self::EVERY,
+        };
+        if q.codec == Codec::Video {
+            pace.go_fast(q);
         }
+        pace
+    }
+
+    /// Jump to the highest rate `q` allows (the viewer switched to video).
+    pub fn go_fast(&mut self, q: &Quality) {
+        self.gap = Self::fastest(q);
     }
 
     /// A picture went out; reading and compressing it took `cost`.
@@ -1651,6 +1668,31 @@ impl AutoPace {
 
     pub fn pictures_per_second(&self, q: &Quality) -> f32 {
         1.0 / self.regular(q).as_secs_f32()
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use crate::quality::Preset;
+
+    #[test]
+    fn video_starts_at_full_pace_pictures_ramp_up() {
+        let now = Instant::now();
+        let video = Quality::preset(Preset::Balanced);
+        assert_eq!(video.codec, Codec::Video);
+        let pace = AutoPace::new(now, &video);
+        assert_eq!(pace.regular(&video), Duration::from_millis(33));
+        let pictures = Quality::default();
+        let pace = AutoPace::new(now, &pictures);
+        assert_eq!(pace.regular(&pictures), AutoPace::START);
+        // Pile-ups still slow video down.
+        let mut pace = AutoPace::new(now, &video);
+        let mut flow = FlowControl::new(now);
+        flow.pressure = true;
+        pace.picture(Duration::from_millis(5));
+        pace.step(now + AutoPace::EVERY, &video, &mut flow);
+        assert!(pace.regular(&video) > Duration::from_millis(33));
     }
 }
 

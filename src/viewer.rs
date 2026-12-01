@@ -1613,7 +1613,7 @@ impl ViewerApp {
         let dir = viewer_dir();
         let (cfg_path, layouts_path) =
             if screenshot { (None, None) } else { (Some(dir.join("viewer.json")), Some(dir.join("layouts.json"))) };
-        let cfg: ViewerConfig = cfg_path.as_ref().map(|p| load_json(p)).unwrap_or_default();
+        let cfg: ViewerConfig = cfg_path.as_ref().map(|p| load_json::<ViewerConfig>(p).upgraded()).unwrap_or_default();
         let layouts = layouts_path.as_ref().map(|p| LayoutStore::load(p)).unwrap_or_default();
         let demo = opts.demo || screenshot;
         let mut app = ViewerApp {

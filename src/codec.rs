@@ -1394,7 +1394,7 @@ mod tests {
 
     #[test]
     fn auto_sends_text_lossless_and_photos_as_jpeg_then_sharpens_them() {
-        let q = Quality::preset(Preset::Balanced);
+        let q = Quality::default();
         assert_eq!(q.codec, Codec::Auto);
         let f = desktop_like(1024, 128);
         let mut enc = MonitorEncoder::default();
@@ -1444,7 +1444,7 @@ mod tests {
 
     #[test]
     fn parallel_encoding_keeps_order_and_last_flag() {
-        let q = Quality::preset(Preset::Balanced);
+        let q = Quality::default();
         let f = desktop_like(1920, 1080);
         let mut enc = MonitorEncoder::default();
         let msgs = enc.encode(f.clone(), &q, 0, 1).unwrap();

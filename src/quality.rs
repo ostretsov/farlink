@@ -55,7 +55,8 @@ impl ColorDepth {
 pub enum Codec {
     /// Per part of the screen: text and windows (at most 256 colours) are sent
     /// lossless, photos and video as JPEG. JPEG parts are sent again in high
-    /// quality once they stop changing.
+    /// quality once they stop changing. The default for anything that may not
+    /// read video (browsers, a helper before the viewer said what it wants).
     #[default]
     Auto,
     /// Lossy, small. Good for photos/video and slow links.
@@ -112,7 +113,7 @@ impl Preset {
     pub fn hint(self) -> &'static str {
         match self {
             Preset::Fast => "Slow links: smaller picture, JPEG only",
-            Preset::Balanced => "Full size: crisp text, smooth video",
+            Preset::Balanced => "Full size: video while things move (quickest), lossless once still",
             Preset::Sharp => "Fast networks: everything lossless",
             Preset::Custom => "Your own mix",
         }
@@ -142,9 +143,16 @@ fn yes() -> bool {
     true
 }
 
+/// Pictures only (no video): what anything gets before it says otherwise:
+/// browsers and older helpers can't show video, and a helper uses this until
+/// the viewer sends its choice. The app starts from [`Preset::Balanced`].
 impl Default for Quality {
     fn default() -> Self {
-        Quality::preset(Preset::Balanced)
+        Quality {
+            codec: Codec::Auto,
+            jpeg_quality: 75,
+            ..Quality::preset(Preset::Balanced)
+        }
     }
 }
 
@@ -159,12 +167,17 @@ impl Quality {
                 jpeg_quality: 50,
                 color: ColorDepth::Full,
             },
+            // Video: moving things cost far less data than pictures, so
+            // the helper can keep the full pace; a lower video quality keeps
+            // each frame small (quick to send), and what stops moving is
+            // sent again lossless anyway. Helpers without video get Auto
+            // ([`Quality::for_helper`]).
             Preset::Balanced | Preset::Custom => Quality {
                 scale_pct: 100,
                 max_fps: 30,
                 auto_fps: true,
-                codec: Codec::Auto,
-                jpeg_quality: 75,
+                codec: Codec::Video,
+                jpeg_quality: 60,
                 color: ColorDepth::Optimized,
             },
             Preset::Sharp => Quality {
@@ -178,10 +191,22 @@ impl Quality {
         }
     }
 
-    /// Presets of version 0.1 (blurry: smaller picture, 16-bit colour). Saved
-    /// settings equal to one of them are moved to the new preset of that name.
+    /// Presets of version 0.1 (blurry: smaller picture, 16-bit colour), and
+    /// Balanced before it used video. Saved settings equal to one of them are
+    /// moved to the new preset of that name.
     pub fn upgraded(self) -> Quality {
         let old = [
+            (
+                Quality {
+                    scale_pct: 100,
+                    max_fps: 30,
+                    auto_fps: true,
+                    codec: Codec::Auto,
+                    jpeg_quality: 75,
+                    color: ColorDepth::Optimized,
+                },
+                Preset::Balanced,
+            ),
             (
                 Quality {
                     scale_pct: 60,
@@ -358,7 +383,8 @@ mod tests {
         // Viewers before automatic pacing don't send it: the helper picks the pace.
         let old: Quality = serde_json::from_str(r#"{"scale_pct":100,"max_fps":30,"codec":"auto","jpeg_quality":75,"color":"optimized"}"#).unwrap();
         assert!(old.auto_fps);
-        assert_eq!(old, Quality::preset(Preset::Balanced));
+        assert_eq!(old, Quality::default());
+        assert_eq!(old.upgraded(), Quality::preset(Preset::Balanced));
     }
 
     #[test]
@@ -369,11 +395,11 @@ mod tests {
         );
         assert_eq!(
             Quality::preset(Preset::Balanced).summary(),
-            "100% · auto ≤30 fps · Auto · optimised"
+            "100% · auto ≤30 fps · H.264 60 · optimised"
         );
         let fixed = Quality {
             auto_fps: false,
-            ..Quality::preset(Preset::Balanced)
+            ..Quality::default()
         };
         assert_eq!(fixed.summary(), "100% · 30 fps · Auto · optimised");
     }
@@ -394,5 +420,7 @@ mod tests {
             ..Quality::default()
         };
         assert_eq!(mine.upgraded(), mine, "own settings are kept");
+        assert_eq!(Quality::preset(Preset::Balanced).codec, Codec::Video, "the app starts with video");
+        assert_eq!(Quality::default().codec, Codec::Auto, "anything else gets pictures until it asks");
     }
 }

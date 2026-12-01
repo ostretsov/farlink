@@ -116,7 +116,7 @@ pub struct ViewerConfig {
     /// Sign-in name (empty = administrator).
     #[serde(default)]
     pub user_name: String,
-    #[serde(default, deserialize_with = "upgrade_quality")]
+    #[serde(default = "app_quality", deserialize_with = "upgrade_quality")]
     pub quality: Quality,
     /// Machines open in view-only mode by default.
     #[serde(default)]
@@ -151,6 +151,9 @@ pub struct ViewerConfig {
     /// other picture settings are shared ([`ViewerConfig::quality`]).
     #[serde(default)]
     pub codec_remote: std::collections::BTreeMap<String, crate::quality::Codec>,
+    /// Video became the default compression ([`ViewerConfig::upgraded`] ran).
+    #[serde(default)]
+    pub video_default: bool,
     /// Remote computers whose sound is not played here (machine id, or
     /// `host:<name>` for temporary links). Everyone else's is.
     #[serde(default)]
@@ -179,6 +182,17 @@ impl ViewerConfig {
     /// Returns whether that changed anything (so it needs saving).
     pub fn set_controls_hidden(&mut self, key: &str, hidden: bool) -> bool {
         if hidden { self.hidden_controls.insert(key.to_string()) } else { self.hidden_controls.remove(key) }
+    }
+
+    /// Settings saved before video was the default: computers left on Auto
+    /// (remembered with any picture setting change, not only the
+    /// compression's) start with the default (video) again, once.
+    pub fn upgraded(mut self) -> ViewerConfig {
+        if !self.video_default {
+            self.codec_remote.retain(|_, c| *c != crate::quality::Codec::Auto);
+            self.video_default = true;
+        }
+        self
     }
 
     /// Picture settings to open `machine` with: the shared ones, with that
@@ -227,7 +241,12 @@ fn yes() -> bool {
     true
 }
 
-/// Saved 0.1 presets become the new (sharper, faster) presets.
+/// What the app starts with: Balanced (video where the helper can).
+fn app_quality() -> Quality {
+    Quality::preset(crate::quality::Preset::Balanced)
+}
+
+/// Saved older presets become the new (sharper, faster) presets.
 fn upgrade_quality<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Quality, D::Error> {
     Ok(Quality::deserialize(d)?.upgraded())
 }
@@ -238,7 +257,7 @@ impl Default for ViewerConfig {
             server_url: String::new(),
             admin_token: None,
             user_name: String::new(),
-            quality: Quality::default(),
+            quality: app_quality(),
             view_only_default: false,
             recent_links: Vec::new(),
             auto_update: true,
@@ -248,6 +267,7 @@ impl Default for ViewerConfig {
             files_local: Default::default(),
             files_remote: Default::default(),
             codec_remote: Default::default(),
+            video_default: true,
             muted: Default::default(),
             sort_by_activity: false,
         }
@@ -485,7 +505,26 @@ mod tests {
     fn old_viewer_files_still_load() {
         let v: ViewerConfig = serde_json::from_str(r#"{"server_url":"https://x"}"#).unwrap();
         assert!(v.auto_update);
-        assert_eq!(v.quality, Quality::default());
+        assert_eq!(v.quality, Quality::preset(crate::quality::Preset::Balanced));
+        assert_eq!(v.quality.codec, crate::quality::Codec::Video, "video by default");
+    }
+
+    #[test]
+    fn computers_left_on_auto_move_to_video_once() {
+        use crate::quality::Codec;
+        let old: ViewerConfig = serde_json::from_str(
+            r#"{"quality":{"scale_pct":100,"max_fps":30,"codec":"auto","jpeg_quality":75,"color":"optimized"},
+                "codec_remote":{"a":"auto","b":"png","c":"video"}}"#,
+        )
+        .unwrap();
+        assert!(!old.video_default);
+        let mut v = old.upgraded();
+        assert_eq!(v.quality_for(Some("a")).codec, Codec::Video);
+        assert_eq!(v.quality_for(Some("b")).codec, Codec::Png, "other choices are kept");
+        assert_eq!(v.quality_for(Some("c")).codec, Codec::Video);
+        v.codec_remote.insert("a".into(), Codec::Auto);
+        let again: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(again.upgraded().quality_for(Some("a")).codec, Codec::Auto, "Auto chosen after that stays");
     }
 
     #[test]
