@@ -4006,6 +4006,7 @@ fn apply_hidden_controls(sessions: &mut [OpenSession], cfg: &mut ViewerConfig, k
     cfg.set_controls_hidden(key, hidden)
 }
 
+#[derive(Debug)]
 enum MonitorResult {
     Nothing,
     Moved,
@@ -4056,6 +4057,10 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
         let sh = s.handle.shared.lock().unwrap();
         (sh.view_only, sh.view_locked, LinkStats { fps: sh.fps, kbps: sh.kbps, latency: sh.latency, route: sh.route.clone() })
     };
+    let picture_id = egui::Id::unique(("farlink-screen-picture", mon.index));
+    if !view_only {
+        keep_keys_for_remote(ui, picture_id);
+    }
     let screen = ui.max_rect();
     let overlay = if s.controls_hidden {
         let r = s.reveal.entry(mon.index).or_default();
@@ -4100,12 +4105,12 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
         match s.scale {
             ScaleMode::Fit => {
                 let rect = fit_rect(avail, size.x, size.y);
-                let resp = ui.allocate_rect(avail, sense);
+                let resp = picture_area(ui, avail, picture_id, sense);
                 screen_picture(ui, s, mon, tex, rect, below(avail, overlay), resp.hovered(), view_only);
             }
             ScaleMode::Original if original.x <= avail.width() + 0.5 && original.y <= avail.height() + 0.5 => {
                 let rect = snap_rect(Rect::from_center_size(avail.center(), original), ppp);
-                let resp = ui.allocate_rect(avail, sense);
+                let resp = picture_area(ui, avail, picture_id, sense);
                 screen_picture(ui, s, mon, tex, rect, below(avail, overlay), resp.hovered(), view_only);
             }
             ScaleMode::Original => {
@@ -4116,7 +4121,8 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
                     .scroll_source(egui::containers::scroll_area::ScrollSource::SCROLL_BAR)
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        let (outer, resp) = ui.allocate_exact_size(original.max(ui.available_size()), sense);
+                        let (outer, _) = ui.allocate_exact_size(original.max(ui.available_size()), Sense::hover());
+                        let resp = ui.interact(outer, picture_id, sense);
                         let rect = snap_rect(Rect::from_center_size(outer.center(), original), ppp);
                         let visible = below(ui.clip_rect(), overlay);
                         screen_picture(ui, s, mon, tex, rect, visible, resp.hovered(), view_only);
@@ -4125,6 +4131,41 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
         }
     });
     result
+}
+
+/// The picture's place in a screen window, under a fixed id (it holds the
+/// keyboard focus: [`keep_keys_for_remote`]).
+fn picture_area(ui: &mut egui::Ui, rect: Rect, id: egui::Id, sense: Sense) -> egui::Response {
+    ui.allocate_rect(rect, Sense::hover());
+    ui.interact(rect, id, sense)
+}
+
+/// While controlling, the picture keeps egui's keyboard focus and keeps
+/// Tab, the arrows and Esc: otherwise egui moves its focus to the bar's
+/// buttons on Tab/arrows, and the next Space or Enter clicks one of them
+/// (Disconnect...) instead of reaching the remote computer. A text field
+/// being typed in, or an open menu, keeps the keyboard. Called before the
+/// bar is drawn.
+fn keep_keys_for_remote(ui: &egui::Ui, picture: egui::Id) {
+    let ctx = ui.ctx();
+    if ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let layer = ui.layer_id();
+    let all = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+    ctx.memory_mut(|m| {
+        // The lock filter below only counts from the picture's second frame
+        // with the focus; until then egui still moves the focus on Tab. Let
+        // that happen here, first, rather than at the bar's buttons: the
+        // picture is the first widget, and a "give the focus to the next
+        // one" left over goes to `sink`, which never keeps it.
+        m.interested_in_focus(picture, layer);
+        m.interested_in_focus(picture.with("sink"), layer);
+        if !m.has_focus(picture) {
+            m.request_focus(picture);
+        }
+        m.set_focus_lock_filter(picture, all);
+    });
 }
 
 /// Speed of a session, for the screen window's bar.
@@ -6195,6 +6236,137 @@ mod tests {
         };
         assert!(!matches!(frame(false), MonitorResult::Disconnect), "an open window stays connected");
         assert!(matches!(frame(true), MonitorResult::Disconnect), "× ends the whole connection");
+    }
+
+    /// Keys pressed in a focused screen window (controlling), frame after
+    /// frame as egui gets them, and what goes to the remote computer.
+    fn keys_sent_by_a_screen_window(frames: &[Vec<egui::Event>], modifiers: &[egui::Modifiers]) -> Vec<InputEvent> {
+        let (sent, results) = screen_window_with_keys(frames, modifiers);
+        let clicked: Vec<_> = results.iter().enumerate().filter(|(_, r)| !matches!(r, MonitorResult::Nothing)).map(|(i, r)| format!("frame {i}: {r:?}")).collect();
+        assert!(clicked.is_empty(), "no button of the bar was clicked: {clicked:?}");
+        sent
+    }
+
+    /// Runs a controlling screen window (controls shown) through `frames`:
+    /// the input it sends and what each frame asked for (Disconnect...).
+    fn screen_window_with_keys(frames: &[Vec<egui::Event>], modifiers: &[egui::Modifiers]) -> (Vec<InputEvent>, Vec<MonitorResult>) {
+        let (handle, mut rx) = SessionHandle::recording(false);
+        let mut s = OpenSession::new(1, handle, Some("m1".into()), "PC".into(), Quality::default(), &ViewerConfig::default());
+        let mon = MonitorInfo { index: 0, name: "Screen 1".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("screen", egui::ColorImage::filled([4, 4], Color32::GRAY), Default::default());
+        s.textures.insert(0, (tex, 0));
+        let mut layouts = LayoutStore::default();
+        let mut results = Vec::new();
+        for (i, events) in frames.iter().enumerate() {
+            let held = modifiers.get(i).copied().unwrap_or_default();
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                events: std::iter::once(egui::Event::ModifiersChanged(held)).chain(events.iter().cloned()).collect(),
+                focused: true,
+                ..Default::default()
+            };
+            raw.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+            let mut result = MonitorResult::Nothing;
+            let mut out = ctx.run_ui(raw, |ui| result = monitor_window(ui, &mut s, &mon, "m1", "fp", &mut layouts));
+            out.textures_delta.clear();
+            results.push(result);
+        }
+        let mut sent = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let SessionMsg::Input { event } = m
+                && !matches!(event, InputEvent::MouseMove { .. })
+            {
+                sent.push(event);
+            }
+        }
+        (sent, results)
+    }
+
+    fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+    }
+
+    fn remote(name: &str, down: bool) -> InputEvent {
+        InputEvent::Key { key: name.into(), down }
+    }
+
+    #[test]
+    fn tab_goes_to_the_remote_computer() {
+        let none = egui::Modifiers::default();
+        let tab = |pressed| key_event(egui::Key::Tab, pressed, none);
+        // Several presses: egui moves its own focus on Tab; that must not swallow the next one.
+        let frames = vec![vec![tab(true)], vec![tab(false)], vec![tab(true)], vec![tab(false)], vec![tab(true), tab(false)]];
+        assert_eq!(
+            keys_sent_by_a_screen_window(&frames, &[]),
+            vec![remote("Tab", true), remote("Tab", false), remote("Tab", true), remote("Tab", false), remote("Tab", true), remote("Tab", false)]
+        );
+    }
+
+    #[test]
+    fn space_or_enter_after_tab_does_not_click_the_bar() {
+        // egui used to move its focus to the bar's buttons on Tab (and the
+        // arrows): the next Space clicked one of them (Disconnect) instead of
+        // reaching the remote computer.
+        let none = egui::Modifiers::default();
+        let press = |k: egui::Key| vec![key_event(k, true, none), key_event(k, false, none)];
+        let mut frames = vec![vec![]];
+        for k in [egui::Key::Tab, egui::Key::Tab, egui::Key::ArrowRight, egui::Key::ArrowDown, egui::Key::Escape, egui::Key::Tab] {
+            frames.push(press(k));
+            frames.push(vec![egui::Event::Text(" ".into()), key_event(egui::Key::Space, true, none), key_event(egui::Key::Space, false, none)]);
+            frames.push(press(egui::Key::Enter));
+        }
+        let sent = keys_sent_by_a_screen_window(&frames, &[]);
+        let mut want = Vec::new();
+        for k in ["Tab", "Tab", "ArrowRight", "ArrowDown", "Escape", "Tab"] {
+            want.extend([remote(k, true), remote(k, false), InputEvent::Text { text: " ".into() }, remote("Enter", true), remote("Enter", false)]);
+        }
+        assert_eq!(sent, want);
+    }
+
+    #[test]
+    fn shift_tab_and_ctrl_tab_go_to_the_remote_computer() {
+        let shift = egui::Modifiers::SHIFT;
+        let ctrl = egui::Modifiers::CTRL;
+        let none = egui::Modifiers::default();
+        let frames = vec![
+            vec![key_event(egui::Key::Tab, true, shift)],
+            vec![key_event(egui::Key::Tab, false, shift)],
+            vec![],
+            vec![key_event(egui::Key::Tab, true, ctrl)],
+            vec![key_event(egui::Key::Tab, false, ctrl)],
+            vec![],
+        ];
+        assert_eq!(
+            keys_sent_by_a_screen_window(&frames, &[shift, shift, none, ctrl, ctrl, none]),
+            vec![
+                remote("Shift", true),
+                remote("Tab", true),
+                remote("Tab", false),
+                remote("Shift", false),
+                remote("Control", true),
+                remote("Tab", true),
+                remote("Tab", false),
+                remote("Control", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_is_a_key_not_text() {
+        assert_eq!(remote_key(egui::Key::Tab), Some(("Tab", false)));
+        let mut prev = egui::Modifiers::default();
+        let out = map_events(
+            &[key_event(egui::Key::Tab, true, Default::default()), key_event(egui::Key::Tab, false, Default::default())],
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0)),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0)),
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            true,
+        );
+        assert_eq!(out, vec![remote("Tab", true), remote("Tab", false)]);
     }
 
     #[test]

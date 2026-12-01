@@ -1389,6 +1389,16 @@ impl SessionHandle {
         }
     }
 
+    /// A handle connected to nothing: what the app sends comes out of the
+    /// receiver (tests of the screen windows).
+    #[cfg(test)]
+    pub fn recording(view_only: bool) -> (SessionHandle, mpsc::UnboundedReceiver<SessionMsg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (raw, _) = mpsc::channel(4);
+        let shared = Arc::new(Mutex::new(SessionShared::new(view_only)));
+        (SessionHandle { shared, tx, raw, repaint: Arc::new(|| {}) }, rx)
+    }
+
     pub fn send(&self, m: SessionMsg) {
         let _ = self.tx.send(m);
     }
