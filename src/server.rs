@@ -1324,10 +1324,37 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $server = '{server}'
 $token = '{token}'
+# Nothing here ever waits for a key. A click into the window would freeze it
+# (QuickEdit selects text and stops the program until Enter), so turn that off.
+try {{
+  Add-Type -Name Console -Namespace FarlinkSetup -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);
+'@
+  $in = [FarlinkSetup.Console]::GetStdHandle(-10)
+  [uint32]$mode = 0
+  if ([FarlinkSetup.Console]::GetConsoleMode($in, [ref]$mode)) {{
+    # ENABLE_EXTENDED_FLAGS on, ENABLE_QUICK_EDIT_MODE off.
+    [void][FarlinkSetup.Console]::SetConsoleMode($in, [uint32](($mode -bor 0x80) -bxor ($mode -band 0x40)))
+  }}
+}} catch {{ }}
+function Close-Later($seconds) {{
+  Write-Host "This window closes by itself in $seconds seconds."
+  Start-Sleep -Seconds $seconds
+}}
 $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
+  Write-Host 'Farlink needs administrator permission. Please click "Yes" in the window Windows shows now.'
   $cmd = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm '$server/install/$token/windows.ps1')"
-  Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`""
+  try {{
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`"" -ErrorAction Stop
+  }} catch {{
+    Write-Host ''
+    Write-Host 'Farlink was not installed: Windows did not give it administrator permission.' -ForegroundColor Red
+    Write-Host 'Run the installer again and click "Yes" (or ask someone with an administrator account).'
+    Close-Later 30
+  }}
   return
 }}
 $id = [guid]::NewGuid().ToString()
@@ -1350,7 +1377,8 @@ function Fail($msg) {{
   Write-Host $msg -ForegroundColor Red
   Write-Host ''
   Report 'failed'
-  Read-Host 'Install failed. Press Enter to close'
+  Write-Host 'Your administrator can see what went wrong in the Farlink installation logs.'
+  Close-Later 120
   exit 1
 }}
 Send-Log 'started' "Install started on $env:COMPUTERNAME by $env:USERDOMAIN\$env:USERNAME"
@@ -1389,15 +1417,39 @@ if (-not (Get-Service FarlinkHost -ErrorAction SilentlyContinue)) {{
 }}
 Write-Host 'Done. This computer now appears in your Farlink list.' -ForegroundColor Green
 Report 'ok'
-Start-Sleep -Seconds 5
+Close-Later 5
 "#
     )
 }
 
+/// The downloadable `install-farlink.cmd`: asks for administrator permission
+/// itself (UAC) and runs the whole install in that one elevated window, which
+/// closes by itself. Nothing waits for a key (no `pause`).
 pub fn windows_cmd(server: &str, token: &str) -> String {
-    format!(
-        "@echo off\r\necho Installing Farlink helper...\r\npowershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm '{server}/install/{token}/windows.ps1')\"\r\npause\r\n"
-    )
+    let lines = [
+        "@echo off".to_string(),
+        "title Farlink setup".to_string(),
+        // fltmc only works for an administrator.
+        "fltmc >nul 2>&1".to_string(),
+        "if errorlevel 1 goto elevate".to_string(),
+        "echo Installing Farlink helper...".to_string(),
+        format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm '{server}/install/{token}/windows.ps1')\""
+        ),
+        "exit /b".to_string(),
+        ":elevate".to_string(),
+        "echo Farlink needs administrator permission. Please click \"Yes\" in the window Windows shows now.".to_string(),
+        // The path goes through the environment: no quoting trouble with odd folder names.
+        "set \"FARLINK_SETUP=%~f0\"".to_string(),
+        "powershell -NoProfile -Command \"try { Start-Process -FilePath $env:FARLINK_SETUP -Verb RunAs -ErrorAction Stop } catch { exit 1 }\"".to_string(),
+        "if not errorlevel 1 exit /b".to_string(),
+        "echo.".to_string(),
+        "echo Farlink was not installed: Windows did not give it administrator permission.".to_string(),
+        "echo Open the installer again and click \"Yes\" (or ask someone with an administrator account).".to_string(),
+        "echo This window closes by itself in 30 seconds.".to_string(),
+        "timeout /t 30 >nul".to_string(),
+    ];
+    lines.join("\r\n") + "\r\n"
 }
 
 async fn install_linux(State(r): State<Shared>, Path(token): Path<String>) -> Response {
@@ -3609,6 +3661,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_install_never_waits_for_a_key() {
+        let ps = windows_script("https://rd.example.com", "abc");
+        let cmd = windows_cmd("https://rd.example.com", "abc");
+        for bad in ["Read-Host", "ReadKey", "pause", "Pause"] {
+            assert!(!ps.contains(bad), "script waits for input: {bad}");
+            assert!(!cmd.contains(bad), "cmd waits for input: {bad}");
+        }
+        // A click into the window must not freeze the install (QuickEdit).
+        assert!(ps.contains("SetConsoleMode"));
+        assert!(ps.find("SetConsoleMode").unwrap() < ps.find("RunAs").unwrap());
+        // The .cmd asks for administrator rights itself and runs the install only when it has them.
+        assert!(cmd.find("fltmc").unwrap() < cmd.find("windows.ps1").unwrap());
+        assert!(cmd.contains("-Verb RunAs"));
+        assert!(cmd.contains("timeout /t 30"), "a refused UAC prompt is explained, then closes");
+        assert!(!cmd.replace("\r\n", "").contains('\n'), "Windows line endings");
+    }
+
+    #[test]
     fn scripts_send_the_installation_log() {
         let sh = linux_script("https://rd.example.com", "abc");
         assert!(sh.contains("$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=$1"));
@@ -3623,7 +3693,7 @@ mod tests {
         assert!(ps.contains("Send-Log 'started'"));
         // A failure is reported before waiting for Enter (the window may just be closed).
         let fail = &ps[ps.find("function Fail").unwrap()..];
-        assert!(fail.find("Report 'failed'").unwrap() < fail.find("Read-Host").unwrap());
+        assert!(fail.find("Report 'failed'").unwrap() < fail.find("Close-Later").unwrap());
         assert!(ps.find("Report 'ok'").unwrap() > ps.find("Get-Service FarlinkHost").unwrap());
         // The id is made only once elevated, so one install = one log.
         assert!(ps.find("NewGuid").unwrap() > ps.find("RunAs").unwrap());

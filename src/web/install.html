@@ -20,8 +20,8 @@
       <h2>Windows 10 / 11 / Server 2016+</h2>
       <ol class="steps">
         <li><a class="btn primary" href="/install/{{TOKEN}}/install-windows.cmd">Download installer</a></li>
-        <li>Open the downloaded file and allow it to make changes.</li>
-        <li>Wait for “Done”. The firewall is configured automatically.</li>
+        <li>Open the downloaded file and click “Yes” when Windows asks for permission.</li>
+        <li>That’s all: the window closes by itself when the install is done.</li>
       </ol>
       <p class="muted">Or paste this into PowerShell:</p>
       <div class="copybox"><code class="mono" id="win">iex (irm '{{SERVER}}/install/{{TOKEN}}/windows.ps1')</code><button class="small" onclick="copy('win')">Copy</button></div>
