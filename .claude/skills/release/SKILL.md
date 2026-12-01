@@ -1,6 +1,6 @@
 ---
 name: release
-description: Release a new Farlink version - bump `version` in Cargo.toml (and Cargo.lock), run the tests, commit, tag vX.Y.Z and push to GitHub so CI builds the GitHub Release. Use when asked to bump the version, release, cut or publish a new Farlink version. Argument - patch (default), minor, major, or an exact X.Y.Z.
+description: Release a new Farlink version - commit and push any work not committed yet, bump `version` in Cargo.toml (and Cargo.lock), run the tests, commit, tag vX.Y.Z and push to GitHub so CI builds the GitHub Release. Use when asked to bump the version, release, cut or publish a new Farlink version. Argument - patch (default), minor, major, or an exact X.Y.Z.
 ---
 
 # Bump Farlink's version, commit, tag and push
@@ -28,8 +28,14 @@ git rev-parse --show-toplevel   # must print /home/artem/farlink
 * `git branch --show-current` must be `main`.
 * `git fetch origin` and then `git status -sb` must not say `behind`. If it does, stop: the user decides
   whether to pull.
-* Uncommitted changes (`git status --short`): show them and ask whether they belong in this release
-  commit. Never stage them silently. Files listed in `.gitignore` (`target/`, `dist/`, `shots/`) never go in.
+* Uncommitted changes (`git status --short`): asking for a release means releasing the current work,
+  so commit it **before** the release commit, without asking. Read `git diff` and give it its own commit
+  with a message saying what changed and why (not "Release …"), ending with the session's attribution
+  lines. Stage files by name, not `git add -A` blindly: files listed in `.gitignore` (`target/`, `dist/`,
+  `shots/`) never go in. Stop and ask only about files that look unintended: secrets (`.env`, keys,
+  `state.json`, `host.json`), data folders a test or server run left behind (`farlink-data/`, `data/`),
+  large binaries, or anything unrelated to the work of this session.
+* Commits not pushed yet (`ahead` in `git status -sb`) are fine: they go out with the release push.
 
 ## 2. Work out the new version
 
@@ -57,7 +63,8 @@ Windows is left to GitHub CI: this machine has no C++ cross-compiler (OpenH264 n
 `test-windows` and `try-windows` (both programs start on a clean Windows). A tag whose Windows build or
 tests fail produces **no** GitHub Release, so servers never see it.
 
-Never release when `make test` is red.
+Never release when `make test` is red. A work commit from step 1 then stays local and unpushed: say so
+in the report, so the user can fix the problem first.
 
 ## 4. Bump
 
@@ -80,14 +87,15 @@ Release notes: if `README.md` or other docs show a specific version number, upda
 ## 5. Commit, tag, push
 
 ```sh
-git add Cargo.toml Cargo.lock   # + any files the user approved in step 1
+git add Cargo.toml Cargo.lock   # the work itself was committed in step 1
 git commit -m "Release v$new" -m "<attribution lines for this session>"
 git tag -a "v$new" -m "Farlink $new"
 git push --atomic origin main "v$new"
 ```
 
 * End the commit message with the attribution lines the current session tells you to use for commits.
-* `--atomic` pushes the branch and the tag together, or neither.
+* `--atomic` pushes the branch and the tag together, or neither. The branch push also carries the work
+  commits from step 1 and any earlier unpushed ones.
 * If the push is rejected, do **not** force-push. Leave the local commit and tag in place, report the
   error, and let the user decide (after a pull, recreate the tag on the new commit with `git tag -f`).
 
@@ -95,7 +103,7 @@ git push --atomic origin main "v$new"
 
 In a few lines:
 
-* `$cur → $new`, the commit hash, the tag.
+* The work commit(s) made in step 1 (hash + one line each), `$cur → $new`, the release commit hash, the tag.
 * CI: `https://github.com/<owner>/<repo>/actions`. The release appears at
   `https://github.com/<owner>/<repo>/releases/tag/v$new` once the build finishes (about 15-20 minutes).
   Say that Windows was checked only by CI: if no release appears, a CI job failed (most likely Windows).
