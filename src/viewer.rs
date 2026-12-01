@@ -5862,20 +5862,40 @@ mod tests {
     #[test]
     fn the_keyboard_is_held_only_while_the_mouse_is_on_a_focused_picture() {
         let mut s = demo_session(1, None, &ViewerConfig::default());
-        // The test has no X display: holding fails, and is not tried again
-        // until the mouse leaves the picture.
-        hold_keyboard(&mut s, 0, true, true);
-        assert!(s.hold.is_none());
-        assert_eq!(s.hold_failed, Some(0));
-        hold_keyboard(&mut s, 0, true, false);
-        assert_eq!(s.hold_failed, None);
         // Unfocused or off the picture: not even tried.
         hold_keyboard(&mut s, 1, false, true);
-        assert_eq!(s.hold_failed, None);
-        // Letting go with the Windows key down releases it over there.
-        s.meta = true;
-        s.release_hold();
-        assert!(s.meta, "nothing was held, so nothing is let go");
+        hold_keyboard(&mut s, 1, true, false);
+        assert!(s.hold.is_none() && s.hold_failed.is_none());
+        hold_keyboard(&mut s, 0, true, true);
+        if cfg!(windows) {
+            // The Windows key hook always installs.
+            assert_eq!(s.hold.as_ref().map(|(m, _)| *m), Some(0));
+            assert!(s.hold_seen);
+            // Another window of the same session takes it over.
+            hold_keyboard(&mut s, 1, true, true);
+            assert_eq!(s.hold.as_ref().map(|(m, _)| *m), Some(1));
+            // A short focus blip keeps it; the mouse leaving gives it back.
+            hold_keyboard(&mut s, 1, false, true);
+            assert!(s.hold.is_some());
+            hold_keyboard(&mut s, 1, false, false);
+            assert!(s.hold.is_none());
+            // The hook let go of the Windows key itself.
+            s.hold = crate::keygrab::KeyboardHold::start(None, |_| {}).map(|h| (0, h));
+            s.meta = true;
+            s.release_hold();
+            assert!(s.hold.is_none() && !s.meta);
+        } else {
+            // No X display in tests: holding fails, and is not tried again
+            // until the mouse leaves the picture.
+            assert!(s.hold.is_none());
+            assert_eq!(s.hold_failed, Some(0));
+            hold_keyboard(&mut s, 0, true, false);
+            assert_eq!(s.hold_failed, None);
+            // Nothing held, so nothing is let go.
+            s.meta = true;
+            s.release_hold();
+            assert!(s.meta);
+        }
     }
 
     #[test]
