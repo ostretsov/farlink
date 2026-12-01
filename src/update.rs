@@ -317,58 +317,82 @@ pub fn install(server: &str, app: &str, info: &UpdateInfo) -> Result<String> {
 
 // ------------------------------------------------------------ Debian package
 
-/// Where the .deb installs the desktop app. An app running from here was
-/// installed with the package, so it updates with a newer package (the
-/// program file belongs to root and dpkg must know about the new version).
+/// Where the .deb installs the desktop app. The program file belongs to
+/// root, so an app running from here updates its [`user_copy`] instead.
 pub const DEB_EXE: &str = "/usr/bin/farlink";
 
 pub fn installed_from_deb(exe: &Path) -> bool {
     cfg!(target_os = "linux") && exe == Path::new(DEB_EXE)
 }
 
-/// Download a published .deb into the user's cache folder (not /tmp: root
-/// installs it, so nobody else may be able to swap the file).
-pub fn download_deb(server: &str, info: &UpdateInfo) -> Result<PathBuf> {
-    let bytes = download(server, info)?; // checks size and SHA-256
-    let dir = dirs::cache_dir()
-        .context("no cache folder")?
-        .join("farlink");
-    std::fs::create_dir_all(&dir)?;
-    // Older downloads are no use any more.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            if e.file_name().to_string_lossy().ends_with(".deb") {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    let path = dir.join(format!("farlink_{}.deb", info.version));
-    std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
+// ------------------------------------------------------------ per-user copy
+
+/// Where the desktop app keeps newer versions when it can't replace its own
+/// program file (installed from the .deb, or in a folder only an
+/// administrator may change, like Program Files): `~/.local/share/farlink/bin/farlink`
+/// (Windows: `%LOCALAPPDATA%\farlink\bin\farlink.exe`). The installed
+/// program starts this copy instead of itself while the copy is newer
+/// ([`newer_copy`]), so updates never need a password.
+pub fn user_copy() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "farlink.exe" } else { "farlink" };
+    Some(dirs::data_local_dir()?.join("farlink").join("bin").join(name))
 }
 
-/// Install a downloaded .deb as root. `pkexec` asks for the password in a
-/// desktop dialog; apt also pulls in any new dependencies.
-pub fn install_deb(path: &Path) -> Result<()> {
-    let status = std::process::Command::new("pkexec")
-        .arg("apt-get")
-        .args(["install", "-y", "--no-install-recommends"])
-        .arg(path)
-        .status()
-        .with_context(|| {
-            format!(
-                "could not start pkexec; install it with: sudo apt install {}",
-                path.display()
-            )
-        })?;
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(126) => bail!("cancelled"),
-        Some(127) => bail!(
-            "not allowed (no password dialog?); install it with: sudo apt install {}",
-            path.display()
-        ),
-        _ => bail!("apt-get failed ({status})"),
+/// Set for the per-user copy by the installed program that started it: its
+/// path (restarts and "Start at login" keep going through the installed one,
+/// so a newer package installed later wins).
+pub const LAUNCHER_ENV: &str = "FARLINK_LAUNCHER";
+
+/// The version of the copy at `exe`, written once it is fully in place.
+fn copy_version_file(exe: &Path) -> PathBuf {
+    exe.with_file_name("version.txt")
+}
+
+/// The copy at `exe`, if it is there and newer than `own`.
+pub fn newer_copy(exe: &Path, own: &str) -> Option<String> {
+    let v = std::fs::read_to_string(copy_version_file(exe)).ok()?;
+    let v = v.trim();
+    (exe.is_file() && crate::version::is_newer(v, own)).then(|| v.to_string())
+}
+
+/// A finished copy at `exe` that is not newer than `own` (a newer package
+/// was installed since) is of no use any more: remove it.
+pub fn forget_old_copy(exe: &Path, own: &str) {
+    let version = copy_version_file(exe);
+    if std::fs::read_to_string(&version).is_ok() && newer_copy(exe, own).is_none() {
+        let _ = std::fs::remove_file(exe);
+        let _ = std::fs::remove_file(&version);
+        cleanup_old(exe);
+    }
+}
+
+/// Put version `version` at `exe` (the per-user copy), tested like
+/// [`replace_exe_tested`]. The version file goes away first and comes back
+/// last, so a half-done copy is never started.
+pub fn install_copy(exe: &Path, bytes: &[u8], version: &str) -> Result<()> {
+    if let Some(dir) = exe.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let file = copy_version_file(exe);
+    let _ = std::fs::remove_file(&file);
+    replace_exe_tested(exe, bytes, version)?;
+    std::fs::write(&file, version).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Whether this user may replace the program file `exe` itself (not from
+/// the .deb, and its folder can be written to).
+pub fn can_replace(exe: &Path) -> bool {
+    if installed_from_deb(exe) {
+        return false;
+    }
+    let Some(dir) = exe.parent() else { return false };
+    let probe = dir.join(format!(".farlink-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -483,6 +507,42 @@ mod tests {
             size: bytes.len() as u64,
             path: "/x".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_copy_is_used_only_while_it_is_newer() {
+        let dir = crate::util::unique_temp_dir("farlink-user-copy");
+        let exe = dir.join("bin").join("farlink");
+        assert_eq!(newer_copy(&exe, "1.0.0"), None);
+        install_copy(&exe, &script(r#"[ "$1" = version ] && echo 1.2.0"#), "1.2.0").unwrap();
+        assert_eq!(newer_copy(&exe, "1.0.0").as_deref(), Some("1.2.0"));
+        assert_eq!(newer_copy(&exe, "1.2.0"), None);
+        forget_old_copy(&exe, "1.0.0");
+        assert!(exe.exists(), "still newer: kept");
+        // A newer package came: the copy goes away.
+        forget_old_copy(&exe, "1.3.0");
+        assert!(!exe.exists());
+        assert!(!copy_version_file(&exe).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_user_copy_that_cannot_run_is_never_started() {
+        let dir = crate::util::unique_temp_dir("farlink-user-copy-bad");
+        let exe = dir.join("bin").join("farlink");
+        assert!(install_copy(&exe, &script("exit 3"), "1.2.0").is_err());
+        assert_eq!(newer_copy(&exe, "1.0.0"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_writable_program_files_are_replaced() {
+        let dir = crate::util::unique_temp_dir("farlink-can-replace");
+        assert!(can_replace(&dir.join("farlink")));
+        assert!(!can_replace(Path::new("/usr/bin/farlink")));
+        assert!(!can_replace(Path::new("/proc/farlink")));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe is removed");
     }
 
     #[test]

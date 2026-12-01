@@ -23,6 +23,7 @@ fn main() -> eframe::Result<()> {
         println!("{}", farlink::VERSION);
         return Ok(());
     }
+    run_newer_copy();
     if args.command() == Some("mcp") {
         // stdout carries the protocol: messages go to stderr only.
         if let Err(e) = farlink::mcp::run(&args) {
@@ -38,4 +39,37 @@ fn main() -> eframe::Result<()> {
         start_hidden: args.has("tray"),
     };
     run(opts)
+}
+
+/// An app that can't replace its own program file (from the .deb, or in
+/// Program Files) keeps newer versions in the user's own folder
+/// (`update::user_copy`): start that one while it is newer, and remove it
+/// once this program caught up. Not for `version`, which the update asks
+/// this very file.
+fn run_newer_copy() {
+    use farlink::update;
+    if std::env::var_os(update::LAUNCHER_ENV).is_some() {
+        return; // this is the copy
+    }
+    let (Ok(me), Some(copy)) = (std::env::current_exe(), update::user_copy()) else { return };
+    if me == copy {
+        return;
+    }
+    if update::newer_copy(&copy, farlink::VERSION).is_none() {
+        update::forget_old_copy(&copy, farlink::VERSION);
+        return;
+    }
+    let mut cmd = std::process::Command::new(&copy);
+    cmd.args(std::env::args_os().skip(1)).env(update::LAUNCHER_ENV, &me);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec(); // only returns on failure: go on as this version
+        log::warn!("starting {}: {e}", copy.display());
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => log::warn!("starting {}: {e}", copy.display()),
+    }
 }

@@ -64,11 +64,17 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 /// This program's file, read once at start. Later `current_exe` names the
 /// moved-aside old file (`farlink.old`) or `(deleted)` once an update has
-/// replaced it, and "Restart" must start the new one.
+/// replaced it, and "Restart" must start the new one. For the per-user copy
+/// (`update::user_copy`) it is the installed program that started it, which
+/// starts the newest version.
 static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 fn app_exe() -> std::io::Result<PathBuf> {
-    EXE.get_or_init(|| std::env::current_exe().ok()).clone().ok_or_else(|| std::io::Error::other("program path unknown"))
+    EXE.get_or_init(|| {
+        std::env::var_os(crate::update::LAUNCHER_ENV).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
+    })
+    .clone()
+    .ok_or_else(|| std::io::Error::other("program path unknown"))
 }
 
 pub fn run(opts: ViewerOptions) -> eframe::Result<()> {
@@ -1373,6 +1379,8 @@ pub struct ViewerApp {
     hidden: bool,
     /// Started with `--tray`: hide the window in the first frame.
     hide_pending: bool,
+    /// Last time anyone used the main window (for restarting into an update).
+    last_input: Instant,
 }
 
 /// Sample computers for the demo mode and screenshots.
@@ -1664,6 +1672,7 @@ impl ViewerApp {
             demo,
             tray: None,
             hidden: false,
+            last_input: Instant::now(),
             hide_pending: false,
             opts,
         };
@@ -1700,7 +1709,7 @@ impl ViewerApp {
             app.open_link(ctx, &link);
         }
         if !screenshot && !app.demo {
-            if let Ok(exe) = app_exe() {
+            for exe in app_exe().ok().into_iter().chain(crate::update::user_copy()) {
                 crate::update::cleanup_old(&exe);
             }
             app.updater.start(ctx, &app.cfg.server_url, app.cfg.auto_update);
@@ -2283,19 +2292,10 @@ impl ViewerApp {
             ui.label(small(dot("· checking for updates...".into()), MUTED));
         } else if let Some(v) = &st.installed {
             ui.label(small(dot(format!("· updated to {v}")), ACCENT));
-            if ui.add(egui::Link::new(small("Restart".into(), ACCENT))).on_hover_text("Close Farlink and start the new version").clicked() {
-                restart_app(ui.ctx());
-            }
-        } else if st.installing {
-            ui.label(small(dot("· installing the update...".into()), MUTED));
-        } else if let Some((v, _)) = &st.deb {
-            if !st.text.is_empty() {
-                ui.label(small(dot(format!("· {}", st.text)), AMBER));
-            }
-            ui.label(small(dot(format!("· {v} available")), ACCENT));
-            let tip = "Install the new Farlink package (asks for your password)";
-            if ui.add(egui::Link::new(small("Install".into(), ACCENT))).on_hover_text(tip).clicked() {
-                self.updater.install_deb(ui.ctx());
+            let tip = "Close Farlink and start the new version now.\nIt also restarts by itself when no connection is open \
+                       and Farlink is in the tray or not used for 10 minutes.";
+            if ui.add(egui::Link::new(small("Restart".into(), ACCENT))).on_hover_text(tip).clicked() {
+                restart_app(ui.ctx(), false);
             }
         } else {
             if !st.text.is_empty() {
@@ -3555,13 +3555,9 @@ struct UpdaterState {
     text: String,
     error: bool,
     last_check: Option<Instant>,
-    /// Version installed next to the running one, waiting for a restart.
+    /// Version installed next to the running one, waiting for a restart
+    /// (by itself once Farlink is not in use: `restart_when_idle`).
     installed: Option<String>,
-    /// App installed from the .deb: a newer package downloaded and waiting
-    /// for "Install" (it asks for the password, so never on its own).
-    deb: Option<(String, PathBuf)>,
-    /// The .deb is being installed (password dialog / apt running).
-    installing: bool,
 }
 
 impl Updater {
@@ -3595,18 +3591,10 @@ impl Updater {
                 let (text, error, installed) = if server.is_empty() {
                     ("sign in to check for updates".to_string(), false, None)
                 } else {
-                    let already = {
-                        let st = lock.lock().unwrap();
-                        st.installed.clone().or_else(|| st.deb.as_ref().map(|d| d.0.clone()))
-                    };
+                    let already = lock.lock().unwrap().installed.clone();
                     match check_and_install(&server, already.as_deref()) {
-                        Ok(Checked::Installed(v)) => (String::new(), false, Some(v)),
-                        Ok(Checked::DebReady(v, path)) => {
-                            lock.lock().unwrap().deb = Some((v, path));
-                            (String::new(), false, None)
-                        }
                         // Nothing to say when up to date (the link's hover tells when it last looked).
-                        Ok(Checked::UpToDate) => (String::new(), false, None),
+                        Ok(v) => (String::new(), false, v),
                         Err(e) => {
                             log::warn!("update check: {e:#}");
                             ("could not check for updates".to_string(), true, None)
@@ -3647,79 +3635,54 @@ impl Updater {
         self.shared.1.notify_all();
     }
 
-    /// Install the downloaded .deb (asks for the password).
-    fn install_deb(&self, ctx: &egui::Context) {
-        let (version, path) = {
-            let mut st = self.shared.0.lock().unwrap();
-            let Some(deb) = st.deb.clone() else { return };
-            if st.installing {
-                return;
-            }
-            st.installing = true;
-            st.text.clear();
-            deb
-        };
-        let shared = self.shared.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = crate::update::install_deb(&path);
-            let mut st = shared.0.lock().unwrap();
-            st.installing = false;
-            match result {
-                Ok(()) => {
-                    log::info!("installed farlink {} -> {version} (.deb)", crate::VERSION);
-                    let _ = std::fs::remove_file(&path);
-                    st.deb = None;
-                    st.installed = Some(version);
-                }
-                Err(e) => {
-                    log::warn!("installing {}: {e:#}", path.display());
-                    st.text = format!("not installed: {e:#}");
-                    st.error = true;
-                }
-            }
-            drop(st);
-            ctx.request_repaint();
-        });
+    /// The version waiting for a restart, if any.
+    fn pending(&self) -> Option<String> {
+        self.shared.0.lock().unwrap().installed.clone()
     }
-}
-
-enum Checked {
-    UpToDate,
-    /// The program file was replaced: restart to use it.
-    Installed(String),
-    /// App from the .deb: the newer package is downloaded, see [`Updater::install_deb`].
-    DebReady(String, PathBuf),
 }
 
 /// Install the server's version if it is newer than the running one and not
-/// installed (or downloaded) already. An app installed from the .deb gets the
-/// newer .deb instead of its bare program file.
-fn check_and_install(server: &str, already: Option<&str>) -> anyhow::Result<Checked> {
+/// installed already; returns that version. The program file is replaced
+/// when this user may; otherwise (from the .deb, or in Program Files) the
+/// new version goes to the per-user copy, which the installed program
+/// starts from then on: no password asked, ever.
+fn check_and_install(server: &str, already: Option<&str>) -> anyhow::Result<Option<String>> {
     let target = crate::util::current_target();
     let installed = already.unwrap_or(crate::VERSION);
-    let exe = app_exe()?;
-    if crate::update::installed_from_deb(&exe) {
-        let Some(info) = crate::update::check(server, crate::util::DEB_APP, target, installed)? else {
-            return Ok(Checked::UpToDate);
-        };
-        let path = crate::update::download_deb(server, &info)?;
-        log::info!("farlink {} downloaded: {}", info.version, path.display());
-        return Ok(Checked::DebReady(info.version, path));
-    }
     let Some(info) = crate::update::check(server, "farlink", target, installed)? else {
-        return Ok(Checked::UpToDate);
+        return Ok(None);
     };
     let bytes = crate::update::download(server, &info)?; // checks size and SHA-256
-    crate::update::replace_exe_tested(&exe, &bytes, &info.version)?;
+    let exe = app_exe()?;
+    if crate::update::can_replace(&exe) {
+        crate::update::replace_exe_tested(&exe, &bytes, &info.version)?;
+    } else {
+        let copy = crate::update::user_copy().ok_or_else(|| anyhow::anyhow!("no folder for the update"))?;
+        crate::update::install_copy(&copy, &bytes, &info.version)?;
+        log::info!("farlink {} put in {}", info.version, copy.display());
+    }
     log::info!("updated farlink {} -> {}", crate::VERSION, info.version);
-    Ok(Checked::Installed(info.version))
+    Ok(Some(info.version))
 }
 
-/// Start the (updated) program again and close this one. The restart is
-/// asked for in the open window, so the new one starts shown too.
-fn restart_app(ctx: &egui::Context) {
-    let args = std::env::args_os().skip(1).filter(|a| a != crate::autostart::TRAY_SWITCH);
+/// How long nobody touches the open main window before an installed update
+/// is started (a window hidden in the tray restarts at once).
+const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(10 * 60);
+
+/// Whether to restart into an installed update now: nothing open (no
+/// connections, no half-done dialog) and the window hidden in the tray or
+/// untouched for [`IDLE_BEFORE_RESTART`].
+fn restart_for_update(pending: bool, busy: bool, hidden: bool, idle: Duration) -> bool {
+    pending && !busy && (hidden || idle >= IDLE_BEFORE_RESTART)
+}
+
+/// Start the (updated) program again and close this one; `hidden` = the
+/// new one starts in the tray too.
+fn restart_app(ctx: &egui::Context, hidden: bool) {
+    let args = std::env::args_os()
+        .skip(1)
+        .filter(|a| a != crate::autostart::TRAY_SWITCH && !a.to_string_lossy().contains("/g/"))
+        .chain(hidden.then(|| crate::autostart::TRAY_SWITCH.into()));
     match app_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()) {
         Ok(_) => quit_app(ctx),
         Err(e) => log::warn!("restart: {e}"),
@@ -4351,6 +4314,31 @@ impl eframe::App for ViewerApp {
         self.tags_window(&ctx);
         self.monitor_windows(&ctx);
         self.screenshot_step(&ctx);
+        self.restart_when_idle(&ctx);
+    }
+}
+
+impl ViewerApp {
+    /// Users rarely restart an app that lives in the tray: start an
+    /// installed update by itself once Farlink is not in use, the same way
+    /// it was (hidden in the tray or shown).
+    fn restart_when_idle(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.any_down()) {
+            self.last_input = Instant::now();
+        }
+        if self.demo || !self.cfg.auto_update || QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        let busy = !self.sessions.is_empty()
+            || self.renaming.is_some()
+            || self.notes_edit.is_some()
+            || self.tags_edit.is_some();
+        if let Some(v) = self.updater.pending()
+            && restart_for_update(true, busy, self.hidden, self.last_input.elapsed())
+        {
+            log::info!("restarting into farlink {v}");
+            restart_app(ctx, self.hidden);
+        }
     }
 }
 
@@ -5192,6 +5180,20 @@ mod tests {
             Vec2::new(1022.0, 731.0)
         );
         assert_eq!(main_window_size(Vec2::new(800.0, 480.0), frame), MAIN_MIN);
+    }
+
+    #[test]
+    fn an_installed_update_starts_only_when_farlink_is_not_in_use() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        // Hidden in the tray, nothing open: at once.
+        assert!(restart_for_update(true, false, true, min(0)));
+        // Shown: only after 10 minutes untouched.
+        assert!(!restart_for_update(true, false, false, min(9)));
+        assert!(restart_for_update(true, false, false, min(10)));
+        // A connection or a dialog open: never.
+        assert!(!restart_for_update(true, true, true, min(60)));
+        // Nothing installed: nothing to do.
+        assert!(!restart_for_update(false, false, true, min(60)));
     }
 
     #[test]
