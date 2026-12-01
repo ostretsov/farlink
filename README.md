@@ -123,7 +123,7 @@ The computer appears in your list within seconds. It updates itself in the backg
 
 ### Linux: the sign-in screen
 
-Since 0.1.43 the Linux helper is a root system service (`farlink-host.service` in `/etc/systemd/system`)
+Since 0.1.44 the Linux helper is a root system service (`farlink-host.service` in `/etc/systemd/system`)
 instead of a service of the desktop user. Nobody needs to be signed in any more, and automatic login is no
 longer needed: after a restart or a Wake-on-LAN wake you get the sign-in screen and can sign in remotely.
 
@@ -135,7 +135,7 @@ longer needed: after a restart or a Wake-on-LAN wake you get the sign-in screen 
 * The helper runs as root, like the SYSTEM service on Windows: the shell runs as root (it starts in the
   signed-in person's home), and uploaded files get the owner of the folder they land in.
 
-**Moving a computer installed before 0.1.43.** Self-update can't do it (the old helper runs as the desktop
+**Moving a computer installed before 0.1.44.** Self-update can't do it (the old helper runs as the desktop
 user and can't become root), so run the install command once more, as a user who may use `sudo`:
 
 1. Copy the **Add a computer** command from the web admin (any install link of this server works).
