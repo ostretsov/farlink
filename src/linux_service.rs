@@ -140,7 +140,7 @@ pub fn xauth_candidates(
     }
     all.extend(unnamed);
     if let Some(h) = home {
-        all.push(h.join(".Xauthority"));
+        all.push(PathBuf::from(format!("{}/.Xauthority", h.display())));
     }
     let mut seen = std::collections::HashSet::new();
     all.retain(|p| seen.insert(p.clone()));
@@ -189,7 +189,7 @@ pub fn helper_env(target: &Target) -> Vec<(&'static str, Option<String>)> {
                     ("FARLINK_SESSION_USER", Some(p.name.clone())),
                     ("FARLINK_SESSION_HOME", Some(p.home.display().to_string())),
                     ("PULSE_SERVER", Some(format!("unix:/run/user/{}/pulse/native", p.uid))),
-                    ("PULSE_COOKIE", Some(p.home.join(".config/pulse/cookie").display().to_string())),
+                    ("PULSE_COOKIE", Some(format!("{}/.config/pulse/cookie", p.home.display()))),
                 ]),
                 None => env.extend([
                     ("FARLINK_SESSION_USER", Some(String::new())),

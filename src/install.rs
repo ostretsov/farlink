@@ -399,7 +399,7 @@ pub fn host_linux_plan(server: &str, token: &str, install_id: Option<&str>, here
         steps.push(Step::try_run("pkill", &["-u", &u.name, "-x", "farlink-host"]));
         steps.push(Step::try_run("rm", &["-f", LINUX_USER_UNIT]));
         steps.push(user_ctl(&["daemon-reload"]));
-        let old_cfg = u.home.join(".config/farlink/host.json").display().to_string();
+        let old_cfg = format!("{}/.config/farlink/host.json", u.home.display());
         steps.push(Step::try_run("rm", &["-f", &old_cfg]));
     } else {
         steps.push(Step::try_run("rm", &["-f", LINUX_USER_UNIT]));
