@@ -193,8 +193,21 @@ struct OpenSession {
     controls_changed: bool,
     /// Hidden controls brought back by resting the mouse at the top edge.
     reveal: HashMap<u8, Reveal>,
-    /// Keyboard grabbed while Alt is held, so Alt+Tab reaches the remote computer.
+    /// Keyboard grabbed while Alt is held, so Alt+Tab reaches the remote
+    /// computer (only when `hold` could not be had).
     alt_grab: Option<crate::keygrab::AltGrab>,
+    /// The keyboard, held by the screen window (monitor index) whose picture
+    /// has the mouse, so the Windows key & co. reach the remote computer.
+    hold: Option<(u8, crate::keygrab::KeyboardHold)>,
+    /// The holding window drew its picture this frame (else it is let go).
+    hold_seen: bool,
+    /// The holding window lost the focus at this time (grabbing briefly
+    /// moves the focus out and back in).
+    hold_unfocused: Option<Instant>,
+    /// Holding failed for this window; tried again once the mouse leaves and comes back.
+    hold_failed: Option<u8>,
+    /// The Windows key is down (sent to the remote computer as "Meta").
+    meta: bool,
     /// Last "watching these screens" sent to the helper.
     last_watch: Option<Vec<u8>>,
     /// Open file browser window, if any.
@@ -871,6 +884,21 @@ fn files_window(ui: &mut egui::Ui, s: &mut OpenSession) -> bool {
 }
 
 impl OpenSession {
+    /// Give the keyboard back to the local desktop; the remote Windows key
+    /// is let go if it was down.
+    fn release_hold(&mut self) {
+        if let Some((_, hold)) = self.hold.take() {
+            // Windows: the hook itself sends the release when dropped.
+            let own_meta = hold.meta_down().is_none();
+            drop(hold);
+            if own_meta && self.meta {
+                self.handle.send(SessionMsg::Input { event: InputEvent::Key { key: "Meta".into(), down: false } });
+            }
+            self.meta = false;
+        }
+        self.hold_unfocused = None;
+    }
+
     /// A connection just started, with what the settings remember for `machine_id`.
     fn new(id: u64, handle: SessionHandle, machine_id: Option<String>, name: String, quality: Quality, cfg: &ViewerConfig) -> OpenSession {
         let remembered_remote = machine_id.as_ref().and_then(|id| cfg.files_remote.get(id).cloned()).unwrap_or_default();
@@ -898,6 +926,11 @@ impl OpenSession {
             controls_changed: false,
             reveal: HashMap::new(),
             alt_grab: None,
+            hold: None,
+            hold_seen: false,
+            hold_unfocused: None,
+            hold_failed: None,
+            meta: false,
             last_watch: None,
             files: None,
             mute_toggled: false,
@@ -1021,6 +1054,8 @@ pub fn remote_key(key: egui::Key) -> Option<(&'static str, bool)> {
         K::ArrowDown => "ArrowDown",
         K::ArrowLeft => "ArrowLeft",
         K::ArrowRight => "ArrowRight",
+        // The Windows key.
+        K::SuperLeft | K::SuperRight => "Meta",
         other => other.name(),
     };
     crate::keys::keysym(name)?;
@@ -1042,6 +1077,7 @@ pub fn map_events(
     visible: Rect,
     mon: u8,
     prev_mods: &mut egui::Modifiers,
+    meta: &mut bool,
     mods: egui::Modifiers,
     keyboard: bool,
 ) -> Vec<InputEvent> {
@@ -1103,13 +1139,20 @@ pub fn map_events(
                 out.push(InputEvent::Scroll { dx: s.x, dy: s.y });
             }
             egui::Event::Key { key, pressed, modifiers, .. } if keyboard => {
-                if let Some((name, texty)) = remote_key(*key)
-                    && (!texty || modifiers.ctrl || modifiers.alt)
-                {
-                    out.push(InputEvent::Key { key: name.into(), down: *pressed });
+                if let Some((name, texty)) = remote_key(*key) {
+                    if name == "Meta" {
+                        if *meta == *pressed {
+                            continue; // key repeat, or already sent by the hook
+                        }
+                        *meta = *pressed;
+                    }
+                    // With the Windows key down letters are shortcuts (Win+R, Win+E…): keys, not text.
+                    if !texty || modifiers.ctrl || modifiers.alt || *meta {
+                        out.push(InputEvent::Key { key: name.into(), down: *pressed });
+                    }
                 }
             }
-            egui::Event::Text(t) if keyboard && !mods.ctrl && !mods.alt => {
+            egui::Event::Text(t) if keyboard && !mods.ctrl && !mods.alt && !*meta => {
                 out.push(InputEvent::Text { text: t.clone() });
             }
             egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if keyboard => {
@@ -3475,6 +3518,11 @@ impl ViewerApp {
         let mut files_moved = false;
         let mut mute_changed = false;
         for s in &mut self.sessions {
+            // The window holding the keyboard didn't draw its picture last
+            // frame (closed, view only, gone): give the keyboard back.
+            if !std::mem::take(&mut s.hold_seen) {
+                s.release_hold();
+            }
             if std::mem::take(&mut s.controls_changed)
                 && let Some(key) = s.key.clone()
             {
@@ -4327,6 +4375,7 @@ fn screen_picture(
         return;
     }
     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+    hold_keyboard(s, mon.index, focused, local.is_some());
     let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
     // Text copied here reaches the remote clipboard before the keys that
     // paste it: on Ctrl+V, and when this window gets the keyboard (so the
@@ -4351,8 +4400,11 @@ fn screen_picture(
         s.mods = egui::Modifiers { alt: true, shift: held.shift, ctrl: held.ctrl, ..s.mods };
     }
     let grabbed = s.alt_grab.is_some();
-    let alt_pressed = focused && !grabbed && mods.alt && !s.mods.alt && local.is_some();
-    for ev in map_events(&events, rect, visible, mon.index, &mut s.mods, mods, focused && !grabbed) {
+    let alt_pressed = focused && !grabbed && s.hold.is_none() && mods.alt && !s.mods.alt && local.is_some();
+    if let Some(m) = s.hold.as_ref().and_then(|(_, h)| h.meta_down()) {
+        s.meta = m;
+    }
+    for ev in map_events(&events, rect, visible, mon.index, &mut s.mods, &mut s.meta, mods, focused && !grabbed) {
         match ev {
             InputEvent::Scroll { dx, dy } => {
                 if !hovering {
@@ -4375,6 +4427,60 @@ fn screen_picture(
     if s.alt_grab.is_some() {
         // Look again for the grab's end (nothing else wakes the window then).
         ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+/// How long the holding window may seem unfocused before the keyboard is
+/// given back: grabbing it moves the focus out and in again at once.
+const HOLD_FOCUS_BLIP: Duration = Duration::from_millis(300);
+
+/// The keyboard goes to the remote computer while the mouse is on this
+/// window's picture (control mode, window focused): see
+/// [`crate::keygrab::KeyboardHold`]. Moving the mouse off the picture gives
+/// it back.
+fn hold_keyboard(s: &mut OpenSession, mon: u8, focused: bool, on_picture: bool) {
+    let owns = s.hold.as_ref().is_some_and(|(m, _)| *m == mon);
+    if owns {
+        if focused {
+            s.hold_unfocused = None;
+        } else if s.hold_unfocused.is_none() {
+            s.hold_unfocused = Some(Instant::now());
+        }
+    }
+    let blip = s.hold_unfocused.is_some_and(|t| t.elapsed() < HOLD_FOCUS_BLIP);
+    let want = on_picture && (focused || (owns && blip));
+    if !on_picture && s.hold_failed == Some(mon) {
+        s.hold_failed = None;
+    }
+    if owns && !want {
+        s.release_hold();
+    } else if want && !owns && focused && s.alt_grab.is_none() && s.hold_failed != Some(mon) {
+        s.release_hold();
+        match crate::keygrab::KeyboardHold::start(x_display(), s.handle.input_sender()) {
+            Some(h) => s.hold = Some((mon, h)),
+            None => s.hold_failed = Some(mon),
+        }
+    }
+    if s.hold.as_ref().is_some_and(|(m, _)| *m == mon) {
+        s.hold_seen = true;
+    }
+}
+
+/// winit's X display (Linux), for holding the keyboard: set by
+/// [`remember_display`] at the start of every frame.
+static X_DISPLAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn x_display() -> Option<usize> {
+    Some(X_DISPLAY.load(std::sync::atomic::Ordering::Relaxed)).filter(|d| *d != 0)
+}
+
+fn remember_display(frame: &eframe::Frame) {
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    if let Ok(h) = frame.display_handle()
+        && let RawDisplayHandle::Xlib(x) = h.as_raw()
+        && let Some(d) = x.display
+    {
+        X_DISPLAY.store(d.as_ptr() as usize, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -4404,8 +4510,9 @@ fn draw_remote_pointer(ui: &egui::Ui, s: &OpenSession, mon: &MonitorInfo, rect: 
 }
 
 impl eframe::App for ViewerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        remember_display(frame);
         self.size_main_window(&ctx);
         self.tray_step(&ctx);
         self.poll_jobs(&ctx);
@@ -5666,7 +5773,7 @@ mod tests {
             egui::Event::PointerMoved(Pos2::new(200.0, 100.0)),
             egui::Event::PointerMoved(Pos2::new(900.0, 900.0)), // outside: ignored
         ];
-        let out = map_events(&evs, rect(), rect(), 1, &mut prev, egui::Modifiers::default(), true);
+        let out = map_events(&evs, rect(), rect(), 1, &mut prev, &mut false, egui::Modifiers::default(), true);
         assert_eq!(out, vec![InputEvent::MouseMove { mon: 1, x: 0.5, y: 0.5 }], "only the last move inside is sent");
     }
 
@@ -5685,7 +5792,7 @@ mod tests {
             pressed: false,
             modifiers: Default::default(),
         };
-        let out = map_events(&[press_out, release_out], rect(), rect(), 0, &mut prev, Default::default(), true);
+        let out = map_events(&[press_out, release_out], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
         assert_eq!(out, vec![InputEvent::MouseButton { mon: 0, x: 0.0, y: 0.0, button: MouseButton::Right, down: false }]);
     }
 
@@ -5695,11 +5802,11 @@ mod tests {
         let both = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
         let at = rect().center();
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: both };
-        let out = map_events(&[button(true), button(false)], rect(), rect(), 1, &mut prev, both, false);
+        let out = map_events(&[button(true), button(false)], rect(), rect(), 1, &mut prev, &mut false, both, false);
         assert_eq!(out, vec![InputEvent::Ping { mon: 1, x: 0.5, y: 0.5 }], "one ping, no click");
         // Outside the picture: nothing.
         let out_press = egui::Event::PointerButton { pos: Pos2::new(-5.0, -5.0), button: egui::PointerButton::Primary, pressed: true, modifiers: both };
-        assert!(map_events(&[out_press], rect(), rect(), 1, &mut prev, both, false).is_empty());
+        assert!(map_events(&[out_press], rect(), rect(), 1, &mut prev, &mut false, both, false).is_empty());
     }
 
     #[test]
@@ -5709,7 +5816,7 @@ mod tests {
         let press = |button, modifiers| egui::Event::PointerButton { pos: at, button, pressed: true, modifiers };
         let ctrl_shift = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
         let pinged = |ev: egui::Event, prev: &mut egui::Modifiers| {
-            map_events(&[ev], rect(), rect(), 0, prev, Default::default(), false).iter().any(|e| matches!(e, InputEvent::Ping { .. }))
+            map_events(&[ev], rect(), rect(), 0, prev, &mut false, Default::default(), false).iter().any(|e| matches!(e, InputEvent::Ping { .. }))
         };
         assert!(!pinged(press(egui::PointerButton::Primary, Default::default()), &mut prev), "plain click");
         assert!(!pinged(press(egui::PointerButton::Primary, egui::Modifiers { ctrl: true, command: true, ..Default::default() }), &mut prev));
@@ -5717,8 +5824,58 @@ mod tests {
         assert!(!pinged(press(egui::PointerButton::Primary, egui::Modifiers { alt: true, ..ctrl_shift }), &mut prev), "Ctrl+Alt+Shift");
         assert!(!pinged(press(egui::PointerButton::Secondary, ctrl_shift), &mut prev), "right button");
         // A Ctrl+Shift right click is still an ordinary click.
-        let out = map_events(&[press(egui::PointerButton::Secondary, ctrl_shift)], rect(), rect(), 0, &mut prev, Default::default(), false);
+        let out = map_events(&[press(egui::PointerButton::Secondary, ctrl_shift)], rect(), rect(), 0, &mut prev, &mut false, Default::default(), false);
         assert!(matches!(out[..], [InputEvent::MouseButton { button: MouseButton::Right, down: true, .. }]), "{out:?}");
+    }
+
+    #[test]
+    fn the_windows_key_goes_as_meta_and_makes_letters_shortcuts() {
+        let mut prev = egui::Modifiers::default();
+        let mut meta = false;
+        let key = |k, pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let k = |name: &str, down| InputEvent::Key { key: name.into(), down };
+        let mut map = |evs: &[egui::Event], meta: &mut bool| map_events(evs, rect(), rect(), 0, &mut prev, meta, Default::default(), true);
+
+        assert_eq!(remote_key(egui::Key::SuperLeft), Some(("Meta", false)));
+        assert_eq!(remote_key(egui::Key::SuperRight), Some(("Meta", false)));
+        // Win+R: the R is a key, its text is not typed.
+        let out = map(&[key(egui::Key::SuperLeft, true), key(egui::Key::R, true), egui::Event::Text("r".into()), key(egui::Key::R, false)], &mut meta);
+        assert_eq!(out, vec![k("Meta", true), k("R", true), k("R", false)]);
+        assert!(meta);
+        // Held down: repeats are not sent again.
+        assert!(map(&[key(egui::Key::SuperLeft, true)], &mut meta).is_empty());
+        let out = map(&[key(egui::Key::SuperLeft, false)], &mut meta);
+        assert_eq!(out, vec![k("Meta", false)]);
+        assert!(!meta);
+        // Let go: letters are text again.
+        let out = map(&[key(egui::Key::R, true), egui::Event::Text("r".into())], &mut meta);
+        assert_eq!(out, vec![InputEvent::Text { text: "r".into() }]);
+        // Already down from the Windows hook: the window's own event is not sent twice.
+        let mut meta = true;
+        assert!(map(&[key(egui::Key::SuperLeft, true)], &mut meta).is_empty());
+        // Not this window's keyboard: nothing.
+        let mut meta = false;
+        assert!(map_events(&[key(egui::Key::SuperLeft, true)], rect(), rect(), 0, &mut prev, &mut meta, Default::default(), false).is_empty());
+        assert!(!meta);
+    }
+
+    #[test]
+    fn the_keyboard_is_held_only_while_the_mouse_is_on_a_focused_picture() {
+        let mut s = demo_session(1, None, &ViewerConfig::default());
+        // The test has no X display: holding fails, and is not tried again
+        // until the mouse leaves the picture.
+        hold_keyboard(&mut s, 0, true, true);
+        assert!(s.hold.is_none());
+        assert_eq!(s.hold_failed, Some(0));
+        hold_keyboard(&mut s, 0, true, false);
+        assert_eq!(s.hold_failed, None);
+        // Unfocused or off the picture: not even tried.
+        hold_keyboard(&mut s, 1, false, true);
+        assert_eq!(s.hold_failed, None);
+        // Letting go with the Windows key down releases it over there.
+        s.meta = true;
+        s.release_hold();
+        assert!(s.meta, "nothing was held, so nothing is let go");
     }
 
     #[test]
@@ -5733,21 +5890,22 @@ mod tests {
             rect(),
             0,
             &mut prev,
+            &mut false,
             Default::default(),
             true,
         );
         assert_eq!(out, vec![InputEvent::Text { text: "a".into() }, InputEvent::Key { key: "Enter".into(), down: true }]);
         // Ctrl pressed: modifier goes down, Ctrl+S sent as key.
-        let out = map_events(&[key(egui::Key::S, ctrl)], rect(), rect(), 0, &mut prev, ctrl, true);
+        let out = map_events(&[key(egui::Key::S, ctrl)], rect(), rect(), 0, &mut prev, &mut false, ctrl, true);
         assert_eq!(out, vec![InputEvent::Key { key: "Control".into(), down: true }, InputEvent::Key { key: "S".into(), down: true }]);
         // Ctrl released.
-        let out = map_events(&[], rect(), rect(), 0, &mut prev, Default::default(), true);
+        let out = map_events(&[], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
         assert_eq!(out, vec![InputEvent::Key { key: "Control".into(), down: false }]);
         // Copy shortcut becomes C.
-        let out = map_events(&[egui::Event::Copy], rect(), rect(), 0, &mut prev, Default::default(), true);
+        let out = map_events(&[egui::Event::Copy], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
         assert_eq!(out.len(), 2);
         // No keyboard when window not focused.
-        assert!(map_events(&[egui::Event::Text("x".into())], rect(), rect(), 0, &mut prev, Default::default(), false).is_empty());
+        assert!(map_events(&[egui::Event::Text("x".into())], rect(), rect(), 0, &mut prev, &mut false, Default::default(), false).is_empty());
     }
 
     #[test]
@@ -5763,7 +5921,7 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
             modifiers: Default::default(),
         };
-        let out = map_events(&[wheel], rect(), rect(), 0, &mut prev, Default::default(), true);
+        let out = map_events(&[wheel], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
         assert_eq!(out, vec![InputEvent::Scroll { dx: 0.0, dy: 2.0 }]);
     }
 
@@ -5778,7 +5936,7 @@ mod tests {
             pressed: true,
             modifiers: Default::default(),
         };
-        let out = map_events(&[press(150.0), press(250.0)], rect(), visible, 0, &mut prev, Default::default(), true);
+        let out = map_events(&[press(150.0), press(250.0)], rect(), visible, 0, &mut prev, &mut false, Default::default(), true);
         assert_eq!(out, vec![InputEvent::MouseButton { mon: 0, x: 0.75, y: 0.5, button: MouseButton::Left, down: true }]);
     }
 
@@ -6045,7 +6203,7 @@ mod tests {
             modifiers: Default::default(),
         };
         let mut prev = egui::Modifiers::default();
-        assert!(map_events(&[press], visible, cut, 0, &mut prev, Default::default(), true).is_empty());
+        assert!(map_events(&[press], visible, cut, 0, &mut prev, &mut false, Default::default(), true).is_empty());
     }
 
     #[test]

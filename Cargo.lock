@@ -1322,6 +1322,7 @@ dependencies = [
  "png",
  "quinn",
  "rand 0.10.3",
+ "raw-window-handle",
  "rcgen",
  "rustls",
  "rustls-acme",
@@ -1336,6 +1337,7 @@ dependencies = [
  "windows",
  "windows-service",
  "windows-sys 0.61.2",
+ "x11-dl",
  "x11rb 0.14.0",
 ]
 

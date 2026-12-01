@@ -101,6 +101,192 @@ impl Drop for AltGrab {
     }
 }
 
+/// The keyboard of a screen window, held while the mouse is on the remote
+/// picture (control mode), so that keys the local desktop keeps for itself
+/// reach the remote computer: the Windows key above all (GNOME takes it for
+/// Activities before any app sees it, Windows opens the Start menu).
+///
+/// Linux (X11): an active keyboard grab made on winit's own X connection
+/// with `owner_events`, so the keys still arrive as ordinary window events
+/// (text and keyboard layouts work as always) but the desktop's own
+/// shortcuts can't take them. It has to be in place before the key goes
+/// down: once GNOME has taken Super, nobody else can grab.
+/// Windows: a low-level keyboard hook that takes only the Windows keys and
+/// sends them itself (never run on real Windows).
+/// Dropping it gives the keyboard back.
+pub struct KeyboardHold {
+    #[cfg(target_os = "linux")]
+    _grab: xhold::Grab,
+    #[cfg(windows)]
+    _hook: winhook::Hook,
+}
+
+impl KeyboardHold {
+    /// `display`: the address of winit's X `Display` (Linux; from the
+    /// window's display handle). `send`: input for the remote computer
+    /// (Windows: the Windows keys the hook takes).
+    pub fn start(display: Option<usize>, send: impl Fn(InputEvent) + Send + 'static) -> Option<KeyboardHold> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = send;
+            let grab = xhold::Grab::start(display?).map_err(|e| log::debug!("keyboard not held: {e:#}")).ok()?;
+            Some(KeyboardHold { _grab: grab })
+        }
+        #[cfg(windows)]
+        {
+            let _ = display;
+            Some(KeyboardHold { _hook: winhook::Hook::start(Box::new(send)) })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (display, send);
+            None
+        }
+    }
+
+    /// Whether the Windows key is down, when the hold sees that itself
+    /// (Windows: the hook takes the key before the window does). `None`:
+    /// the window's own key events say it (Linux).
+    pub fn meta_down(&self) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            return Some(winhook::meta_down());
+        }
+        #[allow(unreachable_code)]
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod xhold {
+    use anyhow::{Context, Result, bail};
+    use std::sync::OnceLock;
+    use x11_dl::xlib;
+
+    /// libX11, loaded once (winit has it loaded already).
+    pub fn lib() -> Option<&'static xlib::Xlib> {
+        static LIB: OnceLock<Option<xlib::Xlib>> = OnceLock::new();
+        LIB.get_or_init(|| xlib::Xlib::open().ok()).as_ref()
+    }
+
+    /// An active grab on the focused window, on the window's own connection.
+    /// Made and let go on the thread that runs winit's event loop.
+    pub struct Grab {
+        dpy: usize,
+    }
+
+    impl Grab {
+        pub fn start(dpy: usize) -> Result<Grab> {
+            let x = lib().context("libX11 not loaded")?;
+            let d = dpy as *mut xlib::Display;
+            let (mut focus, mut revert) = (0, 0);
+            // SAFETY: `d` is winit's open display, used on its own thread.
+            unsafe { (x.XGetInputFocus)(d, &mut focus, &mut revert) };
+            // 0 = None, 1 = PointerRoot.
+            if focus <= 1 {
+                bail!("no window has the keyboard");
+            }
+            let status = unsafe {
+                let s = (x.XGrabKeyboard)(d, focus, xlib::True, xlib::GrabModeAsync, xlib::GrabModeAsync, xlib::CurrentTime);
+                (x.XFlush)(d);
+                s
+            };
+            if status != xlib::GrabSuccess {
+                bail!("keyboard grab refused ({status})");
+            }
+            Ok(Grab { dpy })
+        }
+    }
+
+    impl Drop for Grab {
+        fn drop(&mut self) {
+            if let Some(x) = lib() {
+                let d = self.dpy as *mut xlib::Display;
+                // SAFETY: as in `start`; the display outlives the windows.
+                unsafe {
+                    (x.XUngrabKeyboard)(d, xlib::CurrentTime);
+                    (x.XFlush)(d);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod winhook {
+    use super::*;
+    use std::sync::Once;
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    };
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static META: AtomicBool = AtomicBool::new(false);
+    static SEND: Mutex<Option<Box<dyn Fn(InputEvent) + Send>>> = Mutex::new(None);
+
+    pub fn meta_down() -> bool {
+        META.load(Ordering::SeqCst)
+    }
+
+    /// The hook lives on its own thread for the whole run; it only acts
+    /// while a [`Hook`] exists.
+    pub struct Hook;
+
+    impl Hook {
+        pub fn start(send: Box<dyn Fn(InputEvent) + Send>) -> Hook {
+            static INSTALL: Once = Once::new();
+            INSTALL.call_once(|| {
+                let _ = std::thread::Builder::new().name("win-key-hook".into()).spawn(|| unsafe {
+                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(std::ptr::null()), 0);
+                    if hook.is_null() {
+                        log::warn!("Windows key hook not installed");
+                        return;
+                    }
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                });
+            });
+            *SEND.lock().unwrap() = Some(send);
+            ACTIVE.store(true, Ordering::SeqCst);
+            Hook
+        }
+    }
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::SeqCst);
+            let send = SEND.lock().unwrap().take();
+            // Never leave the remote Windows key down.
+            if META.swap(false, Ordering::SeqCst)
+                && let Some(send) = send
+            {
+                send(InputEvent::Key { key: "Meta".into(), down: false });
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) {
+            // SAFETY: for WH_KEYBOARD_LL, `l` points at a KBDLLHOOKSTRUCT.
+            let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
+            if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
+                let down = matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if META.swap(down, Ordering::SeqCst) != down
+                    && let Some(send) = SEND.lock().unwrap().as_ref()
+                {
+                    send(InputEvent::Key { key: "Meta".into(), down });
+                }
+                // Taken: no Start menu here.
+                return 1;
+            }
+        }
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod x11 {
     use super::*;
@@ -345,6 +531,74 @@ mod tests {
         assert_eq!(f.key(0x6c1, true), (None, false), "no key name");
         assert_eq!(f.key(0xff1b, true), (key("Escape", true), false));
         assert_eq!(f.key(0x66, true), (key("F", true), false));
+    }
+
+    /// Needs a real X11 desktop: `cargo test -- --ignored x11_windows_key`.
+    /// A window of its own on an Xlib connection (as winit's), holding the
+    /// keyboard: the Windows key pressed with XTest must come to that window
+    /// as ordinary key events. Without the hold GNOME takes it for
+    /// Activities and the window gets only a FocusOut.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn x11_windows_key_reaches_a_holding_window() {
+        use std::time::{Duration, Instant};
+        use x11_dl::{xlib, xtest};
+
+        let x = xhold::lib().expect("libX11");
+        let xt = xtest::Xf86vmode::open().expect("libXtst");
+        unsafe {
+            let d = (x.XOpenDisplay)(std::ptr::null());
+            assert!(!d.is_null(), "no X display");
+            let root = (x.XDefaultRootWindow)(d);
+            let win = (x.XCreateSimpleWindow)(d, root, 0, 0, 200, 100, 0, 0, 0);
+            (x.XSelectInput)(d, win, xlib::KeyPressMask | xlib::KeyReleaseMask);
+            (x.XMapWindow)(d, win);
+            (x.XSync)(d, xlib::False);
+            std::thread::sleep(Duration::from_millis(300));
+            (x.XSetInputFocus)(d, win, xlib::RevertToParent, xlib::CurrentTime);
+            (x.XSync)(d, xlib::False);
+            std::thread::sleep(Duration::from_millis(100));
+
+            let hold = KeyboardHold::start(Some(d as usize), |_| {}).expect("keyboard held");
+            let sup = (x.XKeysymToKeycode)(d, 0xffeb); // Super_L
+            for down in [xlib::True, xlib::False] {
+                (xt.XTestFakeKeyEvent)(d, sup as u32, down, xlib::CurrentTime);
+                (x.XSync)(d, xlib::False);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let mut got = Vec::new();
+            let t0 = Instant::now();
+            while got.len() < 2 && t0.elapsed() < Duration::from_secs(2) {
+                while (x.XPending)(d) > 0 {
+                    let mut ev: xlib::XEvent = std::mem::zeroed();
+                    (x.XNextEvent)(d, &mut ev);
+                    let ty = ev.get_type();
+                    if ty == xlib::KeyPress || ty == xlib::KeyRelease {
+                        got.push((ty == xlib::KeyPress, ev.key.keycode, ev.key.window));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(hold);
+            (x.XSync)(d, xlib::False);
+            // Given back: another program may grab the keyboard again.
+            let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).unwrap();
+            use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus};
+            let other_root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
+            let status = conn
+                .grab_keyboard(false, other_root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .status;
+            let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            let _ = x11rb::connection::Connection::flush(&conn);
+            (x.XDestroyWindow)(d, win);
+            (x.XCloseDisplay)(d);
+            assert_eq!(got, vec![(true, sup as u32, win), (false, sup as u32, win)]);
+            assert_eq!(status, GrabStatus::SUCCESS, "the keyboard was given back");
+        }
     }
 
     /// Needs a real X11 desktop: `cargo test -- --ignored x11_alt_tab`.
