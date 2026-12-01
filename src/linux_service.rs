@@ -44,6 +44,9 @@ pub struct SessionInfo {
     pub state: String,
     pub remote: bool,
     pub leader: u32,
+    /// `XAUTHORITY` of the session's programs, when the display had to be
+    /// found from them (`session_display`).
+    pub xauthority: Option<String>,
 }
 
 impl SessionInfo {
@@ -83,6 +86,7 @@ pub fn parse_session(text: &str) -> Option<SessionInfo> {
         state: get("State"),
         remote: get("Remote") == "yes",
         leader: get("Leader").parse().unwrap_or(0),
+        xauthority: None,
     })
 }
 
@@ -114,8 +118,55 @@ pub fn environ_value(environ: &[u8], key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A process as far as finding a session's display goes.
+#[derive(Debug, Clone, Default)]
+pub struct ProcEnv {
+    pub uid: u32,
+    /// `/proc/PID/cgroup`.
+    pub cgroup: String,
+    /// `/proc/PID/environ`.
+    pub environ: Vec<u8>,
+}
+
+/// The display (and the cookie named with it) of an X11 session logind
+/// knows no display for: GDM starts Xorg with `-displayfd` and never tells
+/// logind (`Display=` stays empty). The session's own programs have it in
+/// their environment: first those in the session's scope
+/// (`session-ID.scope`), else the same user's (GNOME's systemd user units),
+/// the display most of them name. Only local displays (`:N`).
+pub fn session_display(procs: &[ProcEnv], session_id: &str, uid: u32) -> Option<(String, Option<String>)> {
+    let scope = format!("/session-{session_id}.scope");
+    let local = |p: &ProcEnv| {
+        environ_value(&p.environ, "DISPLAY")
+            .filter(|d| d.starts_with(':'))
+            .map(|d| (d, environ_value(&p.environ, "XAUTHORITY")))
+    };
+    let pick = |found: Vec<(String, Option<String>)>| -> Option<(String, Option<String>)> {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for (d, _) in &found {
+            match counts.iter_mut().find(|(c, _)| c == d) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((d.clone(), 1)),
+            }
+        }
+        let best = counts.iter().max_by_key(|(_, n)| *n)?.0.clone();
+        let xauth = found.iter().filter(|(d, _)| *d == best).find_map(|(_, x)| x.clone());
+        Some((best, xauth))
+    };
+    let in_scope: Vec<_> = procs
+        .iter()
+        .filter(|p| p.uid == uid && p.cgroup.lines().any(|l| l.ends_with(&scope)))
+        .filter_map(local)
+        .collect();
+    if !in_scope.is_empty() {
+        return pick(in_scope);
+    }
+    pick(procs.iter().filter(|p| p.uid == uid).filter_map(local).collect())
+}
+
 /// Cookies that may open `display`, best first, without repeats: the X
-/// server naming this display, the session leader's `XAUTHORITY`, GDM's
+/// server naming this display, the session programs' and the session
+/// leader's `XAUTHORITY`, GDM's
 /// per-user file, X servers that name no display, `~/.Xauthority`.
 pub fn xauth_candidates(
     display: &str,
@@ -123,6 +174,7 @@ pub fn xauth_candidates(
     home: Option<&Path>,
     xservers: &[Vec<String>],
     leader_environ: Option<&[u8]>,
+    session_xauthority: Option<&str>,
 ) -> Vec<PathBuf> {
     let mut exact = Vec::new();
     let mut unnamed = Vec::new();
@@ -132,6 +184,9 @@ pub fn xauth_candidates(
         }
     }
     let mut all = exact;
+    if let Some(v) = session_xauthority {
+        all.push(PathBuf::from(v));
+    }
     if let Some(v) = leader_environ.and_then(|e| environ_value(e, "XAUTHORITY")) {
         all.push(PathBuf::from(v));
     }
@@ -294,6 +349,41 @@ mod imp {
             .collect()
     }
 
+    fn processes() -> Vec<ProcEnv> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        dir.filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|e| {
+                let p = e.path();
+                Some(ProcEnv {
+                    uid: std::fs::metadata(&p).ok()?.uid(),
+                    cgroup: std::fs::read_to_string(p.join("cgroup")).unwrap_or_default(),
+                    environ: std::fs::read(p.join("environ")).ok()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Fill in the display of an X11 session logind has none for (GDM),
+    /// remembered per session so `/proc` is not read every second.
+    fn complete(mut s: SessionInfo, known: &mut Option<(String, String, Option<String>)>) -> SessionInfo {
+        if s.kind != "x11" || !s.display.is_empty() {
+            return s;
+        }
+        if known.as_ref().is_none_or(|(id, ..)| *id != s.id) {
+            *known = session_display(&processes(), &s.id, s.uid).map(|(d, x)| {
+                log::info!("session {} has no display in logind; its programs use {d}", s.id);
+                (s.id.clone(), d, x)
+            });
+        }
+        if let Some((_, d, x)) = known.as_ref().filter(|(id, ..)| *id == s.id) {
+            s.display = d.clone();
+            s.xauthority = x.clone();
+        }
+        s
+    }
+
     fn person(s: &SessionInfo) -> Option<Person> {
         if s.is_greeter() || s.uid == u32::MAX {
             return None;
@@ -346,6 +436,7 @@ mod imp {
             person.as_ref().map(|p| p.home.as_path()),
             &x_servers(),
             leader_env.as_deref(),
+            s.xauthority.as_deref(),
         );
         let xauthority = candidates.into_iter().find(|c| opens(exe, &s.display, c))?;
         Some(Target::Desktop { session: s.id.clone(), display: s.display.clone(), xauthority, person })
@@ -399,6 +490,8 @@ mod imp {
         // Session whose display could not be opened, and when it was tried.
         let mut unusable: Option<(String, Instant)> = None;
         let mut last_active: Option<String> = None;
+        // Display found from the session's programs (session id, display, cookie).
+        let mut found: Option<(String, String, Option<String>)> = None;
         loop {
             if let Some(r) = &mut running
                 && let Ok(Some(status)) = r.child.try_wait()
@@ -411,7 +504,7 @@ mod imp {
                 log::warn!("the helper stopped ({status}); starting it again");
                 std::thread::sleep(Duration::from_secs(2));
             }
-            let active = active_session_id().and_then(|id| session_info(&id));
+            let active = active_session_id().and_then(|id| session_info(&id)).map(|s| complete(s, &mut found));
             let id = active.as_ref().map(|s| s.id.clone());
             if id != last_active {
                 match &active {
@@ -550,7 +643,7 @@ mod tests {
             args("/usr/lib/xorg/Xorg :0 -auth /var/run/lightdm/root/:0"),
         ];
         let env = b"HOME=/home/v\0XAUTHORITY=/home/v/.Xauthority\0DISPLAY=:0\0";
-        let c = xauth_candidates(":0", 1000, Some(Path::new("/home/v")), &servers, Some(env));
+        let c = xauth_candidates(":0", 1000, Some(Path::new("/home/v")), &servers, Some(env), None);
         let c: Vec<String> = c.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(
             c,
@@ -562,8 +655,49 @@ mod tests {
             ]
         );
         // The greeter (no person, no home).
-        let c = xauth_candidates(":0", 127, None, &servers[..1], None);
+        let c = xauth_candidates(":0", 127, None, &servers[..1], None, None);
         assert_eq!(c, [PathBuf::from("/run/user/127/gdm/Xauthority")]);
+    }
+
+    fn proc_env(uid: u32, cgroup: &str, env: &str) -> ProcEnv {
+        ProcEnv { uid, cgroup: cgroup.into(), environ: env.replace(' ', "\0").into_bytes() }
+    }
+
+    #[test]
+    fn gdm_session_display_comes_from_its_programs() {
+        // What velox-desktop showed: logind Display= empty, Xorg -displayfd.
+        let scope = "0::/user.slice/user-1000.slice/session-1.scope";
+        let user_unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/org.gnome.Shell@x11.service";
+        let procs = vec![
+            proc_env(1000, scope, "HOME=/home/velox"), // Xorg itself: no DISPLAY
+            proc_env(1000, scope, "DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority"),
+            proc_env(1000, user_unit, "DISPLAY=:0"),
+            proc_env(1000, user_unit, "DISPLAY=localhost:10.0"), // ssh -X: not local
+            proc_env(0, scope, "DISPLAY=:5"), // another user's process
+        ];
+        assert_eq!(
+            session_display(&procs, "1", 1000),
+            Some((":0".into(), Some("/run/user/1000/gdm/Xauthority".into())))
+        );
+        // Nothing in the session's scope names it: the user's programs do.
+        let procs = vec![
+            proc_env(1000, user_unit, "DISPLAY=:1"),
+            proc_env(1000, user_unit, "DISPLAY=:1 XAUTHORITY=/x"),
+            proc_env(1000, user_unit, "DISPLAY=:9"),
+        ];
+        assert_eq!(session_display(&procs, "1", 1000), Some((":1".into(), Some("/x".into()))));
+        // Session 12's scope is not session 1's.
+        let procs = vec![proc_env(1000, "0::/user.slice/user-1000.slice/session-12.scope", "DISPLAY=:2")];
+        assert_eq!(session_display(&procs, "1", 1000), Some((":2".into(), None)));
+        assert_eq!(session_display(&[proc_env(1000, scope, "DISPLAY=localhost:10.0")], "1", 1000), None);
+        assert_eq!(session_display(&[], "1", 1000), None);
+    }
+
+    #[test]
+    fn the_sessions_own_cookie_is_tried_first_after_the_x_server_naming_it() {
+        let gdm = vec![args("/usr/lib/xorg/Xorg vt2 -displayfd 3 -auth /run/user/1000/gdm/Xauthority")];
+        let c = xauth_candidates(":0", 1000, Some(Path::new("/home/velox")), &gdm, None, Some("/run/user/1000/gdm/Xauthority"));
+        assert_eq!(c, [PathBuf::from("/run/user/1000/gdm/Xauthority"), PathBuf::from("/home/velox/.Xauthority")]);
     }
 
     #[test]
