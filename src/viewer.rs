@@ -93,6 +93,8 @@ pub fn run(opts: ViewerOptions) -> eframe::Result<()> {
 
 /// How much bigger than egui's own size all text in the app is drawn.
 const TEXT_SCALE: f32 = 1.2;
+/// Below this many computers the list has no search box and no "online of" count.
+const FEW_COMPUTERS: usize = 5;
 
 fn style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
@@ -2454,6 +2456,11 @@ impl ViewerApp {
             .exact_size(450.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| {
+                // A short list needs no search box and no count.
+                let few = self.overview.as_ref().is_some_and(|o| o.machines.len() < FEW_COMPUTERS);
+                if few {
+                    self.search.clear();
+                } else {
                 // Room on the right for the × that clears the search (only while there is text).
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
@@ -2471,6 +2478,7 @@ impl ViewerApp {
                     }
                 }
                 ui.add_space(6.0);
+                }
                 let Some(ov) = &self.overview else {
                     ui.add_space(20.0);
                     ui.horizontal(|ui| {
@@ -2510,13 +2518,16 @@ impl ViewerApp {
                 let online = ov.machines.iter().filter(|m| m.online).count();
                 let mut locate_to = None;
                 let mut sort_activity = self.cfg.sort_by_activity;
+                if !few || ov.role == "admin" {
                 ui.horizontal(|ui| {
                     let count = if shown == ov.machines.len() {
                         format!("{online} ONLINE OF {}", ov.machines.len())
                     } else {
                         format!("{shown} SHOWN · {online} ONLINE OF {}", ov.machines.len())
                     };
-                    ui.label(RichText::new(count).size(11.0).color(MUTED));
+                    if !few {
+                        ui.label(RichText::new(count).size(11.0).color(MUTED));
+                    }
                     if ov.role == "admin" {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut on = ov.locate;
@@ -2537,6 +2548,7 @@ impl ViewerApp {
                         });
                     }
                 });
+                }
                 // Helpers behind the published version that can be updated right now.
                 let outdated = ov.machines.iter().filter(|m| m.online && !m.up_to_date && !m.updating).count();
                 let mut update_all = false;
@@ -3396,6 +3408,8 @@ impl ViewerApp {
                     Some(Err(mon.clone()))
                 };
                 let can_shoot = tex.is_some() && (session_idx.is_some() || online) && self.job_save_shot.is_none();
+                // People get no screenshot or window-place menu.
+                if !simple {
                 resp.context_menu(|ui| {
                     if ui.add_enabled(can_shoot, egui::Button::new("Take screenshot")).clicked() {
                         if let Some(f) = picture() {
@@ -3421,6 +3435,7 @@ impl ViewerApp {
                         ui.close();
                     }
                 });
+                }
             }
             if let Some((picture, screen)) = shoot {
                 let name = m.name.clone();
@@ -6145,6 +6160,123 @@ mod tests {
         o.user_name = name.into();
         o.role = role.into();
         o
+    }
+
+    /// Every piece of text a frame drew.
+    fn drawn_texts(out: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => into.push((t.galley.text().to_string(), t.pos)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, into)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut all));
+        all
+    }
+
+    /// Draws the computer list and the details card for a few frames, then
+    /// right-clicks just above-right of where `target` was drawn; returns
+    /// the text of the frames after the click.
+    fn right_click_text(app: &mut ViewerApp, ctx: &egui::Context, target: &str, offset: Vec2) -> String {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0));
+        let frame = |app: &mut ViewerApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.machine_list(ui);
+                app.central(ui);
+            });
+            out.textures_delta.clear();
+            drawn_texts(&out)
+        };
+        let mut at = None;
+        for _ in 0..3 {
+            at = frame(app, Vec::new()).into_iter().find(|(t, _)| t == target).map(|(_, p)| p);
+        }
+        let at = at.unwrap_or_else(|| panic!("{target} is not drawn")) + offset;
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        frame(app, vec![egui::Event::PointerMoved(at)]);
+        frame(app, vec![button(true)]);
+        frame(app, vec![button(false)]);
+        let mut seen = String::new();
+        for _ in 0..3 {
+            for (t, _) in frame(app, Vec::new()) {
+                seen.push_str(&t);
+                seen.push('\n');
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_short_list_has_no_search_box_or_count() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0));
+        let texts = |o: Overview, search: &str| {
+            let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+            app.overview = Some(o);
+            app.search = search.into();
+            let mut seen = String::new();
+            for _ in 0..2 {
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| app.machine_list(ui));
+                out.textures_delta.clear();
+                seen = drawn_texts(&out).into_iter().map(|(t, _)| t + "\n").collect();
+            }
+            (seen, app.search)
+        };
+        let full = sample_overview();
+        assert!(full.machines.len() >= FEW_COMPUTERS);
+        let (seen, _) = texts(full.clone(), "");
+        assert!(seen.contains("Search computers") && seen.contains("ONLINE OF"), "{seen}");
+
+        for role in ["admin", "user"] {
+            let mut few = overview_as("Anna", role);
+            few.machines.truncate(FEW_COMPUTERS - 1);
+            let (seen, search) = texts(few, "nothing matches this");
+            assert!(!seen.contains("Search computers") && !seen.contains("ONLINE OF"), "{role}: {seen}");
+            assert!(search.is_empty(), "a search left from a longer list would hide computers with no box to clear it");
+            for m in full.machines.iter().take(FEW_COMPUTERS - 1) {
+                assert!(seen.contains(&m.machine.name), "{role}: {} is listed", m.machine.name);
+            }
+        }
+    }
+
+    #[test]
+    fn people_can_wake_computers_from_the_list() {
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        let mut o = overview_as("Anna", "user");
+        let asleep = o.machines.iter().find(|m| m.can_wake).expect("a sleeping sample computer").machine.name.clone();
+        app.overview = Some(o.clone());
+        let seen = right_click_text(&mut app, &ctx, &asleep, Vec2::new(10.0, 5.0));
+        assert!(seen.contains("Wake up"), "{seen}");
+        assert!(!seen.contains("Rename"), "renaming stays with administrators: {seen}");
+
+        // Administrators get it too, next to their own items.
+        o.role = "admin".into();
+        app.overview = Some(o);
+        let seen = right_click_text(&mut app, &ctx, &asleep, Vec2::new(10.0, 5.0));
+        assert!(seen.contains("Wake up") && seen.contains("Rename"), "{seen}");
+    }
+
+    #[test]
+    fn only_administrators_get_the_screen_preview_menu() {
+        let ctx = egui::Context::default();
+        for role in ["user", "admin"] {
+            let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+            let o = overview_as("Anna", role);
+            let mon = o.machines.iter().find(|m| m.machine.id == "demo-anna").unwrap().machine.monitors[0].clone();
+            app.overview = Some(o);
+            app.selected = Some("demo-anna".into());
+            // People see "Screen 1", administrators the monitor's name and size.
+            let target = if role == "user" { "Screen 1 · main".to_string() } else { format!("{} · main", mon.label()) };
+            // Above the screen's name, inside its picture.
+            let seen = right_click_text(&mut app, &ctx, &target, Vec2::new(20.0, -30.0));
+            let menu = seen.contains("Take screenshot") && seen.contains("Forget window position");
+            assert_eq!(menu, role == "admin", "{role}: {seen}");
+        }
     }
 
     #[test]
