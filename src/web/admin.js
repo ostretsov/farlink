@@ -136,6 +136,7 @@ function render() {
   $('filter').classList.toggle('hidden', !admin && data.machines.length < 8);
   $('mtitle').textContent = admin ? 'Computers' : 'My computers';
   renderServer(admin);
+  renderAnnouncement(admin);
   $('installUrl').textContent = data.install_url;
   const made = data.install_created;
   $('installAge').textContent = made ? 'made ' + ago(data.now - made) : '';
@@ -662,3 +663,52 @@ async function rotate() {
 
 refresh();
 setInterval(refresh, 5000);
+
+// The message for everyone (src/announce.rs): who confirmed it, who is still
+// to see it (people signed in at online computers who haven't), change or stop.
+function renderAnnouncement(admin) {
+  const a = admin ? data.announcement : null;
+  $('annCard').classList.toggle('hidden', !a);
+  $('annBtn').classList.toggle('hidden', !admin || !!a);
+  if (!a) return;
+  const m = a.message;
+  $('annAge').textContent = 'shown since ' + ago(data.now - m.created) + ' · OK after ' + m.read_secs + ' s';
+  $('annAge').title = new Date(m.created * 1000).toLocaleString();
+  $('annTitle').textContent = m.title;
+  $('annText').textContent = m.text;
+  const done = new Set(a.confirmed.map((c) => c.user.trim().toLowerCase()));
+  const waiting = [];
+  for (const pc of data.machines) {
+    const u = pc.online && pc.stats && pc.stats.user;
+    if (u && !done.has(u.trim().toLowerCase())) waiting.push(`${esc(u)} <span class="muted">(${esc(pc.name)})</span>`);
+  }
+  const read = a.confirmed.map((c) => `<span title="${esc(new Date(c.at * 1000).toLocaleString())}">${esc(c.user)} <span class="muted">(${esc(c.computer || 'removed computer')})</span></span>`);
+  $('annWho').innerHTML = `<b>Confirmed by ${read.length}</b>${read.length ? ': ' + read.join(', ') : ''}`
+    + `<br><b>Not yet ${waiting.length}</b>${waiting.length ? ': ' + waiting.join(', ') : ''}`
+    + '<br><small>Shown on Windows computers only.</small>';
+}
+function openAnnounce(change) {
+  const m = change && data.announcement ? data.announcement.message : null;
+  $('annT').value = m ? m.title : '';
+  $('annX').value = m ? m.text : '';
+  $('annS').value = m ? m.read_secs : 5;
+  $('annAgain').classList.toggle('hidden', !m);
+  annDlg.showModal();
+}
+async function sendAnnounce(e) {
+  e.preventDefault();
+  try {
+    await api('POST', '/api/announcement', { title: $('annT').value, text: $('annX').value, read_secs: Number($('annS').value) });
+    annDlg.close();
+    toast('The message is on every computer');
+    refresh();
+  } catch (err) { toast(String(err.message || err)); }
+}
+async function stopAnnounce() {
+  if (!confirm('Take the message away from every computer?')) return;
+  try {
+    await api('DELETE', '/api/announcement');
+    toast('The message is gone from every computer');
+    refresh();
+  } catch (err) { toast(String(err.message || err)); }
+}

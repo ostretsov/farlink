@@ -2256,6 +2256,7 @@ pub fn sample_overview() -> Overview {
             },
         ],
         admin_off: false,
+        announcement: None,
     };
     for (id, tags) in [
         ("demo-office", &["demo-tag-office", "demo-tag-wol"][..]),

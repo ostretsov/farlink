@@ -71,8 +71,13 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     let disks = crate::disk_health::Watch::start(opts.demo);
     // "Someone connected" notices (each viewer once in a while).
     let mut notices = crate::notice::Notices::default();
+    // The administrators' message for everyone stays on screen while the
+    // relay is out of reach.
+    let (mut announcer, mut announce_done) = crate::announce::Announcer::new(opts.demo);
     loop {
         let mut agent = Agent {
+            announcer: &mut announcer,
+            announce_done: &mut announce_done,
             locate: &mut locate,
             locate_clicks: &mut locate_clicks,
             power: &mut power,
@@ -109,6 +114,25 @@ struct Agent<'a> {
     activity: &'a crate::activity::Watch,
     disks: &'a crate::disk_health::Watch,
     notices: &'a mut crate::notice::Notices,
+    announcer: &'a mut crate::announce::Announcer,
+    announce_done: &'a mut tokio::sync::mpsc::UnboundedReceiver<crate::announce::Outcome>,
+}
+
+/// Confirmations of the message for everyone the relay hasn't heard of.
+async fn send_confirmations<S>(
+    sink: &mut S,
+    announcer: &mut crate::announce::Announcer,
+) -> Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    for (id, user) in announcer.take_unsent() {
+        let msg = AgentMsg::AnnounceConfirmed { id, user };
+        sink.send(Message::Text(serde_json::to_string(&msg)?.into()))
+            .await?;
+    }
+    Ok(())
 }
 
 /// After telling the relay the computer is going to sleep, the helper stays
@@ -179,8 +203,17 @@ async fn agent_connection(
     // newer one is made).
     let mut disk_tick = tokio::time::interval(Duration::from_secs(5));
     let mut disks_sent = 0;
+    // Who is signed in is looked at every second while there is a message.
+    let mut announce_tick = tokio::time::interval(Duration::from_secs(1));
+    announce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    send_confirmations(&mut sink, agent.announcer).await?;
     loop {
         tokio::select! {
+            _ = announce_tick.tick() => agent.announcer.tick(Instant::now()),
+            Some(o) = agent.announce_done.recv() => {
+                agent.announcer.outcome(o, Instant::now());
+                send_confirmations(&mut sink, agent.announcer).await?;
+            }
             _ = disk_tick.tick() => {
                 if let Some((n, disks)) = agent.disks.newer_than(disks_sent) {
                     let msg = AgentMsg::DiskHealth { disks };
@@ -279,6 +312,10 @@ async fn agent_connection(
                         let _ = preview_tx.send((req, full));
                     }
                     AgentMsg::Locate { on } => agent.locate.set(on),
+                    AgentMsg::Announce { message, confirmed } => {
+                        agent.announcer.set(message, confirmed);
+                        agent.announcer.tick(Instant::now());
+                    }
                     AgentMsg::Wake { macs, to } => {
                         // Another computer in this LAN is asleep: send its magic packet.
                         tokio::task::spawn_blocking(move || {

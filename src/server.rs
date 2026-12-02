@@ -512,6 +512,62 @@ impl Relay {
         }
     }
 
+    /// Tells every connected helper the message for everyone as it is now.
+    fn tell_announcement(&self) {
+        let msg = self.read_store(|s| s.announce_msg());
+        for a in self.agents.lock().unwrap().values() {
+            let _ = a.tx.send(msg.clone());
+        }
+    }
+
+    /// Shows a new message to everyone (replacing the one before).
+    pub fn set_announcement(
+        &self,
+        title: &str,
+        text: &str,
+        read_secs: u32,
+    ) -> Result<crate::proto::Announcement, StoreError> {
+        let m = self.with_store(|s| s.set_announcement(title, text, read_secs, now_secs()))?;
+        log::info!("message for everyone: {}", m.title);
+        self.tell_announcement();
+        Ok(m)
+    }
+
+    /// Stops the message: it closes on every computer.
+    pub fn clear_announcement(&self) -> Option<crate::grants::ActiveAnnouncement> {
+        let was = self.with_store(|s| s.clear_announcement());
+        if was.is_some() {
+            log::info!("message for everyone: off");
+        }
+        self.tell_announcement();
+        was
+    }
+
+    /// `user` at this computer pressed OK on the message `id`. Every helper
+    /// hears it, so the same person's message closes on their other
+    /// computers too.
+    fn announcement_confirmed(&self, machine_id: &str, id: &str, user: &str) {
+        if !self.with_store(|s| s.confirm_announcement(id, user, machine_id, now_secs())) {
+            return;
+        }
+        log::info!("{machine_id}: {user} confirmed the message for everyone");
+        self.audit.record(
+            crate::audit::Entry::new("announce_confirmed")
+                .on(machine_id, &self.computer_name(machine_id))
+                .with("person", user)
+                .with(
+                    "title",
+                    self.read_store(|s| {
+                        s.announcement
+                            .as_ref()
+                            .map(|a| a.message.title.clone())
+                            .unwrap_or_default()
+                    }),
+                ),
+        );
+        self.tell_announcement();
+    }
+
     /// The person at this computer clicked its "Locate" icon.
     fn located(&self, machine_id: &str) {
         if self.read_store(|s| s.locate) {
@@ -1066,6 +1122,10 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/shutdown", post(api_shutdown))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
+        .route(
+            "/api/announcement",
+            post(api_announce).delete(api_announce_off),
+        )
         .route("/api/admin/password", post(api_admin_password))
         .route("/api/admin/off", post(api_admin_off))
         .route("/api/users", post(api_create_user))
@@ -2248,6 +2308,47 @@ pub struct Overview {
     /// The built-in "admin" sign-in is turned off (admin only).
     #[serde(default)]
     pub admin_off: bool,
+    /// The message for everyone while it is on, with who confirmed it
+    /// (admin only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<AnnouncementView>,
+}
+
+/// The message for everyone as administrators see it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AnnouncementView {
+    pub message: crate::proto::Announcement,
+    pub confirmed: Vec<ConfirmedView>,
+}
+
+/// Someone pressed OK: who, on which computer (its name now), when.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ConfirmedView {
+    pub user: String,
+    pub machine: String,
+    pub computer: String,
+    pub at: u64,
+}
+
+fn announcement_view(s: &Store) -> Option<AnnouncementView> {
+    let a = s.announcement.as_ref()?;
+    Some(AnnouncementView {
+        message: a.message.clone(),
+        confirmed: a
+            .confirmed
+            .iter()
+            .map(|c| ConfirmedView {
+                user: c.user.clone(),
+                machine: c.machine.clone(),
+                computer: s
+                    .machines
+                    .get(&c.machine)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default(),
+                at: c.at,
+            })
+            .collect(),
+    })
 }
 
 fn admin_role() -> String {
@@ -2337,6 +2438,7 @@ pub fn only_for_user(o: &mut Overview, uid: &str, name: String) {
     o.slow_after_pause_fix = None;
     o.locate = false;
     o.admin_off = false;
+    o.announcement = None;
     o.role = "user".into();
     o.user_id = uid.to_string();
     if !o.server_update.last_check_ok && o.server_update.last_check.is_some() {
@@ -2465,6 +2567,7 @@ pub fn overview(r: &Relay) -> Overview {
         locate: r.read_store(|s| s.locate),
         tags: r.read_store(|s| s.sorted_tags()),
         admin_off: r.read_store(|s| s.admin_off),
+        announcement: r.read_store(announcement_view),
     }
 }
 
@@ -3167,6 +3270,63 @@ async fn api_locate(
     Json(json!({"ok": true, "locate": req.on})).into_response()
 }
 
+#[derive(Deserialize)]
+struct AnnounceReq {
+    title: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default = "announce_read_default")]
+    read_secs: u32,
+}
+
+fn announce_read_default() -> u32 {
+    crate::grants::ANNOUNCE_READ_DEFAULT
+}
+
+/// Shows a message on every computer, on top of everything, until it is
+/// switched off (admin).
+async fn api_announce(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Json(req): Json<AnnounceReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    match r.set_announcement(&req.title, &req.text, req.read_secs) {
+        Ok(m) => {
+            r.audit.record(
+                r.api_entry("announce", &ext, &headers, "")
+                    .with("title", m.title.clone())
+                    .with("text", m.text.clone())
+                    .with("read_secs", m.read_secs),
+            );
+            Json(json!({"ok": true, "message": m})).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// Takes the message away from every computer (admin).
+async fn api_announce_off(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    if let Some(was) = r.clear_announcement() {
+        r.audit.record(
+            r.api_entry("announce_off", &ext, &headers, "")
+                .with("title", was.message.title)
+                .with("confirmed", was.confirmed.len()),
+        );
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
 async fn api_remove_machine(
     State(r): State<Shared>,
     ext: axum::http::Extensions,
@@ -3454,6 +3614,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
     let _ = tx.send(AgentMsg::Locate {
         on: r.read_store(|s| s.locate),
     });
+    let _ = tx.send(r.read_store(|s| s.announce_msg()));
     if let Some(v) = r.release_version()
         && crate::version::is_newer(&v, &version)
     {
@@ -3518,6 +3679,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                         r.update_failed(&id, version, error);
                     }
                     Ok(AgentMsg::Located) => r.located(&id),
+                    Ok(AgentMsg::AnnounceConfirmed { id: msg, user }) => r.announcement_confirmed(&id, &msg, &user),
                     Ok(AgentMsg::Activity { mouse, keys }) => {
                         if let Some(a) = r.agents.lock().unwrap().get_mut(&id).filter(|a| a.conn == conn) {
                             a.activity = Some(crate::activity::Activity { mouse: mouse.max(0.0), keys });
@@ -4073,6 +4235,44 @@ mod tests {
         let saved: Store =
             serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert!(saved.locate, "kept over a restart");
+    }
+
+    #[test]
+    fn the_message_for_everyone_survives_a_restart_and_is_the_admins_to_see() {
+        let dir = crate::util::unique_temp_dir("farlink-announce");
+        let cfg = || ServerConfig {
+            data_dir: dir.clone(),
+            releases_dir: dir.join("releases"),
+            ..Default::default()
+        };
+        let (r, _) = Relay::new(cfg()).unwrap();
+        let m = r.set_announcement("Maintenance", "Tonight", 5).unwrap();
+        r.announcement_confirmed("pc1", &m.id, "Anna");
+        r.announcement_confirmed("pc2", &m.id, "anna");
+        r.announcement_confirmed("pc2", "older", "bob");
+        drop(r);
+
+        let (r, _) = Relay::new(cfg()).unwrap();
+        let o = overview_for(&r, &Who::BUILT_IN);
+        let a = o.announcement.clone().expect("kept over a restart");
+        assert_eq!(a.message, m);
+        assert_eq!(a.confirmed.len(), 1, "one per person, this message only");
+        assert_eq!(
+            (
+                a.confirmed[0].user.as_str(),
+                a.confirmed[0].machine.as_str()
+            ),
+            ("Anna", "pc1")
+        );
+        let mut person = o;
+        only_for_user(&mut person, "u1", "Olga".into());
+        assert!(person.announcement.is_none());
+
+        assert!(r.clear_announcement().is_some());
+        assert!(r.clear_announcement().is_none());
+        drop(r);
+        let (r, _) = Relay::new(cfg()).unwrap();
+        assert!(overview_for(&r, &Who::BUILT_IN).announcement.is_none());
     }
 
     /// Every event the relay writes (its name is a string literal in this

@@ -163,6 +163,11 @@ async fn fake_host_installed(
         AgentMsg::Locate { on } => assert_eq!(on, s.relay.locate_on()),
         other => panic!("expected locate: {other:?}"),
     }
+    // Then the message for everyone (none, or the one that is on).
+    match next_json::<AgentMsg>(&mut ws).await {
+        AgentMsg::Announce { .. } => {}
+        other => panic!("expected the message for everyone: {other:?}"),
+    }
     (ws, machine_id, secret)
 }
 
@@ -5563,4 +5568,119 @@ async fn administrators_restart_and_shut_down_computers() {
     blocking(move || api.power(&real, PowerAction::Restart))
         .await
         .unwrap();
+}
+
+/// The administrators' message for everyone: every helper hears it at once
+/// and on connecting, a person who presses OK is listed (and every helper
+/// hears that), and switching it off closes it everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_for_everyone_reaches_every_helper_and_is_confirmed_per_person() {
+    let s = start_server().await;
+    let (mut front, _, _) = fake_host_with(&s, &s.relay.enroll_token(), "FRONTDESK").await;
+    let path = "/api/announcement";
+    let body = serde_json::json!({"title": "Maintenance tonight", "text": "Save your work before 8 pm.", "read_secs": 1});
+
+    // Administrators only, with a title.
+    assert_eq!(
+        post_json(&s, path, "not-a-session", body.clone()).await.0,
+        401
+    );
+    assert_eq!(delete_as(&s, path, "not-a-session").await.0, 401);
+    let (status, _) = post_json(&s, path, &s.admin, serde_json::json!({"title": " "})).await;
+    assert_eq!(status, 400);
+    quiet(&mut front).await;
+
+    let (status, sent) = post_json(&s, path, &s.admin, body).await;
+    assert_eq!(status, 200, "{sent}");
+    let id = sent["message"]["id"].as_str().unwrap().to_string();
+    match next_json::<AgentMsg>(&mut front).await {
+        AgentMsg::Announce {
+            message: Some(m),
+            confirmed,
+        } => {
+            assert_eq!(
+                (m.id.as_str(), m.title.as_str(), m.read_secs),
+                (id.as_str(), "Maintenance tonight", 1)
+            );
+            assert!(confirmed.is_empty());
+        }
+        other => panic!("expected the message: {other:?}"),
+    }
+    // Five seconds unless the administrator says otherwise.
+    assert_eq!(farlink::grants::ANNOUNCE_READ_DEFAULT, 5);
+
+    // A helper coming online later shows it too; its person ("demo") reads it
+    // and presses OK.
+    let desk = helper_with(&s, s.relay.enroll_token(), "farlink-e2e-announce").await;
+    let o = overview_until(&s, "confirmed", |o| {
+        o.announcement
+            .as_ref()
+            .is_some_and(|a| !a.confirmed.is_empty())
+    })
+    .await;
+    let a = o.announcement.unwrap();
+    assert_eq!(a.message.id, id);
+    assert_eq!(a.confirmed.len(), 1);
+    assert_eq!(
+        (
+            a.confirmed[0].user.as_str(),
+            a.confirmed[0].machine.as_str()
+        ),
+        ("demo", desk.as_str())
+    );
+    assert!(!a.confirmed[0].computer.is_empty());
+    // Every helper hears who confirmed (the same person elsewhere is done).
+    match next_json::<AgentMsg>(&mut front).await {
+        AgentMsg::Announce {
+            message: Some(m),
+            confirmed,
+        } => {
+            assert_eq!(m.id, id);
+            assert_eq!(confirmed, vec!["demo".to_string()]);
+        }
+        other => panic!("expected the confirmation: {other:?}"),
+    }
+    // People don't see it in their overview.
+    let anna = {
+        let (status, _) = post_json(
+            &s,
+            "/api/users",
+            &s.admin,
+            serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        sign_in(&s, "anna", "anna-pass-1").await
+    };
+    let api = farlink::net::Api {
+        server: s.url.clone(),
+        token: anna.clone(),
+    };
+    assert!(
+        blocking(move || api.overview().unwrap())
+            .await
+            .announcement
+            .is_none()
+    );
+
+    // Off: closed everywhere.
+    assert_eq!(delete_as(&s, path, &s.admin).await.0, 200);
+    match next_json::<AgentMsg>(&mut front).await {
+        AgentMsg::Announce { message: None, .. } => {}
+        other => panic!("expected the message to close: {other:?}"),
+    }
+    assert!(s.overview().await.announcement.is_none());
+
+    let (lines, _) = s
+        .relay
+        .audit
+        .search(&farlink::audit::Filter::default(), 100);
+    let log = lines.join("\n");
+    for event in ["announce", "announce_confirmed", "announce_off"] {
+        assert!(
+            log.contains(&format!(r#""event":"{event}""#)),
+            "{event}: {log}"
+        );
+    }
+    assert!(log.contains(r#""person":"demo""#), "{log}");
 }

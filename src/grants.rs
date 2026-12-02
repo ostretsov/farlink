@@ -1,7 +1,7 @@
 //! The relay server's saved state: admin password, enrolled machines and
 //! temporary access links ("grants"). Pure logic, no networking.
 
-use crate::proto::MonitorInfo;
+use crate::proto::{AgentMsg, Announcement, MonitorInfo};
 use crate::util::{constant_time_eq, random_code, random_token, sha256_hex};
 
 /// Length of the code in install links (`/install/<code>`).
@@ -276,6 +276,43 @@ pub struct Store {
     /// its work. `farlink-server set-password` turns it on again.
     #[serde(default)]
     pub admin_off: bool,
+    /// The administrators' message for everyone, while it is on
+    /// (`crate::announce`), with who confirmed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<ActiveAnnouncement>,
+}
+
+/// Limits of a message for everyone (title and text in characters; seconds
+/// before OK can be pressed).
+pub const ANNOUNCE_TITLE_MAX: usize = 120;
+pub const ANNOUNCE_TEXT_MAX: usize = 4000;
+pub const ANNOUNCE_READ_MAX: u32 = 60;
+/// Seconds before OK, unless the administrator says otherwise.
+pub const ANNOUNCE_READ_DEFAULT: u32 = 5;
+
+/// The message for everyone while it is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveAnnouncement {
+    pub message: Announcement,
+    /// One per person (signed-in user name), in the order they confirmed.
+    #[serde(default)]
+    pub confirmed: Vec<Confirmation>,
+}
+
+/// Someone pressed OK on the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confirmation {
+    /// Signed-in user name as the computer reported it ("DOMAIN\\anna").
+    pub user: String,
+    /// The computer (id) where it happened.
+    pub machine: String,
+    pub at: u64,
+}
+
+/// How people are told apart for confirmations: Windows user names don't
+/// care about case.
+pub fn person_key(user: &str) -> String {
+    user.trim().to_lowercase()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -807,6 +844,80 @@ impl Store {
         Ok(())
     }
 
+    /// Starts showing a new message to everyone (replacing any before it:
+    /// a new id, so people confirm again).
+    pub fn set_announcement(
+        &mut self,
+        title: &str,
+        text: &str,
+        read_secs: u32,
+        now: u64,
+    ) -> Result<Announcement, StoreError> {
+        let (title, text) = (title.trim(), text.trim());
+        let bad = |s: &str| Err(StoreError::InvalidRequest(s.into()));
+        if title.is_empty() {
+            return bad("the message needs a title");
+        }
+        if title.chars().count() > ANNOUNCE_TITLE_MAX {
+            return bad("the title is too long");
+        }
+        if text.chars().count() > ANNOUNCE_TEXT_MAX {
+            return bad("the message is too long");
+        }
+        if read_secs > ANNOUNCE_READ_MAX {
+            return bad("people should not wait more than a minute");
+        }
+        let message = Announcement {
+            id: random_token(8),
+            title: title.into(),
+            text: text.into(),
+            read_secs,
+            created: now,
+        };
+        self.announcement = Some(ActiveAnnouncement {
+            message: message.clone(),
+            confirmed: Vec::new(),
+        });
+        Ok(message)
+    }
+
+    /// Stops showing the message; the one that was on, if any.
+    pub fn clear_announcement(&mut self) -> Option<ActiveAnnouncement> {
+        self.announcement.take()
+    }
+
+    /// `user` pressed OK on message `id` at `machine`: true when that is new
+    /// (an older message, an unknown person or a second OK changes nothing).
+    pub fn confirm_announcement(&mut self, id: &str, user: &str, machine: &str, now: u64) -> bool {
+        let key = person_key(user);
+        let Some(a) = self.announcement.as_mut().filter(|a| a.message.id == id) else {
+            return false;
+        };
+        if key.is_empty() || a.confirmed.iter().any(|c| person_key(&c.user) == key) {
+            return false;
+        }
+        a.confirmed.push(Confirmation {
+            user: user.trim().into(),
+            machine: machine.into(),
+            at: now,
+        });
+        true
+    }
+
+    /// What every helper is told: the message and who confirmed it.
+    pub fn announce_msg(&self) -> AgentMsg {
+        match &self.announcement {
+            Some(a) => AgentMsg::Announce {
+                message: Some(a.message.clone()),
+                confirmed: a.confirmed.iter().map(|c| person_key(&c.user)).collect(),
+            },
+            None => AgentMsg::Announce {
+                message: None,
+                confirmed: Vec::new(),
+            },
+        }
+    }
+
     /// Every tag, sorted by name.
     pub fn sorted_tags(&self) -> Vec<Tag> {
         let mut t: Vec<Tag> = self.tags.values().cloned().collect();
@@ -995,6 +1106,79 @@ mod tests {
             target: "x86_64-pc-windows-gnu".into(),
             monitors: vec![],
         }
+    }
+
+    #[test]
+    fn a_message_for_everyone_is_confirmed_once_per_person() {
+        let mut s = Store::default();
+        assert_eq!(
+            s.announce_msg(),
+            AgentMsg::Announce {
+                message: None,
+                confirmed: vec![]
+            }
+        );
+        assert!(s.set_announcement("  ", "text", 5, 1).is_err(), "no title");
+        assert!(
+            s.set_announcement("t", "x", ANNOUNCE_READ_MAX + 1, 1)
+                .is_err()
+        );
+        assert!(
+            s.set_announcement(&"t".repeat(ANNOUNCE_TITLE_MAX + 1), "", 5, 1)
+                .is_err()
+        );
+        let m = s
+            .set_announcement(" Maintenance ", " Tonight at 8 ", 5, 100)
+            .unwrap();
+        assert_eq!(
+            (m.title.as_str(), m.text.as_str(), m.read_secs, m.created),
+            ("Maintenance", "Tonight at 8", 5, 100)
+        );
+
+        assert!(s.confirm_announcement(&m.id, "OFFICE\\Anna", "pc1", 110));
+        assert!(
+            !s.confirm_announcement(&m.id, "office\\anna", "pc2", 120),
+            "same person, other computer"
+        );
+        assert!(
+            !s.confirm_announcement("old", "bob", "pc2", 120),
+            "another message"
+        );
+        assert!(
+            !s.confirm_announcement(&m.id, " ", "pc2", 120),
+            "nobody signed in"
+        );
+        assert!(s.confirm_announcement(&m.id, "bob", "pc2", 130));
+        assert_eq!(
+            s.announce_msg(),
+            AgentMsg::Announce {
+                message: Some(m.clone()),
+                confirmed: vec!["office\\anna".into(), "bob".into()]
+            }
+        );
+        let a = s.announcement.as_ref().unwrap();
+        assert_eq!(
+            (
+                a.confirmed[0].user.as_str(),
+                a.confirmed[0].machine.as_str()
+            ),
+            ("OFFICE\\Anna", "pc1")
+        );
+
+        // A new message: everyone confirms again.
+        let m2 = s.set_announcement("Done", "", 0, 200).unwrap();
+        assert_ne!(m2.id, m.id);
+        assert!(s.announcement.as_ref().unwrap().confirmed.is_empty());
+        assert!(s.confirm_announcement(&m2.id, "anna", "pc1", 210));
+        assert_eq!(s.clear_announcement().unwrap().message, m2);
+        assert!(!s.confirm_announcement(&m2.id, "bob", "pc1", 220), "off");
+        assert_eq!(
+            s.announce_msg(),
+            AgentMsg::Announce {
+                message: None,
+                confirmed: vec![]
+            }
+        );
     }
 
     #[test]

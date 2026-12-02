@@ -647,10 +647,10 @@ fn joined() -> Option<Joined> {
 
 // ------------------------------------------------------------------ Windows
 
-/// The user of the console session (the screen the helper shows), else of
-/// any active remote session; "DOMAIN\\user" unless it is a local account.
+/// The user signed in to a Windows session ("DOMAIN\\user" unless it is a
+/// local account); `None` on the sign-in screen.
 #[cfg(windows)]
-fn signed_in_user() -> Option<String> {
+pub(crate) fn user_of_session(session: u32) -> Option<String> {
     use windows_sys::Win32::System::RemoteDesktop::*;
     let query = |session: u32, class: WTS_INFO_CLASS| -> Option<String> {
         let mut buf: windows_sys::core::PWSTR = std::ptr::null_mut();
@@ -666,15 +666,21 @@ fn signed_in_user() -> Option<String> {
         unsafe { WTSFreeMemory(buf.cast()) };
         Some(text).filter(|t| !t.trim().is_empty())
     };
-    let user_of = |session: u32| -> Option<String> {
-        let user = query(session, WTSUserName)?;
-        let domain = query(session, WTSDomainName);
-        Some(account_label(
-            &user,
-            domain.as_deref(),
-            &crate::util::hostname(),
-        ))
-    };
+    let user = query(session, WTSUserName)?;
+    let domain = query(session, WTSDomainName);
+    Some(account_label(
+        &user,
+        domain.as_deref(),
+        &crate::util::hostname(),
+    ))
+}
+
+/// The user of the console session (the screen the helper shows), else of
+/// any active remote session; "DOMAIN\\user" unless it is a local account.
+#[cfg(windows)]
+fn signed_in_user() -> Option<String> {
+    use windows_sys::Win32::System::RemoteDesktop::*;
+    let user_of = user_of_session;
     let console = unsafe { WTSGetActiveConsoleSessionId() };
     if console != u32::MAX
         && let Some(u) = user_of(console)

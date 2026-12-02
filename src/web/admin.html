@@ -30,8 +30,17 @@
       <button class="small" onclick="rotate()" title="Old install links stop working">New link</button></div>
   </div>
 
+  <div class="card admin-only announce hidden" id="annCard" data-page="/">
+    <h2>Message for everyone <small id="annAge"></small><span class="spacer"></span>
+      <button class="small" onclick="openAnnounce(true)" title="Send a changed message: everyone has to read and confirm it again">Change…</button>
+      <button class="small danger" onclick="stopAnnounce()" title="Close the message on every computer">Take it away</button></h2>
+    <div class="anntitle" id="annTitle"></div>
+    <div class="anntext" id="annText"></div>
+    <p class="muted" id="annWho"></p>
+  </div>
+
   <div class="card" data-page="/">
-    <h2><span id="mtitle">Computers</span> <small id="mcount"></small><span class="spacer"></span><button id="updAll" class="small hidden" onclick="updateAll()"></button> <label id="sortActBox" class="locate-switch activity-switch admin-only hidden" title="Busiest computers first: how far the mouse moved and how many keys were pressed in the last 5 minutes by the person at the computer (not through Farlink). The square next to the system shows it too: black = nobody, red = very busy."><input type="checkbox" id="sortAct" onchange="setSortActivity(this.checked)"> Sort by activity</label> <label id="locateBox" class="locate-switch admin-only hidden" title="Show a Locate icon in the tray of every Windows computer. When someone clicks it, their computer is highlighted here for 30 seconds, so you can find the one they are using."><input type="checkbox" id="locate" onchange="setLocate(this.checked)"> Locate</label> <input id="filter" placeholder="Search" oninput="render()"></h2>
+    <h2><span id="mtitle">Computers</span> <small id="mcount"></small><span class="spacer"></span><button id="updAll" class="small hidden" onclick="updateAll()"></button> <button id="annBtn" class="small admin-only hidden" onclick="openAnnounce(false)" title="Show a message on top of everything on every Windows computer (maintenance, news…). OK can be pressed only after a few seconds; you see who confirmed it.">Message to all…</button> <label id="sortActBox" class="locate-switch activity-switch admin-only hidden" title="Busiest computers first: how far the mouse moved and how many keys were pressed in the last 5 minutes by the person at the computer (not through Farlink). The square next to the system shows it too: black = nobody, red = very busy."><input type="checkbox" id="sortAct" onchange="setSortActivity(this.checked)"> Sort by activity</label> <label id="locateBox" class="locate-switch admin-only hidden" title="Show a Locate icon in the tray of every Windows computer. When someone clicks it, their computer is highlighted here for 30 seconds, so you can find the one they are using."><input type="checkbox" id="locate" onchange="setLocate(this.checked)"> Locate</label> <input id="filter" placeholder="Search" oninput="render()"></h2>
     <div id="tagbar" class="tagbar hidden"></div>
     <table><thead id="mhead"><tr><th>Name</th><th>System</th><th>Load and disks</th><th>Users</th><th>Version</th><th></th></tr></thead><tbody id="machines"></tbody></table>
   </div>
@@ -58,6 +67,20 @@
     <table><tbody id="srvInfo"></tbody></table>
   </div>
 </main>
+
+<dialog id="annDlg" style="max-width:640px">
+  <form method="dialog" onsubmit="sendAnnounce(event)">
+    <h2 style="margin-top:0">Message for everyone</h2>
+    <p class="muted">Every Windows computer shows it on top of everything to the person signed in, also to people who sign in later,
+      until you take it away. OK works only after the seconds below; each person confirms once.</p>
+    <label>Title</label><input id="annT" maxlength="120" required placeholder="e.g. Maintenance tonight at 8 pm">
+    <label>Message</label>
+    <textarea id="annX" rows="6" maxlength="4000" placeholder="What people should know or do, e.g. save your work and sign out before 8 pm."></textarea>
+    <label>Seconds before OK can be pressed</label><input id="annS" type="number" min="0" max="60" value="5" required>
+    <p class="muted hidden" id="annAgain">A changed message is shown again to everyone, also to people who confirmed the one before.</p>
+    <div class="row" style="margin-top:20px"><button class="primary">Show on every computer</button><button type="button" onclick="annDlg.close()">Cancel</button></div>
+  </form>
+</dialog>
 
 <dialog id="notesDlg">
   <form method="dialog" onsubmit="saveNotes(event)">

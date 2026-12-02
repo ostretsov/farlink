@@ -491,6 +491,21 @@ pub enum AgentMsg {
     /// host -> relay: the person at this computer clicked the "Locate" icon:
     /// the computer is highlighted in the list for [`LOCATE_SHOWN_SECS`].
     Located,
+    /// relay -> host: the administrators' message for everyone
+    /// (`crate::announce`), or `None` = no message (close it). Sent right
+    /// after [`AgentMsg::Locate`] on every connection, whenever an
+    /// administrator changes it, and when someone confirms it: `confirmed` =
+    /// the people (signed-in user names, lowercase) who did, anywhere. Older
+    /// helpers ignore it.
+    Announce {
+        #[serde(default)]
+        message: Option<Announcement>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirmed: Vec<String>,
+    },
+    /// host -> relay: `user` (the person signed in at this computer) pressed
+    /// OK on the message `id`. Older relays ignore it.
+    AnnounceConfirmed { id: String, user: String },
     /// relay -> host: send the Wake-on-LAN packet for another computer in
     /// this LAN (`crate::wake::send`): its network cards `macs`, plus its
     /// networks' broadcast addresses `to`. Older helpers ignore it (the relay
@@ -526,6 +541,21 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+}
+
+/// The administrators' message for everyone (`crate::announce`): shown on
+/// top of everything, with OK only after `read_secs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announcement {
+    /// New for every message an administrator sends (a changed message is
+    /// shown again, also to people who confirmed the one before).
+    pub id: String,
+    pub title: String,
+    pub text: String,
+    /// Seconds before OK can be pressed.
+    pub read_secs: u32,
+    /// When it was sent (Unix seconds).
+    pub created: u64,
 }
 
 /// What [`AgentMsg::Power`] asks for.

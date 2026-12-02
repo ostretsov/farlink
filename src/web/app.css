@@ -141,3 +141,8 @@ table.audit td { padding: 8px 10px; vertical-align: top; }
 table.audit td code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; word-break: break-all; }
 tr.auditbad td { background: rgba(239, 107, 107, .06); }
 .nowrap { white-space: nowrap; }
+
+/* The message for everyone while it is on */
+.card.announce { border-color: var(--accent2); box-shadow: inset 3px 0 0 var(--accent2); }
+.card.announce .anntitle { font-weight: 600; font-size: 18px; }
+.card.announce .anntext { white-space: pre-wrap; margin-top: 6px; }

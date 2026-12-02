@@ -92,6 +92,9 @@ function describe(e) {
     case 'end_session': return ['Ended a connection', 'bad', ''];
     case 'remove_computer': return ['Removed computer', 'bad', ''];
     case 'locate': return ['Locate', '', e.on ? 'switched on' : 'switched off'];
+    case 'announce': return ['Message for everyone', 'view', `“${esc(e.title)}” · OK after ${plural(e.read_secs ?? 0, 'second')}`];
+    case 'announce_off': return ['Message taken away', '', `“${esc(e.title)}” · confirmed by ${plural(e.confirmed ?? 0, 'person', 'people')}`];
+    case 'announce_confirmed': return ['Message read', '', `${esc(e.person)} pressed OK on “${esc(e.title)}”`];
     case 'account_add': return ['Added user', 'ctrl', `${account(e)} as ${roleWord(e.account_role)}`];
     case 'account_remove': return ['Removed user', 'bad', account(e)];
     case 'account_role': return ['Changed role', 'view', `${account(e)} is now ${roleWord(e.account_role)}`];
