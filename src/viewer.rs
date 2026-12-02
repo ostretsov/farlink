@@ -4031,7 +4031,9 @@ impl ViewerApp {
         ui.add_space(12.0);
         // Wraps when the window is too narrow for every button.
         ui.horizontal_wrapped(|ui| {
+            // Rows as tall as the buttons, so wrapped rows are evenly spaced.
             ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().interact_size.y = 34.0;
             // An open connection to this computer: one "Disconnect" instead of
             // the two connect buttons (mode is switched in the bottom bar).
             if let Some(idx) = self.sessions.iter().position(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none()) {
@@ -4043,21 +4045,22 @@ impl ViewerApp {
                     ctx.request_repaint();
                 }
             } else {
-                ui.add_enabled_ui(mv.online, |ui| {
-                    if primary_button(ui, "Control").clicked() {
-                        self.connect_machine(ctx, m, false);
-                    }
-                    if ui.add(egui::Button::new(RichText::new("View only").size(15.0)).min_size(Vec2::new(130.0, 34.0))).clicked() {
-                        self.connect_machine(ctx, m, true);
-                    }
-                    if ui
-                        .add(egui::Button::new(RichText::new("Files").size(15.0)).min_size(Vec2::new(100.0, 34.0)))
-                        .on_hover_text("Copy files to and from this computer without opening its screens")
-                        .clicked()
-                    {
-                        self.files_machine(ctx, m);
-                    }
-                });
+                // Each button added straight into the wrapping row (no child
+                // `add_enabled_ui`: a nested Ui wraps on its own and leaves
+                // uneven gaps on narrow windows).
+                if ui.add_enabled(mv.online, primary("Control")).clicked() {
+                    self.connect_machine(ctx, m, false);
+                }
+                if ui.add_enabled(mv.online, egui::Button::new(RichText::new("View only").size(15.0)).min_size(Vec2::new(130.0, 34.0))).clicked() {
+                    self.connect_machine(ctx, m, true);
+                }
+                if ui
+                    .add_enabled(mv.online, egui::Button::new(RichText::new("Files").size(15.0)).min_size(Vec2::new(100.0, 34.0)))
+                    .on_hover_text("Copy files to and from this computer without opening its screens")
+                    .clicked()
+                {
+                    self.files_machine(ctx, m);
+                }
             }
             let is_admin = self.overview.as_ref().is_none_or(|o| o.role == "admin");
             if is_admin
@@ -6275,16 +6278,19 @@ fn view_only_toggle(ui: &mut egui::Ui, view_only: bool, locked: bool) -> Option<
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            RichText::new(text)
-                .size(15.0)
-                .strong()
-                .color(Color32::from_rgb(6, 32, 25)),
-        )
-        .fill(ACCENT)
-        .min_size(Vec2::new(130.0, 34.0)),
+    ui.add(primary(text))
+}
+
+/// The green main-action button, for `ui.add_enabled`.
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(text)
+            .size(15.0)
+            .strong()
+            .color(Color32::from_rgb(6, 32, 25)),
     )
+    .fill(ACCENT)
+    .min_size(Vec2::new(130.0, 34.0))
 }
 
 fn card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
