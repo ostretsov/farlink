@@ -4128,7 +4128,16 @@ impl ViewerApp {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&m.name).size(24.0).strong());
+                    // Click the name to copy it (handy to name the computer to
+                    // an assistant using `farlink mcp`).
+                    let name = ui
+                        .add(egui::Label::new(RichText::new(&m.name).size(24.0).strong()).sense(Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::Copy)
+                        .on_hover_text("Click to copy the name");
+                    if name.clicked() {
+                        ctx.copy_text(m.name.clone());
+                        self.toast("Name copied");
+                    }
                     // Same dot as in the list: green online, grey offline.
                     let (c, t) = if mv.online {
                         (OK, "Online")
@@ -9505,6 +9514,54 @@ mod tests {
             }
         }
         seen
+    }
+
+    #[test]
+    fn clicking_the_computer_name_in_the_details_copies_it() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0));
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        let o = overview_as("Anna", "admin");
+        let m = o.machines[0].machine.clone();
+        app.overview = Some(o);
+        app.selected = Some(m.id.clone());
+        let frame = |app: &mut ViewerApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.central(ui));
+            out.textures_delta.clear();
+            out
+        };
+        let copied = |out: &egui::FullOutput| {
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+        };
+        let mut at = None;
+        for _ in 0..3 {
+            let out = frame(&mut app, Vec::new());
+            assert_eq!(copied(&out), None, "nothing copied before the click");
+            at = drawn_texts(&out)
+                .into_iter()
+                .find(|(t, _)| *t == m.name)
+                .map(|(_, p)| p);
+        }
+        let at = at.expect("the name is drawn in the details card") + Vec2::new(10.0, 10.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![button(true)]);
+        let out = frame(&mut app, vec![button(false)]);
+        assert_eq!(copied(&out), Some(m.name.clone()));
+        assert_eq!(app.toast.as_ref().map(|(t, _)| t.as_str()), Some("Name copied"));
     }
 
     #[test]
