@@ -2534,7 +2534,7 @@ impl ViewerApp {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search computers")
-                        .margin(Margin { left: 4, right: 26, top: 6, bottom: 6 })
+                        .margin(Margin { left: 8, right: 26, top: 6, bottom: 6 })
                         .desired_width(f32::INFINITY),
                 );
                 if !self.search.is_empty() {
