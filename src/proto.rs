@@ -510,6 +510,36 @@ pub enum AgentMsg {
     /// The relay shows it as asleep (a wake signal makes sense) and closes the
     /// connection; older relays ignore it and notice the silence instead.
     Sleeping,
+    /// relay -> host: restart or switch off this computer now (an
+    /// administrator asked and confirmed). The helper answers with
+    /// [`AgentMsg::PowerDone`] once the system took the order; older helpers
+    /// ignore it, so no answer means "update the helper first".
+    Power { req: u32, action: PowerAction },
+    /// host -> relay: the answer to [`AgentMsg::Power`]: `error` = the system
+    /// refused (nothing happens), none = it is restarting / shutting down.
+    PowerDone {
+        req: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// What [`AgentMsg::Power`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Restart,
+    Shutdown,
+}
+
+impl PowerAction {
+    /// The audit event and the API path segment.
+    pub fn name(self) -> &'static str {
+        match self {
+            PowerAction::Restart => "restart",
+            PowerAction::Shutdown => "shutdown",
+        }
+    }
 }
 
 /// The relay pings every helper's control connection this often (and a helper

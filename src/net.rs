@@ -305,6 +305,13 @@ impl Api {
             .unwrap_or_default())
     }
 
+    /// Restart or switch off a computer (administrator only); returns once
+    /// its helper took the order.
+    pub fn power(&self, machine_id: &str, action: crate::proto::PowerAction) -> Result<()> {
+        self.post_reading_error(&format!("/api/machines/{}/{}", url_encode(machine_id), action.name()))?;
+        Ok(())
+    }
+
     /// POST without a body; a refusal shows the server's own explanation.
     fn post_reading_error(&self, path: &str) -> Result<serde_json::Value> {
         let mut r = crate::dns::http().post(&self.url(path))

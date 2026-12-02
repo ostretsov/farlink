@@ -80,6 +80,8 @@ function describe(e) {
     case 'sign_in_failed': return ['Wrong password', 'bad', `as ${esc(e.name)}`];
     case 'screenshot': return ['Screenshot', '', 'screen ' + ((e.screen ?? 0) + 1)];
     case 'wake': return ['Wake up', '', e.via && e.via.length ? 'sent by ' + esc(e.via.join(', ')) : ''];
+    case 'restart': return ['Restart', 'bad', e.error ? 'not done: ' + esc(e.error) : ''];
+    case 'shutdown': return ['Shut down', 'bad', e.error ? 'not done: ' + esc(e.error) : ''];
     case 'update': return ['Update', '', 'to ' + esc(e.version)];
     case 'update_all': return ['Update all', '', plural(e.computers || 0, 'computer') + ' told to update'];
     case 'rename': return ['Renamed', '', `now ${esc(e.to)}`];

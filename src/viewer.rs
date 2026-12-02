@@ -5,7 +5,7 @@ use crate::config::{FilesSide, ScaleMode, ViewerConfig, load_json, save_json, vi
 use crate::layout::{LayoutStore, WindowPlace, default_place};
 use crate::codec::Frame;
 use crate::net::{Api, ConnState, SessionHandle, ShellText, Target, TransferState, decode_preview, demo_preview, parse_link};
-use crate::proto::{InputEvent, MonitorInfo, MouseButton, SessionMsg, monitor_fingerprint};
+use crate::proto::{InputEvent, MonitorInfo, MouseButton, PowerAction, SessionMsg, monitor_fingerprint};
 use crate::quality::{Codec, ColorDepth, Preset, Quality};
 use crate::grants::{TAG_COLORS, Tag, tag_rgb};
 use crate::server::{MachineSummary, MachineView, Overview};
@@ -1340,6 +1340,15 @@ fn paint_tags(p: &egui::Painter, pos: Pos2, tags: &[&Tag], max_w: f32) {
     }
 }
 
+/// "Restart..." / "Shut down..." clicked: asks before anything happens.
+struct PowerAsk {
+    machine_id: String,
+    name: String,
+    action: PowerAction,
+    /// Who is signed in there, if the helper said.
+    user: Option<String>,
+}
+
 struct Renaming {
     machine_id: String,
     text: String,
@@ -1403,6 +1412,10 @@ pub struct ViewerApp {
     job_locate: Option<Job<bool>>,
     /// "Wake up" asked for this computer; the answer names who sends the signal.
     job_wake: Option<Job<(String, Vec<String>)>>,
+    /// Restart / shut down waiting for the administrator's yes.
+    power_ask: Option<PowerAsk>,
+    /// Restart / shut down sent: (computer name, what) when the helper took it.
+    job_power: Option<Job<(String, PowerAction)>>,
     /// Computers whose "Locate" icon was clicked: highlighted until then.
     located_until: HashMap<String, Instant>,
     /// A computer just located: scroll the list to it once.
@@ -1707,6 +1720,8 @@ impl ViewerApp {
             job_update: None,
             job_locate: None,
             job_wake: None,
+            power_ask: None,
+            job_power: None,
             located_until: HashMap::new(),
             scroll_to: None,
             job_save_shot: None,
@@ -1756,6 +1771,14 @@ impl ViewerApp {
                 // Hidden switch for checking the rename dialog's look.
                 if std::env::var_os("FARLINK_SHOT_RENAME").is_some() {
                     app.renaming = Some(Renaming { machine_id: "demo-office".into(), text: "Office PC".into(), focus: true });
+                }
+                if std::env::var_os("FARLINK_SHOT_POWER").is_some() {
+                    app.power_ask = Some(PowerAsk {
+                        machine_id: "demo-office".into(),
+                        name: "Office PC".into(),
+                        action: PowerAction::Restart,
+                        user: Some("anna".into()),
+                    });
                 }
                 if std::env::var_os("FARLINK_SHOT_TAGS").is_some() {
                     app.tags_edit = Some(TagsEdit::new(Some("demo-anna".into())));
@@ -2240,6 +2263,14 @@ impl ViewerApp {
             match r {
                 Ok(text) => self.toast(text),
                 Err(e) => self.toast(format!("Update failed: {e}")),
+            }
+            self.refresh(ctx);
+        }
+        if let Some(r) = take_job(&mut self.job_power) {
+            match r {
+                Ok((name, PowerAction::Restart)) => self.toast(format!("{name} is restarting: it should be back online in a few minutes")),
+                Ok((name, PowerAction::Shutdown)) => self.toast(format!("{name} is shutting down")),
+                Err(e) => self.toast(format!("Not done: {e}")),
             }
             self.refresh(ctx);
         }
@@ -2833,6 +2864,58 @@ impl ViewerApp {
     }
 
     /// The "Rename computer" dialog.
+    /// Asks before restarting / shutting down a computer; only "Restart now"
+    /// / "Shut down now" sends the order.
+    fn power_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.power_ask.as_ref() else { return };
+        let (title, go, effect) = match ask.action {
+            PowerAction::Restart => ("Restart", "Restart now", "It restarts at once and comes back online by itself in a few minutes."),
+            PowerAction::Shutdown => (
+                "Shut down",
+                "Shut down now",
+                "It stays off until someone switches it on (or \"Wake up\" works for it).",
+            ),
+        };
+        let (mut confirm, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("farlink-power")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(format!("{title} {}?", ask.name)).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(effect);
+            ui.label(
+                RichText::new("Open programs are closed without asking: anything not saved there is lost. Every connection to it ends.")
+                    .color(AMBER),
+            );
+            if let Some(u) = &ask.user {
+                ui.label(RichText::new(format!("Signed in there: {u}")).color(MUTED));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(RichText::new(go).strong().color(Color32::from_rgb(40, 8, 8))).fill(DANGER);
+                if ui.add(b).clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if confirm {
+            let Some(ask) = self.power_ask.take() else { return };
+            if self.demo {
+                self.toast(format!("{} would {} now (sample computers stay as they are)", ask.name, ask.action.name().replace("shutdown", "shut down")));
+                return;
+            }
+            let Some(api) = self.api() else { return };
+            self.job_power = Some(spawn_job(ctx, move || api.power(&ask.machine_id, ask.action).map(|()| (ask.name, ask.action))));
+        } else if cancel {
+            self.power_ask = None;
+        }
+    }
+
     fn rename_dialog(&mut self, ctx: &egui::Context) {
         let Some(r) = self.renaming.as_mut() else { return };
         let mut save = false;
@@ -3146,7 +3229,9 @@ impl ViewerApp {
             });
         });
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        // Wraps when the window is too narrow for every button.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             // An open connection to this computer: one "Disconnect" instead of
             // the two connect buttons (mode is switched in the bottom bar).
             if let Some(idx) = self.sessions.iter().position(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none()) {
@@ -3188,6 +3273,26 @@ impl ViewerApp {
             {
                 self.grant.open = !self.grant.open;
                 self.grant.result = None;
+            }
+            if is_admin {
+                let busy = self.job_power.is_some();
+                for (action, text, hint) in [
+                    (PowerAction::Restart, "Restart...", "Restart this computer (asks first)"),
+                    (PowerAction::Shutdown, "Shut down...", "Switch this computer off (asks first)"),
+                ] {
+                    let b = egui::Button::new(RichText::new(text).size(15.0)).min_size(Vec2::new(120.0, 34.0));
+                    if ui.add_enabled(mv.online && !busy, b).on_hover_text(hint).clicked() {
+                        self.power_ask = Some(PowerAsk {
+                            machine_id: m.id.clone(),
+                            name: m.name.clone(),
+                            action,
+                            user: mv.stats.as_ref().and_then(|s| s.user.clone()),
+                        });
+                    }
+                }
+                if busy {
+                    ui.spinner();
+                }
             }
         });
         if !mv.online {
@@ -4661,6 +4766,7 @@ impl eframe::App for ViewerApp {
         }
         self.central(ui);
         self.rename_dialog(&ctx);
+        self.power_dialog(&ctx);
         self.notes_window(&ctx);
         self.tags_window(&ctx);
         self.monitor_windows(&ctx);

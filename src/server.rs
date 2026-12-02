@@ -10,7 +10,7 @@
 
 use crate::config::{ServerConfig, load_json, save_json};
 use crate::grants::{Grant, HostInfo, Machine, Role, Store, StoreError, Who};
-use crate::proto::{AgentMsg, ConnectedBy, Preview, PreviewShot, SessionMsg};
+use crate::proto::{AgentMsg, ConnectedBy, PowerAction, Preview, PreviewShot, SessionMsg};
 use crate::update::UpdateInfo;
 use crate::util::{now_secs, random_token, sha256_hex};
 use anyhow::Result;
@@ -110,6 +110,9 @@ pub struct Relay {
     /// Preview requests waiting for the host: req -> (machine, answer).
     previews: Mutex<HashMap<u32, (String, oneshot::Sender<Vec<PreviewShot>>)>>,
     preview_seq: AtomicU32,
+    /// Restart / shut down orders waiting for the helper's answer:
+    /// req -> (machine, error or none). Numbered with `preview_seq`.
+    power_waits: Mutex<HashMap<u32, (String, oneshot::Sender<Option<String>>)>>,
     /// Latest preview per machine, shared by everyone looking at it.
     preview_cache: Mutex<HashMap<String, (Instant, Preview)>>,
     /// Updates the administrator asked for, per machine (not saved).
@@ -175,6 +178,8 @@ const FORCED_UPDATE_WAIT: Duration = Duration::from_secs(180);
 const PREVIEW_CACHE: Duration = Duration::from_secs(3);
 /// How long the relay waits for a host's preview pictures.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a restart / shut down order waits for the helper's answer.
+const POWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// … and for one full-size screenshot (a big PNG takes a moment to make and send).
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -244,6 +249,7 @@ impl Relay {
             stun_live: std::sync::atomic::AtomicU16::new(0),
             previews: Mutex::new(HashMap::new()),
             preview_seq: AtomicU32::new(1),
+            power_waits: Mutex::new(HashMap::new()),
             preview_cache: Mutex::new(HashMap::new()),
             forced_updates: Mutex::new(HashMap::new()),
             located: Mutex::new(HashMap::new()),
@@ -786,6 +792,41 @@ impl Relay {
         Ok(p)
     }
 
+    /// Restart or switch off an online computer: its helper runs the system's
+    /// command and says whether it was taken. No answer = a helper too old
+    /// to know the order.
+    pub async fn power(&self, machine_id: &str, action: PowerAction) -> std::result::Result<(), String> {
+        let tx = self.agents.lock().unwrap().get(machine_id).map(|a| a.tx.clone());
+        let Some(tx) = tx else { return Err("This computer is offline".into()) };
+        let req = self.preview_seq.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        self.power_waits.lock().unwrap().insert(req, (machine_id.to_string(), otx));
+        if tx.send(AgentMsg::Power { req, action }).is_err() {
+            self.power_waits.lock().unwrap().remove(&req);
+            return Err("This computer just went offline".into());
+        }
+        let answer = tokio::time::timeout(POWER_TIMEOUT, orx).await;
+        self.power_waits.lock().unwrap().remove(&req);
+        match answer {
+            Ok(Ok(None)) => {
+                log::info!("{machine_id}: {} on the administrator's order", action.name());
+                Ok(())
+            }
+            Ok(Ok(Some(e))) => Err(format!("The computer refused: {e}")),
+            _ => Err("The computer did not answer: its helper may be too old for this (update it first)".into()),
+        }
+    }
+
+    /// A helper answered a restart / shut down order (only its own count).
+    fn power_answered(&self, machine_id: &str, req: u32, error: Option<String>) {
+        let mut waits = self.power_waits.lock().unwrap();
+        if waits.get(&req).is_some_and(|(m, _)| m == machine_id)
+            && let Some((_, tx)) = waits.remove(&req)
+        {
+            let _ = tx.send(error);
+        }
+    }
+
     /// A host answered a preview request (only its own requests count).
     fn preview_arrived(&self, machine_id: &str, req: u32, shots: Vec<PreviewShot>) {
         let mut pending = self.previews.lock().unwrap();
@@ -905,6 +946,8 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/screenshot/{index}", get(api_screenshot))
         .route("/api/machines/{id}/update", post(api_update_machine))
         .route("/api/machines/{id}/wake", post(api_wake))
+        .route("/api/machines/{id}/restart", post(api_restart))
+        .route("/api/machines/{id}/shutdown", post(api_shutdown))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
         .route("/api/admin/password", post(api_admin_password))
@@ -2759,6 +2802,47 @@ async fn api_wake(
     }
 }
 
+async fn api_restart(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    api_power(r, ext, headers, id, PowerAction::Restart).await
+}
+
+async fn api_shutdown(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    api_power(r, ext, headers, id, PowerAction::Shutdown).await
+}
+
+/// Restart / shut down a computer (administrators only; the app asks first).
+/// Audited whether or not the computer took it.
+async fn api_power(r: Shared, ext: axum::http::Extensions, headers: HeaderMap, id: String, action: PowerAction) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    if !r.read_store(|s| s.machines.contains_key(&id)) {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "Unknown computer"}))).into_response();
+    }
+    let result = r.power(&id, action).await;
+    let entry = r.api_entry(action.name(), &ext, &headers, &id);
+    match result {
+        Ok(()) => {
+            r.audit.record(entry);
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => {
+            r.audit.record(entry.with("error", e.clone()));
+            bad(e)
+        }
+    }
+}
+
 /// Update every online helper that is older than the published version.
 async fn api_update_all(
     State(r): State<Shared>,
@@ -3121,6 +3205,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                 match msg {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<AgentMsg>(t.as_str()) {
                     Ok(AgentMsg::Preview { req, shots }) => r.preview_arrived(&id, req, shots),
+                    Ok(AgentMsg::PowerDone { req, error }) => r.power_answered(&id, req, error),
                     Ok(AgentMsg::UpdateFailed { version, error, log }) => {
                         let r2 = r.clone();
                         let (machine, v, e) = (id.clone(), version.clone(), error.clone());

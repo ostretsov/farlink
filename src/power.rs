@@ -7,6 +7,7 @@
 //! sleep as soon as it returns. Other systems: nothing is ever reported (the
 //! relay's pings notice a sleeping computer instead).
 
+use crate::proto::PowerAction;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -61,6 +62,52 @@ fn deliver(tx: &UnboundedSender<PowerEvent>, kind: u32) {
         }
         None => {}
     }
+}
+
+/// Windows waits this long before restarting / shutting down, so the helper's
+/// answer still reaches the relay.
+const WINDOWS_DELAY_SECS: u32 = 3;
+
+/// The program and its arguments that restart / switch off this computer
+/// (Windows: `shutdown.exe`, open programs are closed without asking; Linux:
+/// `systemctl`, the helper runs as root).
+fn power_command(action: PowerAction, windows: bool) -> (String, Vec<String>) {
+    if windows {
+        let exe = std::env::var("SystemRoot")
+            .map(|r| format!(r"{r}\System32\shutdown.exe"))
+            .unwrap_or_else(|_| "shutdown.exe".into());
+        let what = if action == PowerAction::Restart { "/r" } else { "/s" };
+        let args = [what, "/f", "/t", &WINDOWS_DELAY_SECS.to_string(), "/d", "p:0:0", "/c", "Farlink: asked by the administrator"];
+        (exe, args.iter().map(|a| a.to_string()).collect())
+    } else {
+        let what = if action == PowerAction::Restart { "reboot" } else { "poweroff" };
+        ("systemctl".into(), vec!["--no-ask-password".into(), what.into()])
+    }
+}
+
+/// Restart or switch off this computer (blocking: waits for the system to
+/// take the order). The demo helper only logs it.
+pub fn perform(action: PowerAction, demo: bool) -> Result<(), String> {
+    let (program, args) = power_command(action, cfg!(windows));
+    if demo {
+        log::info!("demo: would run {program} {}", args.join(" "));
+        return Ok(());
+    }
+    log::warn!("{} asked by the administrator: {program} {}", action.name(), args.join(" "));
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("{program} did not start: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let said = if said.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { said };
+    Err(if said.is_empty() { format!("{program} failed ({})", out.status) } else { said })
 }
 
 #[cfg(windows)]
@@ -130,6 +177,24 @@ mod tests {
         assert!(waited >= Duration::from_millis(50) && waited < GOODBYE_WAIT, "{waited:?}");
         assert!(matches!(rx.blocking_recv(), Some(PowerEvent::Resume)));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn restart_and_shutdown_commands() {
+        let (p, a) = power_command(PowerAction::Restart, false);
+        assert_eq!((p.as_str(), a.join(" ").as_str()), ("systemctl", "--no-ask-password reboot"));
+        let (_, a) = power_command(PowerAction::Shutdown, false);
+        assert_eq!(a.last().unwrap(), "poweroff");
+        let (p, a) = power_command(PowerAction::Restart, true);
+        assert!(p.ends_with("shutdown.exe"), "{p}");
+        assert_eq!(&a[..4], ["/r", "/f", "/t", "3"]);
+        let (_, a) = power_command(PowerAction::Shutdown, true);
+        assert_eq!(a[0], "/s");
+    }
+
+    #[test]
+    fn the_demo_helper_never_switches_anything_off() {
+        assert_eq!(perform(PowerAction::Shutdown, true), Ok(()));
     }
 
     #[test]

@@ -3328,3 +3328,65 @@ async fn the_built_in_admin_changes_password_and_can_be_turned_off_and_on() {
         assert!(page.contains(&format!("case '{event}':")), "web/audit.js has no words for {event}");
     }
 }
+
+/// Restart / shut down: administrators only, the helper's answer decides the
+/// reply, every try is in the audit log, and the demo helper takes it without
+/// switching anything off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrators_restart_and_shut_down_computers() {
+    use farlink::proto::PowerAction;
+    let s = start_server().await;
+    let (mut host, id, _) = fake_host(&s).await;
+    quiet(&mut host).await;
+
+    // Nobody but an administrator: no sign-in, a person (even one it belongs to).
+    let path = format!("/api/machines/{id}/restart");
+    assert_eq!(post_json(&s, &path, "not-a-session", serde_json::json!({})).await.0, 401);
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap();
+    })
+    .await;
+    let anna = mine_token(&s).await;
+    assert_eq!(post_json(&s, &path, &anna, serde_json::json!({})).await.0, 401);
+    assert_eq!(post_json(&s, "/api/machines/nope/shutdown", &s.admin, serde_json::json!({})).await.0, 404);
+    quiet(&mut host).await;
+
+    // Restart: the helper is told and says it is done.
+    let (api, pc) = (s.api(), id.clone());
+    let asked = tokio::spawn(blocking(move || api.power(&pc, PowerAction::Restart)));
+    let AgentMsg::Power { req, action } = next_json::<AgentMsg>(&mut host).await else { panic!("expected power") };
+    assert_eq!(action, PowerAction::Restart);
+    send(&mut host, &AgentMsg::PowerDone { req: req + 1, error: None }).await; // not its question
+    send(&mut host, &AgentMsg::PowerDone { req, error: None }).await;
+    asked.await.unwrap().unwrap();
+
+    // Shut down, refused by the system: the administrator reads why.
+    let (api, pc) = (s.api(), id.clone());
+    let asked = tokio::spawn(blocking(move || api.power(&pc, PowerAction::Shutdown)));
+    let AgentMsg::Power { req, action } = next_json::<AgentMsg>(&mut host).await else { panic!("expected power") };
+    assert_eq!(action, PowerAction::Shutdown);
+    send(&mut host, &AgentMsg::PowerDone { req, error: Some("Access is denied.".into()) }).await;
+    let e = asked.await.unwrap().unwrap_err().to_string();
+    assert!(e.contains("Access is denied."), "{e}");
+
+    let (lines, _) = s.relay.audit.search(&farlink::audit::Filter { machine: Some(id.clone()), ..Default::default() }, 100);
+    let log = lines.join("\n");
+    assert!(log.contains(r#""event":"restart""#), "{log}");
+    assert!(log.contains(r#""event":"shutdown""#) && log.contains("Access is denied."), "{log}");
+
+    // Offline: refused at once.
+    drop(host);
+    overview_until(&s, "offline", |o| !view(o, &id).online).await;
+    let (api, pc) = (s.api(), id.clone());
+    let e = blocking(move || api.power(&pc, PowerAction::Restart)).await.unwrap_err().to_string();
+    assert!(e.contains("offline"), "{e}");
+
+    // A real (demo) helper answers without switching anything off.
+    let real = real_helper(&s).await;
+    let api = s.api();
+    blocking(move || api.power(&real, PowerAction::Restart)).await.unwrap();
+}

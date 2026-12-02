@@ -143,6 +143,7 @@ async fn agent_connection(
     // Preview pictures are taken on their own thread (screen APIs block).
     let (preview_tx, preview_rx) = std::sync::mpsc::channel::<(u32, Option<u8>)>();
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<AgentMsg>();
+    let power_reply = reply_tx.clone();
     std::thread::Builder::new()
         .name("preview".into())
         .spawn(move || preview_worker(demo, preview_rx, reply_tx))?;
@@ -275,6 +276,18 @@ async fn agent_connection(
                                 Ok(n) => log::info!("sent {n} wake packets for {}", macs.join(", ")),
                                 Err(e) => log::warn!("could not send the wake packet for {}: {e}", macs.join(", ")),
                             }
+                        });
+                    }
+                    AgentMsg::Power { req, action } => {
+                        // Restart / shut down: the answer goes out as soon as the
+                        // system took the order (Windows waits a few seconds).
+                        let reply = power_reply.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let error = crate::power::perform(action, demo).err();
+                            if let Some(e) = &error {
+                                log::warn!("could not {}: {e}", action.name());
+                            }
+                            let _ = reply.send(AgentMsg::PowerDone { req, error });
                         });
                     }
                     AgentMsg::UpdateAvailable { version, force } => {
