@@ -38,6 +38,7 @@ pub mod ping;
 pub mod power;
 pub mod proto;
 pub mod quality;
+pub mod record;
 pub mod server;
 pub mod server_update;
 pub mod shell;

@@ -276,6 +276,20 @@ struct OpenSession {
     /// screens, its own connection (several per computer are fine), ends
     /// when the window closes.
     shell: Option<ShellView>,
+    /// Screens being recorded to a video (administrators: `can_record`).
+    recordings: HashMap<u8, ScreenRecording>,
+    /// "Record" / "Stop recording" clicked in this screen's window.
+    record_toggle: Option<u8>,
+    /// An administrator's connection to a computer (not a temporary link):
+    /// its screen windows offer "Record".
+    can_record: bool,
+}
+
+/// A screen of a connection being recorded ([`crate::record`]).
+struct ScreenRecording {
+    rec: crate::record::Recording,
+    /// What the last recorded picture showed: canvas generation + pointer.
+    seen: Option<(u64, Option<(i32, i32, u32)>)>,
 }
 
 /// The input line of a shell window. What was typed is remembered only
@@ -1231,6 +1245,9 @@ impl OpenSession {
             files_local: cfg.files_local.clone(),
             files_remote: remembered_remote,
             shell: None,
+            recordings: HashMap::new(),
+            record_toggle: None,
+            can_record: false,
         }
     }
 
@@ -1243,6 +1260,90 @@ impl OpenSession {
             self.controls_loaded = true;
             self.controls_hidden = cfg.controls_hidden(key);
         }
+    }
+
+    /// "Record" / "Stop recording" for screen `mon`: what to tell the user.
+    fn toggle_recording(&mut self, mon: &MonitorInfo) -> String {
+        if let Some(r) = self.recordings.remove(&mon.index) {
+            return recording_saved(r.rec.stop());
+        }
+        let path = new_temp_file(&self.name, &mon.label(), "mp4");
+        match crate::record::Recording::start(&path) {
+            Ok(rec) => {
+                self.recordings
+                    .insert(mon.index, ScreenRecording { rec, seen: None });
+                format!("Recording {} to {}", mon.label(), path.display())
+            }
+            Err(e) => format!("Can't record: {e:#}"),
+        }
+    }
+
+    /// Stop every recording of this connection (it is closing): what was saved.
+    fn stop_recordings(&mut self) -> Vec<String> {
+        let mut screens: Vec<u8> = self.recordings.keys().copied().collect();
+        screens.sort();
+        screens
+            .into_iter()
+            .filter_map(|i| self.recordings.remove(&i))
+            .map(|r| recording_saved(r.rec.stop()))
+            .collect()
+    }
+
+    /// Hand the recordings the screens as they look now (with the pointer
+    /// drawn in) when they changed. Returns when to look again for a change
+    /// that came too soon after the last picture, and the messages of
+    /// recordings that failed (they are stopped).
+    fn record_step(&mut self, monitors: &[MonitorInfo]) -> (Option<Duration>, Vec<String>) {
+        if self.recordings.is_empty() {
+            return (None, Vec::new());
+        }
+        let mut failed: Vec<u8> = Vec::new();
+        let now = Instant::now();
+        let mut wait: Option<Duration> = None;
+        {
+            let sh = self.handle.shared.lock().unwrap();
+            for (index, r) in &mut self.recordings {
+                if r.rec.failed().is_some() {
+                    failed.push(*index);
+                    continue;
+                }
+                let Some(frame) = sh.canvases.get(index).and_then(|c| c.frame.as_ref()) else {
+                    continue;
+                };
+                let seen = (sh.canvases[index].generation, sh.pointer);
+                if r.seen == Some(seen) {
+                    continue;
+                }
+                let due = r.rec.due(now);
+                if !due.is_zero() {
+                    wait = Some(wait.map_or(due, |w| w.min(due)));
+                    continue;
+                }
+                let mut picture = frame.clone();
+                if let Some((x, y, shape)) = sh.pointer
+                    && let Some(mon) = monitors.iter().find(|m| m.index == *index)
+                    && let Some(img) = sh.pointer_shapes.get(&shape)
+                {
+                    // The picture may be smaller than the screen (picture size setting).
+                    let px = (x - mon.x) as i64 * picture.width as i64 / mon.width.max(1) as i64;
+                    let py = (y - mon.y) as i64 * picture.height as i64 / mon.height.max(1) as i64;
+                    crate::record::draw_pointer(&mut picture, img, px as i32, py as i32);
+                }
+                r.rec.push(picture, now);
+                r.seen = Some(seen);
+            }
+        }
+        let messages = failed
+            .into_iter()
+            .filter_map(|i| self.recordings.remove(&i))
+            .map(|r| {
+                let why = r.rec.failed().unwrap_or_default();
+                let path = r.rec.path().display().to_string();
+                drop(r);
+                format!("Recording stopped ({why}): {path}")
+            })
+            .collect();
+        (wait, messages)
     }
 
     fn open_files(&mut self) {
@@ -2638,18 +2739,24 @@ impl ViewerApp {
     /// A shell window stays open so its transcript can still be read.
     fn drop_ended_sessions(&mut self) {
         let mut ended = Vec::new();
-        self.sessions.retain(|s| {
-            let ConnState::Closed(reason) = &s.handle.shared.lock().unwrap().state else {
-                return true;
+        let mut saved = Vec::new();
+        self.sessions.retain_mut(|s| {
+            let reason = match &s.handle.shared.lock().unwrap().state {
+                ConnState::Closed(reason) => reason.clone(),
+                _ => return true,
             };
             if s.shell.is_some() {
                 return true;
             }
             ended.push(format!("{}: {reason}", s.name));
+            saved.extend(s.stop_recordings());
             false
         });
         if let Some(last) = ended.pop() {
-            self.toast(last);
+            saved.insert(0, last);
+        }
+        if !saved.is_empty() {
+            self.toast(saved.join("\n"));
         }
     }
 
@@ -2674,8 +2781,17 @@ impl ViewerApp {
         // One session per machine: a new connection replaces the old one
         // (shell windows have their own and stay).
         if let Some(id) = &machine_id {
-            self.sessions
-                .retain(|s| s.machine_id.as_ref() != Some(id) || s.shell.is_some());
+            let mut saved = Vec::new();
+            self.sessions.retain_mut(|s| {
+                if s.machine_id.as_ref() != Some(id) || s.shell.is_some() {
+                    return true;
+                }
+                saved.extend(s.stop_recordings());
+                false
+            });
+            if !saved.is_empty() {
+                self.toast(saved.join("\n"));
+            }
         }
         self.start_session(ctx, target, machine_id, name, view_only);
     }
@@ -4630,7 +4746,11 @@ impl ViewerApp {
         let mut files_moved = false;
         let mut mute_changed = false;
         let mut no_screen: Vec<String> = Vec::new();
+        let mut recorded: Vec<String> = Vec::new();
+        // Administrators record screens (never through a temporary link).
+        let admin = self.overview.as_ref().is_none_or(|o| o.role == "admin");
         for s in &mut self.sessions {
+            s.can_record = admin && s.machine_id.is_some();
             // The window holding the keyboard didn't draw its picture last
             // frame (closed, view only, gone): give the keyboard back.
             if !std::mem::take(&mut s.hold_seen) {
@@ -4745,6 +4865,26 @@ impl ViewerApp {
                     MonitorResult::Disconnect => to_close.push(s.id),
                     MonitorResult::Nothing => {}
                 }
+                if s.record_toggle.take() == Some(mon.index) {
+                    recorded.push(s.toggle_recording(mon));
+                }
+            }
+            // A screen gone from the computer: its recording ends.
+            let gone: Vec<u8> = s
+                .recordings
+                .keys()
+                .filter(|i| s.files_only || !monitors.iter().any(|m| m.index == **i))
+                .copied()
+                .collect();
+            for i in gone {
+                if let Some(r) = s.recordings.remove(&i) {
+                    recorded.push(recording_saved(r.rec.stop()));
+                }
+            }
+            let (wait, failed) = s.record_step(&monitors);
+            recorded.extend(failed);
+            if let Some(wait) = wait {
+                ctx.request_repaint_after(wait);
             }
             if std::mem::take(&mut s.raise)
                 && let Some(first) = monitors.first().filter(|_| !s.files_only)
@@ -4759,7 +4899,9 @@ impl ViewerApp {
             let visible: Vec<u8> = monitors
                 .iter()
                 .map(|m| m.index)
-                .filter(|i| !s.files_only && !s.minimized.contains(i))
+                .filter(|i| {
+                    !s.files_only && (!s.minimized.contains(i) || s.recordings.contains_key(i))
+                })
                 .collect();
             if s.last_watch.as_ref() != Some(&visible) {
                 s.handle.send(SessionMsg::Watch {
@@ -4813,10 +4955,19 @@ impl ViewerApp {
             }
         }
         if !to_close.is_empty() {
-            self.sessions.retain(|s| !to_close.contains(&s.id));
+            self.sessions.retain_mut(|s| {
+                if to_close.contains(&s.id) {
+                    recorded.extend(s.stop_recordings());
+                    return false;
+                }
+                true
+            });
         }
         if let Some(text) = no_screen.pop() {
             self.toast(text);
+        }
+        if !recorded.is_empty() {
+            self.toast(recorded.join("\n"));
         }
         if files_moved || mute_changed {
             self.save_cfg();
@@ -5472,6 +5623,19 @@ fn monitor_bar(
             if ui.button("Disconnect").clicked() {
                 *result = MonitorResult::Disconnect;
             }
+            if s.can_record {
+                let resp = match s.recordings.get(&mon.index) {
+                    Some(r) => {
+                        ctx.request_repaint_after(Duration::from_millis(500));
+                        ui.button(RichText::new(format!("Stop recording {}", record_time(r.rec.elapsed()))).color(DANGER))
+                            .on_hover_text(format!("Recording this screen to {}. Click to stop and save it", r.rec.path().display()))
+                    }
+                    None => ui.button("Record").on_hover_text("Record this screen to a video (MP4) in the temporary folder"),
+                };
+                if resp.clicked() {
+                    s.record_toggle = Some(mon.index);
+                }
+            }
             let (label, hint) = if s.controls_hidden {
                 ("Keep controls", "Keep these controls shown")
             } else {
@@ -6077,14 +6241,7 @@ impl ViewerApp {
 /// Saves one remote screen as a PNG in the temporary folder (`/tmp` on Linux,
 /// `%TEMP%` on Windows) and returns its path. Never overwrites a file.
 fn save_screenshot(frame: &Frame, machine: &str, screen: &str) -> anyhow::Result<PathBuf> {
-    let dir = std::env::temp_dir();
-    let base = screenshot_name(machine, screen, crate::util::now_secs());
-    let mut path = dir.join(format!("{base}.png"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("{base}-{n}.png"));
-        n += 1;
-    }
+    let path = new_temp_file(machine, screen, "png");
     image::save_buffer(
         &path,
         &frame.rgba,
@@ -6093,6 +6250,38 @@ fn save_screenshot(frame: &Frame, machine: &str, screen: &str) -> anyhow::Result
         image::ExtendedColorType::Rgba8,
     )?;
     Ok(path)
+}
+
+/// A file name for a screenshot or recording of `screen` in the temporary
+/// folder that isn't taken yet.
+fn new_temp_file(machine: &str, screen: &str, ext: &str) -> PathBuf {
+    let dir = std::env::temp_dir();
+    let base = screenshot_name(machine, screen, crate::util::now_secs());
+    let mut path = dir.join(format!("{base}.{ext}"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{base}-{n}.{ext}"));
+        n += 1;
+    }
+    path
+}
+
+/// What to say once a recording is finished.
+fn recording_saved(r: anyhow::Result<PathBuf>) -> String {
+    match r {
+        Ok(path) => format!("Recording saved: {}", path.display()),
+        Err(e) => format!("Recording failed: {e:#}"),
+    }
+}
+
+/// "1:05" / "1:02:03": how long a recording has run.
+fn record_time(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 /// `farlink-<computer>-<screen>-YYYY-MM-DD_HH-MM-SS` (UTC), with only
@@ -9908,5 +10097,130 @@ mod tests {
             end < SHELL_SIZE.y,
             "Enter shows the end: transcript ends at {end}"
         );
+    }
+
+    #[test]
+    fn administrators_record_a_screen_to_an_mp4_in_the_temporary_folder() {
+        // Connected to nothing: only the pictures this test puts in.
+        let (handle, _rx) = SessionHandle::recording(true);
+        let mut s = OpenSession::new(
+            1,
+            handle,
+            Some("m1".into()),
+            "PC".into(),
+            Quality::default(),
+            &ViewerConfig::default(),
+        );
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Screen 1".into(),
+            x: 100,
+            y: 0,
+            width: 320,
+            height: 200,
+            primary: true,
+        };
+        let mut layouts = LayoutStore::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1800.0, 600.0));
+        let mut frame = |s: &mut OpenSession, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                monitor_window(ui, s, &mon, "m1", "fp", &mut layouts);
+            });
+            out.textures_delta.clear();
+            drawn_texts(&out)
+        };
+        // People and temporary links: no button.
+        s.can_record = false;
+        frame(&mut s, vec![]);
+        assert!(!frame(&mut s, vec![]).iter().any(|t| t.0 == "Record"));
+
+        s.can_record = true;
+        frame(&mut s, vec![]);
+        let at = frame(&mut s, vec![])
+            .into_iter()
+            .find(|t| t.0 == "Record")
+            .expect("administrators get Record")
+            .1
+            + Vec2::new(5.0, 5.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut s, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut s, vec![click(true)]);
+        frame(&mut s, vec![click(false)]);
+        assert_eq!(s.record_toggle, Some(0));
+        s.record_toggle = None;
+
+        let started = s.toggle_recording(&mon);
+        let path = s.recordings[&0].rec.path().to_path_buf();
+        assert!(started.contains(&path.display().to_string()), "{started}");
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert_eq!(path.extension().unwrap(), "mp4");
+        let texts = frame(&mut s, vec![]);
+        assert!(
+            texts.iter().any(|t| t.0.starts_with("Stop recording 0:0")),
+            "the button says it is recording: {texts:?}"
+        );
+
+        // The screen as the connection shows it (half size), with the pointer.
+        let show = |s: &OpenSession, color: [u8; 4], pointer: (i32, i32)| {
+            let mut sh = s.handle.shared.lock().unwrap();
+            let c = sh.canvases.entry(0).or_default();
+            c.frame = Some(Frame::filled(160, 100, color));
+            c.generation += 1;
+            sh.pointer_shapes
+                .insert(7, crate::desktop::PointerImage::arrow());
+            sh.pointer = Some((pointer.0, pointer.1, 7));
+        };
+        show(&s, [0, 0, 200, 255], (200, 100));
+        let (wait, failed) = s.record_step(&[mon.clone()]);
+        assert!(wait.is_none() && failed.is_empty());
+        assert_eq!(s.recordings[&0].rec.pushed, 1);
+        // Nothing changed: nothing recorded.
+        std::thread::sleep(Duration::from_millis(80));
+        s.record_step(&[mon.clone()]);
+        assert_eq!(s.recordings[&0].rec.pushed, 1);
+        // Only the pointer moved: recorded, but not sooner than the frame rate allows.
+        show(&s, [0, 0, 200, 255], (220, 120));
+        s.record_step(&[mon.clone()]);
+        assert_eq!(s.recordings[&0].rec.pushed, 2);
+        show(&s, [200, 0, 0, 255], (220, 120));
+        let (wait, _) = s.record_step(&[mon.clone()]);
+        assert!(
+            wait.is_some_and(|w| w > Duration::ZERO),
+            "asks to look again"
+        );
+        assert_eq!(s.recordings[&0].rec.pushed, 2);
+        std::thread::sleep(wait.unwrap());
+        s.record_step(&[mon.clone()]);
+        assert_eq!(s.recordings[&0].rec.pushed, 3);
+
+        // The connection closes: the video is finished and named.
+        let saved = s.stop_recordings();
+        assert_eq!(saved, [format!("Recording saved: {}", path.display())]);
+        assert!(s.recordings.is_empty());
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(&data[4..8], b"ftyp");
+        assert!(
+            data.windows(4).any(|w| w == b"moov"),
+            "the index is written"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn recording_times_read_like_a_clock() {
+        assert_eq!(record_time(Duration::from_secs(5)), "0:05");
+        assert_eq!(record_time(Duration::from_secs(65)), "1:05");
+        assert_eq!(record_time(Duration::from_secs(3723)), "1:02:03");
     }
 }
