@@ -818,10 +818,11 @@ pub fn send_install_log(
     outcome: &str,
     text: &str,
 ) -> Result<()> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .build()
-        .into();
+    let agent = crate::dns::agent(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build(),
+    );
     agent
         .post(&install_log_url(server, token, install_id, "helper", outcome))
         .header("Content-Type", "text/plain; charset=utf-8")

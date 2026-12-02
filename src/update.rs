@@ -34,7 +34,7 @@ pub fn published(server: &str, app: &str, target: &str) -> Result<Option<UpdateI
         url_encode(app),
         url_encode(target)
     );
-    let mut resp = match ureq::get(&url).call() {
+    let mut resp = match crate::dns::http().get(&url).call() {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
         Err(e) => return Err(e).context("asking server for updates"),
@@ -44,7 +44,7 @@ pub fn published(server: &str, app: &str, target: &str) -> Result<Option<UpdateI
 
 pub fn download(server: &str, info: &UpdateInfo) -> Result<Vec<u8>> {
     let url = format!("{}{}", server.trim_end_matches('/'), info.path);
-    let bytes = ureq::get(&url)
+    let bytes = crate::dns::http().get(&url)
         .call()
         .context("downloading update")?
         .body_mut()

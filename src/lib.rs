@@ -17,6 +17,7 @@ pub mod config;
 pub mod desktop;
 pub mod direct;
 pub mod disk_health;
+pub mod dns;
 pub mod files;
 pub mod grants;
 pub mod guard;

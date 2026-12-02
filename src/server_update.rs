@@ -160,10 +160,11 @@ pub fn valid_repo(repo: &str) -> bool {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build()
-        .into()
+    crate::dns::agent(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(300)))
+            .build(),
+    )
 }
 
 /// Ask GitHub for the latest (non-draft, non-pre-release) release of `repo`.

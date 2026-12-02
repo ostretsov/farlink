@@ -67,7 +67,7 @@ impl Api {
     /// Sign in. `username` empty = administrator; otherwise a person.
     pub fn login(server: &str, username: &str, password: &str) -> Result<String> {
         let url = format!("{}/api/login", server.trim_end_matches('/'));
-        let mut r = ureq::post(&url)
+        let mut r = crate::dns::http().post(&url)
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "username": username, "password": password }))
             .map_err(api_error)?;
@@ -87,7 +87,7 @@ impl Api {
     }
 
     pub fn overview(&self) -> Result<Overview> {
-        let mut r = ureq::get(&self.url("/api/overview"))
+        let mut r = crate::dns::http().get(&self.url("/api/overview"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -98,7 +98,7 @@ impl Api {
     /// Small pictures of a computer's screens (taken by its helper right now).
     pub fn preview(&self, machine_id: &str) -> Result<Preview> {
         let mut r =
-            ureq::get(&self.url(&format!("/api/machines/{}/preview", url_encode(machine_id))))
+            crate::dns::http().get(&self.url(&format!("/api/machines/{}/preview", url_encode(machine_id))))
                 .header("Authorization", &self.auth())
                 .header(CLIENT_HEADER, client_name())
                 .call()
@@ -125,7 +125,7 @@ impl Api {
         add("from", &filter.from);
         add("to", &filter.to);
         add("q", &filter.text);
-        let mut r = ureq::get(&self.url(&format!("/api/audit?{}", q.join("&"))))
+        let mut r = crate::dns::http().get(&self.url(&format!("/api/audit?{}", q.join("&"))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -141,7 +141,7 @@ impl Api {
 
     /// The audit log's files, oldest first (administrator).
     pub fn audit_files(&self) -> Result<Vec<crate::audit::FileInfo>> {
-        let mut r = ureq::get(&self.url("/api/audit/files"))
+        let mut r = crate::dns::http().get(&self.url("/api/audit/files"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -155,7 +155,7 @@ impl Api {
 
     /// One audit log file as stored (`.jsonl` or `.jsonl.gz`).
     pub fn audit_file(&self, name: &str) -> Result<Vec<u8>> {
-        let mut r = ureq::get(&self.url(&format!("/api/audit/files/{}", url_encode(name))))
+        let mut r = crate::dns::http().get(&self.url(&format!("/api/audit/files/{}", url_encode(name))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -166,7 +166,7 @@ impl Api {
     /// One screen at full size, taken by the computer's helper right now.
     /// Older helpers answer with the small preview pictures instead.
     pub fn screenshot(&self, machine_id: &str, index: u8) -> Result<Frame> {
-        let mut r = ureq::get(&self.url(&format!(
+        let mut r = crate::dns::http().get(&self.url(&format!(
             "/api/machines/{}/screenshot/{index}",
             url_encode(machine_id)
         )))
@@ -196,7 +196,7 @@ impl Api {
         view_only: bool,
         label: &str,
     ) -> Result<String> {
-        let mut r = ureq::post(&self.url("/api/grants"))
+        let mut r = crate::dns::http().post(&self.url("/api/grants"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "machine_id": machine_id, "minutes": minutes, "view_only": view_only, "label": label }))
@@ -210,7 +210,7 @@ impl Api {
 
     /// Give a computer a new display name (administrator only).
     pub fn rename(&self, machine_id: &str, name: &str) -> Result<()> {
-        ureq::post(&self.url(&format!("/api/machines/{machine_id}/rename")))
+        crate::dns::http().post(&self.url(&format!("/api/machines/{machine_id}/rename")))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name }))
@@ -220,7 +220,7 @@ impl Api {
 
     /// Replace the administrator's notes about a computer.
     pub fn set_notes(&self, machine_id: &str, notes: &str) -> Result<()> {
-        ureq::post(&self.url(&format!("/api/machines/{}/notes", url_encode(machine_id))))
+        crate::dns::http().post(&self.url(&format!("/api/machines/{}/notes", url_encode(machine_id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "notes": notes }))
@@ -230,7 +230,7 @@ impl Api {
 
     /// Replace a computer's tags (administrator only).
     pub fn set_machine_tags(&self, machine_id: &str, tags: &[String]) -> Result<()> {
-        ureq::post(&self.url(&format!("/api/machines/{}/tags", url_encode(machine_id))))
+        crate::dns::http().post(&self.url(&format!("/api/machines/{}/tags", url_encode(machine_id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "tags": tags }))
@@ -240,7 +240,7 @@ impl Api {
 
     /// Make a new tag (administrator only).
     pub fn create_tag(&self, name: &str, color: &str) -> Result<crate::grants::Tag> {
-        let mut r = ureq::post(&self.url("/api/tags"))
+        let mut r = crate::dns::http().post(&self.url("/api/tags"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name, "color": color }))
@@ -250,7 +250,7 @@ impl Api {
 
     /// Rename or recolour a tag (administrator only).
     pub fn edit_tag(&self, id: &str, name: &str, color: &str) -> Result<()> {
-        ureq::post(&self.url(&format!("/api/tags/{}", url_encode(id))))
+        crate::dns::http().post(&self.url(&format!("/api/tags/{}", url_encode(id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name, "color": color }))
@@ -260,7 +260,7 @@ impl Api {
 
     /// Remove a tag from the server and every computer (administrator only).
     pub fn delete_tag(&self, id: &str) -> Result<()> {
-        ureq::delete(&self.url(&format!("/api/tags/{}", url_encode(id))))
+        crate::dns::http().delete(&self.url(&format!("/api/tags/{}", url_encode(id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -287,7 +287,7 @@ impl Api {
 
     /// Show or hide the "Locate" tray icon on every computer (administrator only).
     pub fn set_locate(&self, on: bool) -> Result<()> {
-        ureq::post(&self.url("/api/locate"))
+        crate::dns::http().post(&self.url("/api/locate"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "on": on }))
@@ -307,7 +307,7 @@ impl Api {
 
     /// POST without a body; a refusal shows the server's own explanation.
     fn post_reading_error(&self, path: &str) -> Result<serde_json::Value> {
-        let mut r = ureq::post(&self.url(path))
+        let mut r = crate::dns::http().post(&self.url(path))
             .config()
             .http_status_as_error(false)
             .build()
@@ -327,7 +327,7 @@ impl Api {
     }
 
     pub fn revoke(&self, token: &str) -> Result<()> {
-        ureq::delete(&self.url(&format!("/api/grants/{token}")))
+        crate::dns::http().delete(&self.url(&format!("/api/grants/{token}")))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -336,7 +336,7 @@ impl Api {
     }
 
     pub fn logout(&self) {
-        let _ = ureq::post(&self.url("/api/logout"))
+        let _ = crate::dns::http().post(&self.url("/api/logout"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_empty();
@@ -1684,7 +1684,7 @@ async fn network_task(
             s.state = ConnState::Closed(reason);
         }
     };
-    let ws = match tokio_tungstenite::connect_async_with_config(url.as_str(), None, true).await {
+    let ws = match crate::dns::ws_connect(url.as_str()).await {
         Ok((ws, _)) => ws,
         Err(e) => {
             close(match e {

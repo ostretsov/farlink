@@ -109,7 +109,7 @@ async fn agent_connection(
     agent: &mut Agent<'_>,
 ) -> Result<Option<i32>> {
     let url = ws_url(&cfg.server_url, "/ws/agent");
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
+    let (ws, _) = crate::dns::ws_connect(url.as_str())
         .await
         .with_context(|| format!("connecting to {url}"))?;
     let (mut sink, mut stream) = ws.split();
@@ -503,7 +503,7 @@ pub async fn run_session(
             url_encode(&secret)
         ),
     );
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
+    let (ws, _) = crate::dns::ws_connect(url.as_str())
         .await
         .context("opening session")?;
     let (mut sink, mut stream) = ws.split();

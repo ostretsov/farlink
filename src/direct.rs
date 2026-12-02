@@ -285,20 +285,27 @@ impl DirectEndpoint {
         stun_port: u16,
         extra: &[String],
     ) -> Result<DirectEndpoint> {
-        let stun = tokio::net::lookup_host((relay_host, stun_port))
+        let stun = crate::dns::resolve_async(relay_host, stun_port)
             .await
             .context("looking up the relay")?
+            .into_iter()
             .find(SocketAddr::is_ipv4)
             .ok_or_else(|| anyhow!("the relay has no IPv4 address"))?;
         let mut servers = vec![stun];
         for name in extra.iter().take(MAX_EXTRA_STUN) {
+            let Some((host, port)) = name.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port.parse::<u16>() else {
+                continue;
+            };
             let found = tokio::time::timeout(
                 Duration::from_secs(1),
-                tokio::net::lookup_host(name.as_str()),
+                crate::dns::resolve_async(host, port),
             )
             .await;
-            if let Ok(Ok(mut found)) = found
-                && let Some(addr) = found.find(SocketAddr::is_ipv4)
+            if let Ok(Ok(found)) = found
+                && let Some(addr) = found.into_iter().find(SocketAddr::is_ipv4)
                 && !servers.contains(&addr)
             {
                 servers.push(addr);
