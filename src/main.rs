@@ -12,8 +12,10 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use farlink::instance::{self, AppLock, AppRequest, AppStart};
 use farlink::util::Args;
 use farlink::viewer::{ViewerOptions, run};
+use std::time::Duration;
 
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -38,7 +40,49 @@ fn main() -> eframe::Result<()> {
         open_link: args.positional.iter().find(|a| a.contains("/g/")).cloned(),
         start_hidden: args.has("tray"),
     };
-    run(opts)
+    // One app per user (the demo and screenshots are for development and
+    // tests: as many as wanted). A second start shows the running one.
+    let lock = if opts.demo || opts.screenshot.is_some() {
+        None
+    } else {
+        match only_app(&opts) {
+            Some(lock) => lock,
+            None => return Ok(()),
+        }
+    };
+    run(opts, lock)
+}
+
+/// `Some(lock)` = go on (`Some(None)`: the lock could not be made, run
+/// anyway); `None` = another app runs and was asked to show itself.
+fn only_app(opts: &ViewerOptions) -> Option<Option<AppLock>> {
+    let path = instance::app_lock_path(&farlink::config::viewer_dir());
+    // Restarted after an update: the old app is still closing.
+    let wait = if std::env::var_os(farlink::viewer::RESTART_ENV).is_some() {
+        Duration::from_secs(20)
+    } else {
+        Duration::ZERO
+    };
+    let pid = match AppLock::take_waiting(&path, wait) {
+        Ok(AppStart::First(lock)) => return Some(Some(lock)),
+        Ok(AppStart::Running(pid)) => pid,
+        Err(e) => {
+            log::warn!("cannot take {}: {e}", path.display());
+            return Some(None);
+        }
+    };
+    let req = match &opts.open_link {
+        Some(link) => AppRequest::Open(link.clone()),
+        // Started at login while the app already runs: leave it as it is.
+        None if opts.start_hidden => return None,
+        None => AppRequest::Show,
+    };
+    let pid = pid.map(|p| format!(" (process {p})")).unwrap_or_default();
+    match AppLock::ask_running(&path, &req) {
+        Ok(()) => eprintln!("Farlink is already running{pid}: showing it."),
+        Err(e) => eprintln!("Farlink is already running{pid} (could not reach it: {e})."),
+    }
+    None
 }
 
 /// An app that can't replace its own program file (from the .deb, or in

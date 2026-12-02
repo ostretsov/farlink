@@ -84,7 +84,13 @@ fn app_exe() -> std::io::Result<PathBuf> {
     .ok_or_else(|| std::io::Error::other("program path unknown"))
 }
 
-pub fn run(opts: ViewerOptions) -> eframe::Result<()> {
+/// Set on the app started by [`restart_app`]: it waits for the old one to
+/// let go of the app lock (`instance::AppLock`) instead of showing it.
+pub const RESTART_ENV: &str = "FARLINK_RESTARTED";
+
+/// `lock` = this is the only app (`instance::AppLock`): it answers later
+/// starts, which show the main window or open a temporary link.
+pub fn run(opts: ViewerOptions, lock: Option<crate::instance::AppLock>) -> eframe::Result<()> {
     let _ = app_exe();
     let native = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -102,7 +108,18 @@ pub fn run(opts: ViewerOptions) -> eframe::Result<()> {
     eframe::run_native(
         "Farlink",
         native,
-        Box::new(move |cc| Ok(Box::new(ViewerApp::new(&cc.egui_ctx, opts)))),
+        Box::new(move |cc| {
+            let mut app = ViewerApp::new(&cc.egui_ctx, opts);
+            if let Some(lock) = lock {
+                let ctx = cc.egui_ctx.clone();
+                match lock.serve(move || ctx.request_repaint()) {
+                    Ok(rx) => app.later_starts = Some(rx),
+                    Err(e) => log::warn!("answering later starts: {e}"),
+                }
+                app.app_lock = Some(lock);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -1793,6 +1810,10 @@ impl Default for GrantForm {
 
 pub struct ViewerApp {
     opts: ViewerOptions,
+    /// Held while this app runs: no second app for the same user.
+    app_lock: Option<crate::instance::AppLock>,
+    /// What later starts of the app ask (show the window, open a link).
+    later_starts: Option<std::sync::mpsc::Receiver<crate::instance::AppRequest>>,
     /// The main window got its start-up size from the monitor ([`main_window_size`]).
     sized: bool,
     /// When [`ViewerApp::size_main_window`] first looked.
@@ -2247,6 +2268,8 @@ impl ViewerApp {
             last_input: Instant::now(),
             hide_pending: false,
             opts,
+            app_lock: None,
+            later_starts: None,
         };
         if demo {
             let o = sample_overview();
@@ -2376,6 +2399,13 @@ impl ViewerApp {
                     }
                 }
                 TrayEvent::Quit => quit_app(ctx),
+            }
+        }
+        while let Some(req) = self.later_starts.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            use crate::instance::AppRequest;
+            self.show_window(ctx);
+            if let AppRequest::Open(link) = req {
+                self.open_link(ctx, &link);
             }
         }
         let status = self.tray.as_ref().map(Tray::status);
@@ -5047,7 +5077,9 @@ fn restart_command(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(args).env_remove(crate::update::LAUNCHER_ENV);
+    cmd.args(args)
+        .env_remove(crate::update::LAUNCHER_ENV)
+        .env(RESTART_ENV, "1");
     cmd
 }
 
@@ -7387,6 +7419,44 @@ mod tests {
             launcher,
             Some((std::ffi::OsStr::new(crate::update::LAUNCHER_ENV), None)),
             "removed, not passed on"
+        );
+        let restarted = cmd.get_envs().find(|(k, _)| *k == RESTART_ENV);
+        assert_eq!(
+            restarted,
+            Some((
+                std::ffi::OsStr::new(RESTART_ENV),
+                Some(std::ffi::OsStr::new("1"))
+            )),
+            "the new app waits for this one to let go of the app lock"
+        );
+    }
+
+    #[test]
+    fn a_later_start_shows_the_window_and_opens_its_link() {
+        use crate::instance::AppRequest;
+        let ctx = egui::Context::default();
+        let opts = ViewerOptions {
+            screenshot: Some(PathBuf::from("unused.png")),
+            demo: true,
+            ..Default::default()
+        };
+        let mut app = ViewerApp::new(&ctx, opts);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.later_starts = Some(rx);
+        app.hidden = true;
+        tx.send(AppRequest::Show).unwrap();
+        app.tray_step(&ctx);
+        assert!(!app.hidden, "shown again");
+        let before = app.cfg.recent_links.len();
+        app.hidden = true;
+        tx.send(AppRequest::Open("https://relay.invalid/g/sometoken".into()))
+            .unwrap();
+        app.tray_step(&ctx);
+        assert!(!app.hidden);
+        assert_eq!(
+            app.cfg.recent_links.first().map(String::as_str),
+            Some("https://relay.invalid/g/sometoken"),
+            "the link is opened (was {before} recent links)"
         );
     }
 
