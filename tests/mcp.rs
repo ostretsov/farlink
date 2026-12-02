@@ -642,6 +642,18 @@ async fn people_cannot_use_mcp() {
         assert!(api.audit_files().is_err());
         api.token = String::new();
 
+        // The real program starts (Claude Desktop sees it), then says why not.
+        let app = farlink::util::unique_temp_dir("farlink-mcp-person");
+        let mut p = McpProcess::start(
+            &base,
+            &app,
+            &[("FARLINK_PASSWORD", "anna-pass-1"), ("FARLINK_USER", "anna")],
+        );
+        p.initialize();
+        let (err, text) = p.list_computers();
+        assert!(err && text.contains(only_admins), "{text}");
+        p.finish();
+
         let bad = Login {
             server: base,
             user: String::new(),
@@ -745,6 +757,97 @@ async fn the_audit_log_records_who_did_what() {
 
 /// The program itself: `farlink mcp` signs in from the environment and
 /// answers on stdout, one message per line.
+/// The real `farlink mcp` program on stdin/stdout, with only the sign-in
+/// given in `env` (and the app settings in `viewer_dir`).
+struct McpProcess {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    next_id: u64,
+}
+
+impl McpProcess {
+    fn start(server: &str, viewer_dir: &std::path::Path, env: &[(&str, &str)]) -> McpProcess {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_farlink"));
+        cmd.args(["mcp", "--server", server])
+            .env_remove("FARLINK_PASSWORD")
+            .env_remove("FARLINK_TOKEN")
+            .env_remove("FARLINK_USER")
+            .env("FARLINK_VIEWER_DIR", viewer_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let lines = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
+        McpProcess { child, stdin, lines, next_id: 0 }
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        use std::io::Write;
+        self.next_id += 1;
+        let req = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params});
+        writeln!(self.stdin, "{req}").unwrap();
+        let reply: Value = serde_json::from_str(&self.lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], self.next_id);
+        reply
+    }
+
+    /// Answered at once: no sign-in on the way.
+    fn initialize(&mut self) -> Value {
+        let started = std::time::Instant::now();
+        let reply = self.ask(
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "initialize waited");
+        reply
+    }
+
+    /// (is an error, text)
+    fn list_computers(&mut self) -> (bool, String) {
+        let r = self.ask("tools/call", json!({"name": "list_computers", "arguments": {}}));
+        (
+            r["result"]["isError"].as_bool().unwrap(),
+            r["result"]["content"][0]["text"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn finish(self) {
+        let McpProcess { mut child, stdin, .. } = self;
+        drop(stdin);
+        assert!(child.wait().unwrap().success(), "ends when stdin ends");
+    }
+}
+
+/// A first tool call that can't sign in is not the end: signing in in the
+/// app afterwards is enough, the next call uses it (no restart of Claude).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_sign_in_is_tried_again_on_the_next_call() {
+    let s = start_server().await;
+    let (_agent, _id, _secret) = fake_host(&s).await;
+    let (url, admin) = (s.url.clone(), s.admin.clone());
+    blocking(move || {
+        let app = farlink::util::unique_temp_dir("farlink-mcp-retry");
+        let mut p = McpProcess::start(&url, &app, &[]);
+        p.initialize();
+        let (err, text) = p.list_computers();
+        assert!(err && text.contains("Not signed in"), "{text}");
+        // Now the person signs in in the app (its saved settings).
+        std::fs::write(
+            app.join("viewer.json"),
+            json!({"server_url": url, "admin_token": admin}).to_string(),
+        )
+        .unwrap();
+        let (err, text) = p.list_computers();
+        assert!(!err && text.contains("SRV2016"), "{text}");
+        p.finish();
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn farlink_mcp_speaks_json_rpc_on_stdio() {
     use std::io::{BufRead, BufReader, Write};
@@ -783,16 +886,22 @@ async fn farlink_mcp_speaks_json_rpc_on_stdio() {
         drop(stdin);
         assert!(child.wait().unwrap().success(), "ends when stdin ends");
 
-        // Without any sign-in it explains what is missing.
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_farlink"))
-            .args(["mcp", "--server", &url])
-            .env_remove("FARLINK_PASSWORD")
-            .env_remove("FARLINK_TOKEN")
-            .env("FARLINK_VIEWER_DIR", &empty)
-            .output()
-            .unwrap();
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("FARLINK_PASSWORD"), "{}", String::from_utf8_lossy(&out.stderr));
+        // It answers the assistant at once and signs in on the first tool call:
+        // with no sign-in, or a relay it can't reach, that call explains why.
+        let mut p = McpProcess::start(&url, &empty, &[]);
+        assert_eq!(p.initialize()["result"]["serverInfo"]["name"], "farlink");
+        let (err, text) = p.list_computers();
+        assert!(err && text.contains("FARLINK_PASSWORD"), "{text}");
+        p.finish();
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let mut p = McpProcess::start(&closed, &empty, &[("FARLINK_PASSWORD", "whatever")]);
+        assert_eq!(p.initialize()["result"]["serverInfo"]["name"], "farlink");
+        let (err, text) = p.list_computers();
+        assert!(err && text.contains("Cannot sign in"), "{text}");
+        p.finish();
     })
     .await;
 }

@@ -130,6 +130,12 @@ pub struct Mcp {
     admin: bool,
     /// Only look: no input, shell, uploads or new folders.
     read_only: bool,
+    /// Not signed in yet: the command line to sign in with on the first
+    /// tool call ([`Mcp::later`]). Signing in before answering `initialize`
+    /// made a slow relay look like a hung server (Claude Desktop gives up
+    /// after 60 s); now a failed sign-in is that tool call's error and the
+    /// next call tries again.
+    sign_in_later: Option<crate::util::Args>,
     sessions: HashMap<String, SessionHandle>,
     /// When each computer's connection was last used ([`SESSION_IDLE`]).
     last_used: HashMap<String, Instant>,
@@ -171,9 +177,33 @@ impl Mcp {
         Ok(mcp)
     }
 
+    /// Answers `initialize` and `tools/list` at once; signs in (with `args`,
+    /// see [`Login::find`]) on the first tool call.
+    pub fn later(args: crate::util::Args, read_only: bool) -> Mcp {
+        let mut mcp = Mcp::new(Api { server: String::new(), token: String::new() }, true, read_only);
+        mcp.sign_in_later = Some(args);
+        mcp
+    }
+
+    /// Signs in now if [`Mcp::later`] left it for the first tool call.
+    fn signed_in(&mut self) -> Result<()> {
+        let Some(args) = &self.sign_in_later else {
+            return Ok(());
+        };
+        let login = Login::find(args)?;
+        let fresh = Mcp::connect(login, self.read_only)
+            .context("Cannot sign in to the Farlink server")?;
+        log::info!("farlink MCP server signed in to {}", fresh.api.server);
+        self.api = fresh.api;
+        self.login = fresh.login;
+        self.sign_in_later = None;
+        Ok(())
+    }
+
     /// With a sign-in made elsewhere (tests).
     pub fn new(api: Api, admin: bool, read_only: bool) -> Mcp {
         Mcp {
+            sign_in_later: None,
             login: Login {
                 server: api.server.clone(),
                 ..Default::default()
@@ -265,6 +295,7 @@ impl Mcp {
             }
             bail!("Unknown tool {name}");
         }
+        self.signed_in()?;
         let a = ArgList(args);
         if name == "list_computers" {
             let ov = self.overview()?;
@@ -939,10 +970,8 @@ impl Mcp {
 /// Read requests from stdin and answer on stdout until stdin ends.
 pub fn run(args: &crate::util::Args) -> Result<()> {
     crate::net::set_client_name("mcp");
-    let login = Login::find(args)?;
-    let mut mcp = Mcp::connect(login, args.has("read-only"))
-        .context("Cannot sign in to the Farlink server")?;
-    log::info!("farlink MCP server signed in to {}", mcp.api.server);
+    // Answer the assistant at once; sign in on the first tool call.
+    let mut mcp = Mcp::later(args.clone(), args.has("read-only"));
     // Lines come from their own thread, so idle connections are closed
     // while the assistant does something else.
     let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
@@ -2086,6 +2115,35 @@ mod tests {
         // A failed look ends it.
         let err = wait_until_still(|| bail!("offline"), Duration::ZERO, Duration::from_secs(1));
         assert!(err.is_err());
+    }
+
+    /// `farlink mcp` answers the assistant before it signs in: `initialize`,
+    /// `ping` and `tools/list` need no relay (this one can't be reached), and
+    /// it still waits to sign in on the first tool call.
+    #[test]
+    fn answers_before_signing_in() {
+        let args = crate::util::Args::parse(
+            ["mcp", "--server", "http://127.0.0.1:9"].map(String::from),
+            &["server", "user"],
+        );
+        let mut m = Mcp::later(args, true);
+        let started = Instant::now();
+        let init = m
+            .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
+            .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "farlink");
+        assert!(m.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+        assert_eq!(m.handle(json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap()["result"], json!({}));
+        let tools = m.handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"list_computers") && !names.contains(&"click"), "read-only: {names:?}");
+        assert!(started.elapsed() < Duration::from_secs(1), "no network on the way");
+        assert!(m.sign_in_later.is_some(), "not signed in yet");
     }
 
     fn mcp() -> Mcp {
