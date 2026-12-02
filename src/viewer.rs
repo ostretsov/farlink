@@ -1,19 +1,24 @@
 //! Desktop viewer (egui): machine list, details, quality, temporary links and
 //! one native window per remote monitor, reopened where it was left.
 
-use crate::config::{FilesSide, ScaleMode, ViewerConfig, load_json, save_json, viewer_dir};
-use crate::layout::{LayoutStore, WindowPlace, default_place};
 use crate::codec::Frame;
-use crate::net::{Api, ConnState, SessionHandle, ShellText, Target, TransferState, decode_preview, demo_preview, parse_link};
-use crate::proto::{InputEvent, MonitorInfo, MouseButton, PowerAction, SessionMsg, monitor_fingerprint};
-use crate::quality::{Codec, ColorDepth, Preset, Quality};
+use crate::config::{FilesSide, ScaleMode, ViewerConfig, load_json, save_json, viewer_dir};
 use crate::grants::{TAG_COLORS, Tag, tag_rgb};
+use crate::layout::{LayoutStore, WindowPlace, default_place};
+use crate::net::{
+    Api, ConnState, SessionHandle, ShellText, Target, TransferState, decode_preview, demo_preview,
+    parse_link,
+};
+use crate::proto::{
+    InputEvent, MonitorInfo, MouseButton, PowerAction, SessionMsg, monitor_fingerprint,
+};
+use crate::quality::{Codec, ColorDepth, Preset, Quality};
 use crate::server::{MachineSummary, MachineView, Overview};
 use crate::tray::{Tray, TrayEvent, TrayStatus};
 use crate::util::{human_duration, normalize_server_url, now_secs};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-    ViewportBuilder, ViewportCommand, ViewportId,
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -71,7 +76,9 @@ static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 fn app_exe() -> std::io::Result<PathBuf> {
     EXE.get_or_init(|| {
-        std::env::var_os(crate::update::LAUNCHER_ENV).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
+        std::env::var_os(crate::update::LAUNCHER_ENV)
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
     })
     .clone()
     .ok_or_else(|| std::io::Error::other("program path unknown"))
@@ -85,10 +92,18 @@ pub fn run(opts: ViewerOptions) -> eframe::Result<()> {
             .with_app_id("farlink") // X11 WM_CLASS / Wayland app id: matches farlink.desktop
             .with_inner_size([MAIN_WIDTH, 760.0])
             .with_min_inner_size(MAIN_MIN)
-            .with_icon(Arc::new(egui::IconData { rgba: crate::tray::icon::rgba(256), width: 256, height: 256 })),
+            .with_icon(Arc::new(egui::IconData {
+                rgba: crate::tray::icon::rgba(256),
+                width: 256,
+                height: 256,
+            })),
         ..Default::default()
     };
-    eframe::run_native("Farlink", native, Box::new(move |cc| Ok(Box::new(ViewerApp::new(&cc.egui_ctx, opts)))))
+    eframe::run_native(
+        "Farlink",
+        native,
+        Box::new(move |cc| Ok(Box::new(ViewerApp::new(&cc.egui_ctx, opts)))),
+    )
 }
 
 /// How much bigger than egui's own size all text in the app is drawn.
@@ -113,7 +128,12 @@ fn style(ctx: &egui::Context) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(44, 52, 64);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.noninteractive,
+    ] {
         w.corner_radius = CornerRadius::same(7);
     }
     ctx.set_visuals(v);
@@ -135,7 +155,10 @@ fn style(ctx: &egui::Context) {
 
 type Job<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
-fn spawn_job<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Job<T> {
+fn spawn_job<T: Send + 'static>(
+    ctx: &egui::Context,
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Job<T> {
     let job: Job<T> = Arc::new(Mutex::new(None));
     let j = job.clone();
     let ctx = ctx.clone();
@@ -261,11 +284,19 @@ const SHELL_HISTORY: usize = 500;
 
 impl ShellView {
     fn new(number: u32) -> ShellView {
-        ShellView { number, focus: true, ..Default::default() }
+        ShellView {
+            number,
+            focus: true,
+            ..Default::default()
+        }
     }
 
     fn title(&self) -> String {
-        if self.number > 1 { format!("Shell {}", self.number) } else { "Shell".into() }
+        if self.number > 1 {
+            format!("Shell {}", self.number)
+        } else {
+            "Shell".into()
+        }
     }
 
     /// Enter on the input line: the command to run (now remembered), if any.
@@ -323,7 +354,9 @@ fn shell_window(ui: &mut egui::Ui, s: &mut OpenSession) -> bool {
     if ui.ctx().input(|i| i.viewport().close_requested()) {
         return true;
     }
-    let Some(view) = s.shell.as_mut() else { return true };
+    let Some(view) = s.shell.as_mut() else {
+        return true;
+    };
     shell_ui(ui, view, &s.handle, s.id);
     false
 }
@@ -336,7 +369,16 @@ fn shell_ui(ui: &mut egui::Ui, view: &mut ShellView, handle: &SessionHandle, id:
         let live = sh.state == ConnState::Live;
         let log = &mut sh.shell;
         let silent = log.cwd.is_none() && log.asked.is_some_and(|t| t.elapsed() > SHELL_ANSWER);
-        (log.parts.clone(), log.prompt(), log.running.is_some(), log.cwd.is_some(), silent, live, log.windows(), log.powershell)
+        (
+            log.parts.clone(),
+            log.prompt(),
+            log.running.is_some(),
+            log.cwd.is_some(),
+            silent,
+            live,
+            log.windows(),
+            log.powershell,
+        )
     };
     if live && !cwd_known && handle.shared.lock().unwrap().shell.asked.is_none() {
         handle.shell_hello();
@@ -360,7 +402,8 @@ fn shell_ui(ui: &mut egui::Ui, view: &mut ShellView, handle: &SessionHandle, id:
                 }
             } else {
                 // Ctrl+C on an empty line stops the command (with text it copies).
-                if view.input.is_empty() && i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
+                if view.input.is_empty() && i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                {
                     stop = true;
                 }
                 if i.consume_key(egui::Modifiers::CTRL, egui::Key::D) {
@@ -444,35 +487,49 @@ fn shell_ui(ui: &mut egui::Ui, view: &mut ShellView, handle: &SessionHandle, id:
     if end_input {
         handle.shell_input("");
     }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(10, 8))).show(ui, |ui| {
-        if silent {
-            ui.label(RichText::new("The helper on this computer does not answer: update it to use the shell.").color(AMBER));
-        } else if !live || !cwd_known {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.0));
-                ui.label(RichText::new("Connecting...").color(MUTED));
-            });
-        }
-        let mut job = egui::text::LayoutJob::default();
-        for (kind, text) in &parts {
-            let color = match kind {
-                ShellText::Command => ACCENT,
-                ShellText::Out => TEXT,
-                ShellText::Err => DANGER,
-                ShellText::Note => AMBER,
-            };
-            job.append(text, 0.0, egui::TextFormat::simple(mono.clone(), color));
-        }
-        job.wrap.max_width = ui.available_width();
-        // Follows new output while at the bottom; Enter always goes there.
-        let scroll_end = std::mem::take(&mut view.scroll_end);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.add(egui::Label::new(job).selectable(true));
-            if scroll_end {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(10, 8)),
+        )
+        .show(ui, |ui| {
+            if silent {
+                ui.label(
+                    RichText::new(
+                        "The helper on this computer does not answer: update it to use the shell.",
+                    )
+                    .color(AMBER),
+                );
+            } else if !live || !cwd_known {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(RichText::new("Connecting...").color(MUTED));
+                });
             }
+            let mut job = egui::text::LayoutJob::default();
+            for (kind, text) in &parts {
+                let color = match kind {
+                    ShellText::Command => ACCENT,
+                    ShellText::Out => TEXT,
+                    ShellText::Err => DANGER,
+                    ShellText::Note => AMBER,
+                };
+                job.append(text, 0.0, egui::TextFormat::simple(mono.clone(), color));
+            }
+            job.wrap.max_width = ui.available_width();
+            // Follows new output while at the bottom; Enter always goes there.
+            let scroll_end = std::mem::take(&mut view.scroll_end);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(job).selectable(true));
+                    if scroll_end {
+                        ui.scroll_to_cursor(Some(Align::BOTTOM));
+                    }
+                });
         });
-    });
 }
 
 /// Two-pane file browser: this computer on the left, the remote one on the right.
@@ -508,17 +565,25 @@ fn local_start(remembered: Option<&str>) -> String {
     if let Some(p) = remembered.filter(|p| is_dir(p)) {
         return p.to_string();
     }
-    if let Some(h) = dirs::home_dir().map(|h| h.display().to_string()).filter(|h| is_dir(h)) {
+    if let Some(h) = dirs::home_dir()
+        .map(|h| h.display().to_string())
+        .filter(|h| is_dir(h))
+    {
         return h;
     }
     // "" lists the drives on Windows; elsewhere there is one root.
-    if cfg!(windows) { String::new() } else { "/".to_string() }
+    if cfg!(windows) {
+        String::new()
+    } else {
+        "/".to_string()
+    }
 }
 
 /// The primary disk among a computer's starting places: `C:` on Windows
 /// (else its first drive), `/` elsewhere.
 fn primary_disk(roots: &[crate::proto::FsEntry]) -> Option<String> {
-    let drive = |p: &str| p.len() >= 2 && p.as_bytes()[1] == b':' && p.as_bytes()[0].is_ascii_alphabetic();
+    let drive =
+        |p: &str| p.len() >= 2 && p.as_bytes()[1] == b':' && p.as_bytes()[0].is_ascii_alphabetic();
     roots
         .iter()
         .find(|e| e.path.to_ascii_uppercase().starts_with("C:"))
@@ -540,7 +605,11 @@ impl FilesView {
             new_folder: String::new(),
             local_hidden: local.show_hidden,
             remote_hidden: remote.show_hidden,
-            remote_start: if remote.dir.is_empty() { RemoteStart::Drives } else { RemoteStart::Remembered(remote.dir.clone()) },
+            remote_start: if remote.dir.is_empty() {
+                RemoteStart::Drives
+            } else {
+                RemoteStart::Remembered(remote.dir.clone())
+            },
         };
         v.reload_local();
         v
@@ -579,8 +648,21 @@ impl FilesView {
     }
 
     fn reload_local(&mut self) {
-        if let SessionMsg::FsListing { path, parent, entries, error, .. } = crate::files::listing(0, &self.local_dir) {
-            self.local = crate::net::RemoteDir { path, parent, entries, error, loading: false };
+        if let SessionMsg::FsListing {
+            path,
+            parent,
+            entries,
+            error,
+            ..
+        } = crate::files::listing(0, &self.local_dir)
+        {
+            self.local = crate::net::RemoteDir {
+                path,
+                parent,
+                entries,
+                error,
+                loading: false,
+            };
         }
         self.local_sel = None;
     }
@@ -595,7 +677,11 @@ pub fn format_size(n: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[u]) }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
 }
 
 enum PaneAction {
@@ -616,13 +702,18 @@ fn file_pane(
     let mut action = None;
     ui.label(RichText::new(title).strong().size(15.0));
     ui.horizontal(|ui| {
-        if ui.add_enabled(dir.parent.is_some(), egui::Button::new("Up")).clicked() {
+        if ui
+            .add_enabled(dir.parent.is_some(), egui::Button::new("Up"))
+            .clicked()
+        {
             action = Some(PaneAction::Open(dir.parent.clone().unwrap_or_default()));
         }
         // Refresh at the right border (a spinner there while loading); the path
         // fills the space between and is cut short when it does not fit.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let btn = ui.add(egui::Button::new("").min_size(Vec2::splat(24.0))).on_hover_text("Refresh this folder");
+            let btn = ui
+                .add(egui::Button::new("").min_size(Vec2::splat(24.0)))
+                .on_hover_text("Refresh this folder");
             let icon = Rect::from_center_size(btn.rect.center(), Vec2::splat(14.0));
             if dir.loading {
                 egui::Spinner::new().paint_at(ui, icon);
@@ -647,13 +738,17 @@ fn file_pane(
                     );
                     if fresh {
                         r.request_focus();
-                        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), te_id) {
-                            st.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&text)));
+                        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), te_id)
+                        {
+                            st.cursor.set_char_range(Some(
+                                egui::text::CCursorRange::select_all_str(&text),
+                            ));
                             st.store(ui.ctx(), te_id);
                         }
                     }
                     if r.lost_focus() || (!fresh && !r.has_focus()) {
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty() {
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty()
+                        {
                             action = Some(PaneAction::Open(text.trim().to_string()));
                         }
                         ui.data_mut(|d| d.remove::<(String, bool)>(edit_id));
@@ -661,19 +756,36 @@ fn file_pane(
                         ui.data_mut(|d| d.insert_temp(edit_id, (text, false)));
                     }
                 } else {
-                    let shown = if dir.path.is_empty() { "Starting places".to_string() } else { dir.path.clone() };
+                    let shown = if dir.path.is_empty() {
+                        "Starting places".to_string()
+                    } else {
+                        dir.path.clone()
+                    };
                     // The whole space up to the refresh icon is clickable. A path too
                     // long for it keeps its end (the folder you are in): "…/b/c".
                     let size = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
                     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
                     let font = egui::TextStyle::Monospace.resolve(ui.style());
-                    let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), MUTED).size().x;
+                    let width = |t: &str| {
+                        ui.painter()
+                            .layout_no_wrap(t.to_string(), font.clone(), MUTED)
+                            .size()
+                            .x
+                    };
                     let fitted = tail_that_fits(&shown, rect.width() - 4.0, width);
-                    let galley = ui.painter().layout_no_wrap(fitted.clone(), font.clone(), MUTED);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(fitted.clone(), font.clone(), MUTED);
                     let at = Pos2::new(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0);
                     ui.painter_at(rect).galley(at, galley, MUTED);
-                    let hint = if fitted == shown { "Click to type or copy a path".to_string() } else { format!("{shown}\nClick to type or copy a path") };
-                    let r = r.on_hover_cursor(egui::CursorIcon::Text).on_hover_text(hint);
+                    let hint = if fitted == shown {
+                        "Click to type or copy a path".to_string()
+                    } else {
+                        format!("{shown}\nClick to type or copy a path")
+                    };
+                    let r = r
+                        .on_hover_cursor(egui::CursorIcon::Text)
+                        .on_hover_text(hint);
                     if r.clicked() {
                         ui.data_mut(|d| d.insert_temp(edit_id, (dir.path.clone(), true)));
                     }
@@ -688,29 +800,51 @@ fn file_pane(
     ui.add_space(2.0);
     bar(ui);
     ui.add_space(2.0);
-    egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(4)).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for e in dir.entries.iter().filter(|e| show_hidden || !e.name.starts_with('.')) {
-                let selected = sel.is_some_and(|s| s.path == e.path);
-                // Room at the left for the folder icon (files line up with folder names).
-                const PAD: &str = "     ";
-                let text = if e.is_dir { format!("{PAD}{}", e.name) } else { format!("{PAD}{}    {}", e.name, format_size(e.size)) };
-                let resp = ui.add(egui::Button::selectable(selected, RichText::new(text).color(TEXT)).min_size(Vec2::new(ui.available_width(), 20.0)));
-                if e.is_dir {
-                    paint_folder(ui.painter(), Pos2::new(resp.rect.left() + 6.0, resp.rect.center().y));
-                }
-                if resp.double_clicked() && e.is_dir {
-                    action = Some(PaneAction::Open(e.path.clone()));
-                } else if resp.clicked() {
-                    action = Some(PaneAction::Select(e.clone()));
-                }
-            }
-            if dir.entries.is_empty() && dir.error.is_none() && !dir.loading {
-                ui.label(RichText::new("(empty folder)").color(MUTED));
-            }
+    egui::Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for e in dir
+                        .entries
+                        .iter()
+                        .filter(|e| show_hidden || !e.name.starts_with('.'))
+                    {
+                        let selected = sel.is_some_and(|s| s.path == e.path);
+                        // Room at the left for the folder icon (files line up with folder names).
+                        const PAD: &str = "     ";
+                        let text = if e.is_dir {
+                            format!("{PAD}{}", e.name)
+                        } else {
+                            format!("{PAD}{}    {}", e.name, format_size(e.size))
+                        };
+                        let resp = ui.add(
+                            egui::Button::selectable(selected, RichText::new(text).color(TEXT))
+                                .min_size(Vec2::new(ui.available_width(), 20.0)),
+                        );
+                        if e.is_dir {
+                            paint_folder(
+                                ui.painter(),
+                                Pos2::new(resp.rect.left() + 6.0, resp.rect.center().y),
+                            );
+                        }
+                        if resp.double_clicked() && e.is_dir {
+                            action = Some(PaneAction::Open(e.path.clone()));
+                        } else if resp.clicked() {
+                            action = Some(PaneAction::Select(e.clone()));
+                        }
+                    }
+                    if dir.entries.is_empty() && dir.error.is_none() && !dir.loading {
+                        ui.label(RichText::new("(empty folder)").color(MUTED));
+                    }
+                });
         });
-    });
     action
 }
 
@@ -719,9 +853,21 @@ fn paint_folder(p: &egui::Painter, at: Pos2) {
     let back = Color32::from_rgb(214, 158, 46);
     let front = Color32::from_rgb(246, 196, 83);
     // The tab at the top left, then the body in front of it.
-    p.rect_filled(Rect::from_min_size(at + Vec2::new(0.0, -6.5), Vec2::new(7.0, 4.0)), CornerRadius::same(1), back);
-    p.rect_filled(Rect::from_min_size(at + Vec2::new(0.0, -4.5), Vec2::new(16.0, 11.0)), CornerRadius::same(2), back);
-    p.rect_filled(Rect::from_min_size(at + Vec2::new(0.0, -2.5), Vec2::new(16.0, 9.0)), CornerRadius::same(2), front);
+    p.rect_filled(
+        Rect::from_min_size(at + Vec2::new(0.0, -6.5), Vec2::new(7.0, 4.0)),
+        CornerRadius::same(1),
+        back,
+    );
+    p.rect_filled(
+        Rect::from_min_size(at + Vec2::new(0.0, -4.5), Vec2::new(16.0, 11.0)),
+        CornerRadius::same(2),
+        back,
+    );
+    p.rect_filled(
+        Rect::from_min_size(at + Vec2::new(0.0, -2.5), Vec2::new(16.0, 9.0)),
+        CornerRadius::same(2),
+        front,
+    );
 }
 
 /// `text`, or as much of its end as fits in `max` (measured by `width`),
@@ -735,17 +881,36 @@ fn tail_that_fits(text: &str, max: f32, width: impl Fn(&str) -> f32) -> String {
     let (mut lo, mut hi) = (1, starts.len());
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if width(&format!("…{}", &text[starts[mid]..])) <= max { hi = mid } else { lo = mid + 1 }
+        if width(&format!("…{}", &text[starts[mid]..])) <= max {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
     }
-    if hi >= starts.len() { "…".to_string() } else { format!("…{}", &text[starts[hi]..]) }
+    if hi >= starts.len() {
+        "…".to_string()
+    } else {
+        format!("…{}", &text[starts[hi]..])
+    }
 }
 
 /// A short arrow centred on `c`, pointing right (`dir` 1.0) or left (-1.0).
 fn paint_arrow(p: &egui::Painter, c: Pos2, dir: f32, color: Color32) {
     let stroke = Stroke::new(1.8, color);
-    p.line_segment([c - Vec2::new(6.0 * dir, 0.0), c + Vec2::new(4.0 * dir, 0.0)], stroke);
+    p.line_segment(
+        [c - Vec2::new(6.0 * dir, 0.0), c + Vec2::new(4.0 * dir, 0.0)],
+        stroke,
+    );
     let tip = c + Vec2::new(7.0 * dir, 0.0);
-    p.add(egui::Shape::convex_polygon(vec![tip, tip - Vec2::new(5.5 * dir, 4.5), tip - Vec2::new(5.5 * dir, -4.5)], color, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            tip,
+            tip - Vec2::new(5.5 * dir, 4.5),
+            tip - Vec2::new(5.5 * dir, -4.5),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 /// An × filling `r` (the clear-search icon).
@@ -762,14 +927,24 @@ fn paint_refresh(p: &egui::Painter, r: Rect, color: Color32) {
     // Open circle from about 2 o'clock round to 10 o'clock, clockwise.
     let (a0, a1) = (-0.15 * std::f32::consts::PI, 1.35 * std::f32::consts::PI);
     let at = |a: f32| c + rad * Vec2::new(a.cos(), a.sin());
-    let pts: Vec<Pos2> = (0..=24).map(|i| at(a0 + (a1 - a0) * i as f32 / 24.0)).collect();
+    let pts: Vec<Pos2> = (0..=24)
+        .map(|i| at(a0 + (a1 - a0) * i as f32 / 24.0))
+        .collect();
     p.add(egui::Shape::line(pts, Stroke::new(1.6, color)));
     // Arrow head at the start, pointing back along the circle (anticlockwise tangent).
     let tip = at(a0);
     let back = Vec2::new(a0.sin(), -a0.cos()); // direction the head points
     let side = Vec2::new(-back.y, back.x);
     let s = rad * 1.1;
-    p.add(egui::Shape::convex_polygon(vec![tip + back * s * 0.55, tip - back * s * 0.2 + side * s * 0.5, tip - back * s * 0.2 - side * s * 0.5], color, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            tip + back * s * 0.55,
+            tip - back * s * 0.2 + side * s * 0.5,
+            tip - back * s * 0.2 - side * s * 0.5,
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 /// Contents of the file browser window. Returns true when it should close.
@@ -778,7 +953,9 @@ fn files_window(ui: &mut egui::Ui, s: &mut OpenSession) -> bool {
     if ctx.input(|i| i.viewport().close_requested()) {
         return true;
     }
-    let Some(fv) = s.files.as_mut() else { return true };
+    let Some(fv) = s.files.as_mut() else {
+        return true;
+    };
     let (remote, transfers) = {
         let mut sh = s.handle.shared.lock().unwrap();
         if sh.remote_changed {
@@ -795,92 +972,167 @@ fn files_window(ui: &mut egui::Ui, s: &mut OpenSession) -> bool {
     }
     // Transfers bar only once something has been copied.
     if !transfers.is_empty() {
-        egui::Panel::bottom("transfers").frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
-            for t in transfers.iter().rev().take(5) {
-                ui.horizontal(|ui| {
-                    ui.label(if t.upload { "Upload" } else { "Download" });
-                    ui.label(RichText::new(&t.name).strong());
-                    let got = t.progress();
-                    let frac = if t.total == 0 { 1.0 } else { got as f32 / t.total as f32 };
-                    match &t.state {
-                        TransferState::Running => {
-                            ui.add(egui::ProgressBar::new(frac).desired_width(200.0).text(format!("{} of {}", format_size(got), format_size(t.total))));
+        egui::Panel::bottom("transfers")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                for t in transfers.iter().rev().take(5) {
+                    ui.horizontal(|ui| {
+                        ui.label(if t.upload { "Upload" } else { "Download" });
+                        ui.label(RichText::new(&t.name).strong());
+                        let got = t.progress();
+                        let frac = if t.total == 0 {
+                            1.0
+                        } else {
+                            got as f32 / t.total as f32
+                        };
+                        match &t.state {
+                            TransferState::Running => {
+                                ui.add(egui::ProgressBar::new(frac).desired_width(200.0).text(
+                                    format!("{} of {}", format_size(got), format_size(t.total)),
+                                ));
+                            }
+                            TransferState::Done => {
+                                ui.label(
+                                    RichText::new(format!("done · {}", format_size(t.total)))
+                                        .color(OK),
+                                );
+                            }
+                            TransferState::Failed(e) => {
+                                ui.label(RichText::new(format!("failed: {e}")).color(DANGER));
+                            }
                         }
-                        TransferState::Done => {
-                            ui.label(RichText::new(format!("done · {}", format_size(t.total))).color(OK));
-                        }
-                        TransferState::Failed(e) => {
-                            ui.label(RichText::new(format!("failed: {e}")).color(DANGER));
-                        }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
     }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(12))).show(ui, |ui| {
-        ui.columns(2, |cols| {
-            let local_hidden = fv.local_hidden;
-            let local_bar = |ui: &mut egui::Ui| {
-                ui.horizontal(|ui| {
-                let up_ok = fv.local_sel.as_ref().is_some_and(|e| !e.is_dir) && !remote.path.is_empty();
-                let r = ui.add_enabled(up_ok, egui::Button::new(RichText::new("Upload      ").strong())).on_hover_text("Copy the selected file to the remote folder");
-                paint_arrow(ui.painter(), Pos2::new(r.rect.right() - 17.0, r.rect.center().y), 1.0, if up_ok { TEXT } else { MUTED });
-                if r.clicked()
-                    && let Some(e) = &fv.local_sel
-                {
-                    s.handle.upload(PathBuf::from(&e.path), remote.path.clone());
-                }
-                ui.checkbox(&mut fv.local_hidden, "Show hidden files");
-                });
-            };
-            if let Some(a) = file_pane(&mut cols[0], "local", "This computer", &fv.local, fv.local_sel.as_ref(), local_hidden, local_bar) {
-                match a {
-                    PaneAction::Open(p) => {
-                        fv.local_dir = p;
-                        fv.reload_local();
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(12)))
+        .show(ui, |ui| {
+            ui.columns(2, |cols| {
+                let local_hidden = fv.local_hidden;
+                let local_bar = |ui: &mut egui::Ui| {
+                    ui.horizontal(|ui| {
+                        let up_ok = fv.local_sel.as_ref().is_some_and(|e| !e.is_dir)
+                            && !remote.path.is_empty();
+                        let r = ui
+                            .add_enabled(
+                                up_ok,
+                                egui::Button::new(RichText::new("Upload      ").strong()),
+                            )
+                            .on_hover_text("Copy the selected file to the remote folder");
+                        paint_arrow(
+                            ui.painter(),
+                            Pos2::new(r.rect.right() - 17.0, r.rect.center().y),
+                            1.0,
+                            if up_ok { TEXT } else { MUTED },
+                        );
+                        if r.clicked()
+                            && let Some(e) = &fv.local_sel
+                        {
+                            s.handle.upload(PathBuf::from(&e.path), remote.path.clone());
+                        }
+                        ui.checkbox(&mut fv.local_hidden, "Show hidden files");
+                    });
+                };
+                if let Some(a) = file_pane(
+                    &mut cols[0],
+                    "local",
+                    "This computer",
+                    &fv.local,
+                    fv.local_sel.as_ref(),
+                    local_hidden,
+                    local_bar,
+                ) {
+                    match a {
+                        PaneAction::Open(p) => {
+                            fv.local_dir = p;
+                            fv.reload_local();
+                        }
+                        PaneAction::Select(e) => fv.local_sel = Some(e),
                     }
-                    PaneAction::Select(e) => fv.local_sel = Some(e),
                 }
-            }
-            let title = format!("Remote: {}", s.name);
-            // Right-aligned, so laid out from the right: Download first, the name box last.
-            let remote_hidden = fv.remote_hidden;
-            let remote_bar = |ui: &mut egui::Ui| {
-                let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
-                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let down_ok = fv.remote_sel.as_ref().is_some_and(|e| !e.is_dir) && !fv.local_dir.is_empty();
-                let r = ui.add_enabled(down_ok, egui::Button::new(RichText::new("      Download").strong())).on_hover_text("Copy the selected remote file here");
-                paint_arrow(ui.painter(), Pos2::new(r.rect.left() + 17.0, r.rect.center().y), -1.0, if down_ok { TEXT } else { MUTED });
-                if r.clicked()
-                    && let Some(e) = &fv.remote_sel
-                {
-                    s.handle.download(e, PathBuf::from(&fv.local_dir));
-                }
-                ui.checkbox(&mut fv.remote_hidden, "Show hidden files");
-                let name_ok = crate::files::safe_name(&fv.new_folder).is_some() && !remote.path.is_empty();
-                if ui.add_enabled(name_ok, egui::Button::new("Create folder")).clicked() {
-                    let p = PathBuf::from(&remote.path).join(fv.new_folder.trim());
-                    s.handle.mkdir_remote(&p.display().to_string());
-                    fv.new_folder.clear();
-                }
-                ui.add(egui::TextEdit::singleline(&mut fv.new_folder).hint_text("New folder name").desired_width(180.0));
-                });
-            };
-            if let Some(a) = file_pane(&mut cols[1], "remote", &title, &remote, fv.remote_sel.as_ref(), remote_hidden, remote_bar) {
-                match a {
-                    PaneAction::Open(p) => {
-                        fv.remote_sel = None;
-                        s.handle.list_remote(&p);
+                let title = format!("Remote: {}", s.name);
+                // Right-aligned, so laid out from the right: Download first, the name box last.
+                let remote_hidden = fv.remote_hidden;
+                let remote_bar = |ui: &mut egui::Ui| {
+                    let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+                    ui.allocate_ui_with_layout(
+                        row,
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let down_ok = fv.remote_sel.as_ref().is_some_and(|e| !e.is_dir)
+                                && !fv.local_dir.is_empty();
+                            let r = ui
+                                .add_enabled(
+                                    down_ok,
+                                    egui::Button::new(RichText::new("      Download").strong()),
+                                )
+                                .on_hover_text("Copy the selected remote file here");
+                            paint_arrow(
+                                ui.painter(),
+                                Pos2::new(r.rect.left() + 17.0, r.rect.center().y),
+                                -1.0,
+                                if down_ok { TEXT } else { MUTED },
+                            );
+                            if r.clicked()
+                                && let Some(e) = &fv.remote_sel
+                            {
+                                s.handle.download(e, PathBuf::from(&fv.local_dir));
+                            }
+                            ui.checkbox(&mut fv.remote_hidden, "Show hidden files");
+                            let name_ok = crate::files::safe_name(&fv.new_folder).is_some()
+                                && !remote.path.is_empty();
+                            if ui
+                                .add_enabled(name_ok, egui::Button::new("Create folder"))
+                                .clicked()
+                            {
+                                let p = PathBuf::from(&remote.path).join(fv.new_folder.trim());
+                                s.handle.mkdir_remote(&p.display().to_string());
+                                fv.new_folder.clear();
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut fv.new_folder)
+                                    .hint_text("New folder name")
+                                    .desired_width(180.0),
+                            );
+                        },
+                    );
+                };
+                if let Some(a) = file_pane(
+                    &mut cols[1],
+                    "remote",
+                    &title,
+                    &remote,
+                    fv.remote_sel.as_ref(),
+                    remote_hidden,
+                    remote_bar,
+                ) {
+                    match a {
+                        PaneAction::Open(p) => {
+                            fv.remote_sel = None;
+                            s.handle.list_remote(&p);
+                        }
+                        PaneAction::Select(e) => fv.remote_sel = Some(e),
                     }
-                    PaneAction::Select(e) => fv.remote_sel = Some(e),
                 }
-            }
+            });
         });
-    });
     // Downloads land in the left folder: show them as they finish.
-    if transfers.iter().any(|t| !t.upload && t.state == TransferState::Done && t.local.parent().is_some_and(|p| p.display().to_string() == fv.local_dir))
-        && !fv.local.entries.iter().any(|e| transfers.iter().any(|t| !t.upload && t.local.display().to_string() == e.path))
-    {
+    if transfers.iter().any(|t| {
+        !t.upload
+            && t.state == TransferState::Done
+            && t.local
+                .parent()
+                .is_some_and(|p| p.display().to_string() == fv.local_dir)
+    }) && !fv.local.entries.iter().any(|e| {
+        transfers
+            .iter()
+            .any(|t| !t.upload && t.local.display().to_string() == e.path)
+    }) {
         fv.reload_local();
     }
     false
@@ -895,7 +1147,12 @@ impl OpenSession {
             let own_meta = hold.meta_down().is_none();
             drop(hold);
             if own_meta && self.meta {
-                self.handle.send(SessionMsg::Input { event: InputEvent::Key { key: "Meta".into(), down: false } });
+                self.handle.send(SessionMsg::Input {
+                    event: InputEvent::Key {
+                        key: "Meta".into(),
+                        down: false,
+                    },
+                });
             }
             self.meta = false;
         }
@@ -903,9 +1160,21 @@ impl OpenSession {
     }
 
     /// A connection just started, with what the settings remember for `machine_id`.
-    fn new(id: u64, handle: SessionHandle, machine_id: Option<String>, name: String, quality: Quality, cfg: &ViewerConfig) -> OpenSession {
-        let remembered_remote = machine_id.as_ref().and_then(|id| cfg.files_remote.get(id).cloned()).unwrap_or_default();
-        let controls_hidden = machine_id.as_deref().is_some_and(|id| cfg.controls_hidden(id));
+    fn new(
+        id: u64,
+        handle: SessionHandle,
+        machine_id: Option<String>,
+        name: String,
+        quality: Quality,
+        cfg: &ViewerConfig,
+    ) -> OpenSession {
+        let remembered_remote = machine_id
+            .as_ref()
+            .and_then(|id| cfg.files_remote.get(id).cloned())
+            .unwrap_or_default();
+        let controls_hidden = machine_id
+            .as_deref()
+            .is_some_and(|id| cfg.controls_hidden(id));
         OpenSession {
             id,
             handle,
@@ -970,17 +1239,29 @@ impl OpenSession {
     /// Take note of where the open file browser is now and what it shows.
     /// Returns (this computer's side changed, the remote side changed).
     fn note_files(&mut self) -> (bool, bool) {
-        let Some(fv) = self.files.as_ref() else { return (false, false) };
-        let mut local = FilesSide { dir: self.files_local.dir.clone(), show_hidden: fv.local_hidden };
+        let Some(fv) = self.files.as_ref() else {
+            return (false, false);
+        };
+        let mut local = FilesSide {
+            dir: self.files_local.dir.clone(),
+            show_hidden: fv.local_hidden,
+        };
         if !fv.local_dir.is_empty() {
             local.dir.clone_from(&fv.local_dir);
         }
-        let mut remote = FilesSide { dir: self.files_remote.dir.clone(), show_hidden: fv.remote_hidden };
+        let mut remote = FilesSide {
+            dir: self.files_remote.dir.clone(),
+            show_hidden: fv.remote_hidden,
+        };
         {
             // The remote folder counts once the start-up steps are over and it could be read.
             let sh = self.handle.shared.lock().unwrap();
             let r = &sh.remote_dir;
-            if fv.remote_start == RemoteStart::Done && !r.loading && r.error.is_none() && !r.path.is_empty() {
+            if fv.remote_start == RemoteStart::Done
+                && !r.loading
+                && r.error.is_none()
+                && !r.path.is_empty()
+            {
                 remote.dir.clone_from(&r.path);
             }
         }
@@ -1012,18 +1293,32 @@ impl OpenSession {
                             continue;
                         }
                         let part = frame.crop(r);
-                        let img = egui::ColorImage::from_rgba_unmultiplied([r.w as usize, r.h as usize], &part.rgba);
-                        tex.set_partial([r.x as usize, r.y as usize], img, egui::TextureOptions::LINEAR);
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [r.w as usize, r.h as usize],
+                            &part.rgba,
+                        );
+                        tex.set_partial(
+                            [r.x as usize, r.y as usize],
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
                     }
                     *generation = canvas.generation;
                 }
                 Some((tex, generation)) => {
-                    tex.set(egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba), egui::TextureOptions::LINEAR);
+                    tex.set(
+                        egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba),
+                        egui::TextureOptions::LINEAR,
+                    );
                     *generation = canvas.generation;
                 }
                 None => {
                     let img = egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
-                    let tex = ctx.load_texture(format!("s{}m{}", self.id, mon), img, egui::TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(
+                        format!("s{}m{}", self.id, mon),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
                     self.textures.insert(*mon, (tex, canvas.generation));
                 }
             }
@@ -1033,9 +1328,17 @@ impl OpenSession {
         }
         for (id, img) in &shared.pointer_shapes {
             if !self.pointer_textures.contains_key(id) {
-                let pic = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
-                let tex = ctx.load_texture(format!("s{}p{}", self.id, id), pic, egui::TextureOptions::LINEAR);
-                self.pointer_textures.insert(*id, (tex, [img.width, img.height, img.hot_x, img.hot_y]));
+                let pic = egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width as usize, img.height as usize],
+                    &img.rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("s{}p{}", self.id, id),
+                    pic,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.pointer_textures
+                    .insert(*id, (tex, [img.width, img.height, img.hot_x, img.hot_y]));
             }
         }
         self.remote_pointer = shared.pointer;
@@ -1066,8 +1369,18 @@ pub fn remote_key(key: egui::Key) -> Option<(&'static str, bool)> {
     let texty = name.len() == 1
         || matches!(
             name,
-            "Space" | "Minus" | "Equals" | "OpenBracket" | "CloseBracket" | "Backslash" | "Semicolon" | "Quote" | "Comma" | "Period"
-                | "Slash" | "Backtick"
+            "Space"
+                | "Minus"
+                | "Equals"
+                | "OpenBracket"
+                | "CloseBracket"
+                | "Backslash"
+                | "Semicolon"
+                | "Quote"
+                | "Comma"
+                | "Period"
+                | "Slash"
+                | "Backtick"
         );
     Some((name, texty))
 }
@@ -1085,7 +1398,12 @@ pub fn map_events(
     mods: egui::Modifiers,
     keyboard: bool,
 ) -> Vec<InputEvent> {
-    let norm = |p: Pos2| ((p.x - rect.min.x) / rect.width(), (p.y - rect.min.y) / rect.height());
+    let norm = |p: Pos2| {
+        (
+            (p.x - rect.min.x) / rect.width(),
+            (p.y - rect.min.y) / rect.height(),
+        )
+    };
     let hit = |p: Pos2| rect.contains(p) && visible.contains(p);
     let mut out = Vec::new();
     if keyboard {
@@ -1095,7 +1413,10 @@ pub fn map_events(
             (prev_mods.alt, mods.alt, "Alt"),
         ] {
             if was != now {
-                out.push(InputEvent::Key { key: name.into(), down: now });
+                out.push(InputEvent::Key {
+                    key: name.into(),
+                    down: now,
+                });
             }
         }
         *prev_mods = mods;
@@ -1107,18 +1428,31 @@ pub fn map_events(
                 let (x, y) = norm(*p);
                 last_move = Some(InputEvent::MouseMove { mon, x, y });
             }
-            egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            } => {
                 if *pressed && !hit(*pos) {
                     continue;
                 }
                 // Ctrl+Shift+click: show the remote person this spot instead of clicking.
-                if *button == egui::PointerButton::Primary && modifiers.ctrl && modifiers.shift && !modifiers.alt {
+                if *button == egui::PointerButton::Primary
+                    && modifiers.ctrl
+                    && modifiers.shift
+                    && !modifiers.alt
+                {
                     if *pressed {
                         if let Some(m) = last_move.take() {
                             out.push(m);
                         }
                         let (x, y) = norm(*pos);
-                        out.push(InputEvent::Ping { mon, x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0) });
+                        out.push(InputEvent::Ping {
+                            mon,
+                            x: x.clamp(0.0, 1.0),
+                            y: y.clamp(0.0, 1.0),
+                        });
                     }
                     continue;
                 }
@@ -1132,7 +1466,13 @@ pub fn map_events(
                     out.push(m);
                 }
                 let (x, y) = norm(*pos);
-                out.push(InputEvent::MouseButton { mon, x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), button, down: *pressed });
+                out.push(InputEvent::MouseButton {
+                    mon,
+                    x: x.clamp(0.0, 1.0),
+                    y: y.clamp(0.0, 1.0),
+                    button,
+                    down: *pressed,
+                });
             }
             egui::Event::MouseWheel { unit, delta, .. } => {
                 let s = match unit {
@@ -1142,7 +1482,12 @@ pub fn map_events(
                 };
                 out.push(InputEvent::Scroll { dx: s.x, dy: s.y });
             }
-            egui::Event::Key { key, pressed, modifiers, .. } if keyboard => {
+            egui::Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } if keyboard => {
                 if let Some((name, texty)) = remote_key(*key) {
                     if name == "Meta" {
                         if *meta == *pressed {
@@ -1152,7 +1497,10 @@ pub fn map_events(
                     }
                     // With the Windows key down letters are shortcuts (Win+R, Win+E…): keys, not text.
                     if !texty || modifiers.ctrl || modifiers.alt || *meta {
-                        out.push(InputEvent::Key { key: name.into(), down: *pressed });
+                        out.push(InputEvent::Key {
+                            key: name.into(),
+                            down: *pressed,
+                        });
                     }
                 }
             }
@@ -1165,8 +1513,14 @@ pub fn map_events(
                     egui::Event::Cut => "X",
                     _ => "V",
                 };
-                out.push(InputEvent::Key { key: k.into(), down: true });
-                out.push(InputEvent::Key { key: k.into(), down: false });
+                out.push(InputEvent::Key {
+                    key: k.into(),
+                    down: true,
+                });
+                out.push(InputEvent::Key {
+                    key: k.into(),
+                    down: false,
+                });
             }
             _ => {}
         }
@@ -1231,7 +1585,14 @@ struct TagsEdit {
 
 impl TagsEdit {
     fn new(for_machine: Option<String>) -> TagsEdit {
-        TagsEdit { editing: None, name: String::new(), color: TAG_COLORS[6].0, for_machine, focus: true, confirm_delete: None }
+        TagsEdit {
+            editing: None,
+            name: String::new(),
+            color: TAG_COLORS[6].0,
+            for_machine,
+            focus: true,
+            confirm_delete: None,
+        }
     }
 }
 
@@ -1239,11 +1600,24 @@ impl TagsEdit {
 #[derive(Clone, Debug, PartialEq)]
 enum TagOp {
     /// Replace a computer's tags.
-    Set { machine: String, tags: Vec<String> },
+    Set {
+        machine: String,
+        tags: Vec<String>,
+    },
     /// A new tag, also put on `put_on` when given.
-    Create { name: String, color: String, put_on: Option<String> },
-    Edit { id: String, name: String, color: String },
-    Delete { id: String },
+    Create {
+        name: String,
+        color: String,
+        put_on: Option<String>,
+    },
+    Edit {
+        id: String,
+        name: String,
+        color: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 /// Shows a tag change in the list at once (the relay confirms on the next
@@ -1255,10 +1629,23 @@ fn apply_tag_op(o: &mut Overview, op: &TagOp, new_id: &str) {
                 m.machine.tags = tags.clone();
             }
         }
-        TagOp::Create { name, color, put_on } => {
-            o.tags.push(Tag { id: new_id.to_string(), name: name.clone(), color: color.clone() });
-            o.tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            if let Some(m) = o.machines.iter_mut().find(|m| Some(&m.machine.id) == put_on.as_ref()) {
+        TagOp::Create {
+            name,
+            color,
+            put_on,
+        } => {
+            o.tags.push(Tag {
+                id: new_id.to_string(),
+                name: name.clone(),
+                color: color.clone(),
+            });
+            o.tags
+                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            if let Some(m) = o
+                .machines
+                .iter_mut()
+                .find(|m| Some(&m.machine.id) == put_on.as_ref())
+            {
                 m.machine.tags.push(new_id.to_string());
             }
         }
@@ -1267,7 +1654,8 @@ fn apply_tag_op(o: &mut Overview, op: &TagOp, new_id: &str) {
                 t.name = name.clone();
                 t.color = color.clone();
             }
-            o.tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            o.tags
+                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         }
         TagOp::Delete { id } => {
             o.tags.retain(|t| t.id != *id);
@@ -1296,7 +1684,11 @@ fn tag_color(t: &Tag) -> Color32 {
 /// Text drawn on a filled tag: dark on light colours (amber), else white.
 fn text_on(c: Color32) -> Color32 {
     let lum = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-    if lum > 150.0 { Color32::from_rgb(20, 20, 24) } else { Color32::WHITE }
+    if lum > 150.0 {
+        Color32::from_rgb(20, 20, 24)
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// A tag's colour made lighter, for its name on the dark list.
@@ -1308,7 +1700,9 @@ fn tag_text(c: Color32) -> Color32 {
 /// A tag as a clickable chip: filled when `on`.
 fn tag_button(ui: &mut egui::Ui, t: &Tag, on: bool) -> egui::Response {
     let c = tag_color(t);
-    let text = RichText::new(&t.name).size(12.0).color(if on { text_on(c) } else { tag_text(c) });
+    let text = RichText::new(&t.name)
+        .size(12.0)
+        .color(if on { text_on(c) } else { tag_text(c) });
     ui.add(
         egui::Button::new(text)
             .fill(if on { c } else { c.gamma_multiply(0.18) })
@@ -1329,13 +1723,28 @@ fn paint_tags(p: &egui::Painter, pos: Pos2, tags: &[&Tag], max_w: f32) {
         let w = g.size().x + 12.0;
         let rest = tags.len() - i - 1;
         if x + w > pos.x + max_w - if rest > 0 { 30.0 } else { 0.0 } {
-            p.text(Pos2::new(x, pos.y + 8.0), Align2::LEFT_CENTER, format!("+{}", tags.len() - i), font, MUTED);
+            p.text(
+                Pos2::new(x, pos.y + 8.0),
+                Align2::LEFT_CENTER,
+                format!("+{}", tags.len() - i),
+                font,
+                MUTED,
+            );
             return;
         }
         let r = Rect::from_min_size(Pos2::new(x, pos.y), Vec2::new(w, 16.0));
         p.rect_filled(r, CornerRadius::same(8), c.gamma_multiply(0.22));
-        p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, c.gamma_multiply(0.7)), StrokeKind::Inside);
-        p.galley(Pos2::new(x + 6.0, r.center().y - g.size().y / 2.0), g, tag_text(c));
+        p.rect_stroke(
+            r,
+            CornerRadius::same(8),
+            Stroke::new(1.0, c.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
+        p.galley(
+            Pos2::new(x + 6.0, r.center().y - g.size().y / 2.0),
+            g,
+            tag_text(c),
+        );
         x += w + 5.0;
     }
 }
@@ -1372,7 +1781,13 @@ struct GrantForm {
 
 impl Default for GrantForm {
     fn default() -> Self {
-        GrantForm { open: false, minutes: 120, view_only: true, label: String::new(), result: None }
+        GrantForm {
+            open: false,
+            minutes: 120,
+            view_only: true,
+            label: String::new(),
+            result: None,
+        }
     }
 }
 
@@ -1464,7 +1879,13 @@ pub fn sample_overview() -> Overview {
         primary: i == 0,
     };
     let now = now_secs();
-    let m = |id: &str, name: &str, host: &str, os: &str, mons: Vec<MonitorInfo>, online: bool, seen: u64| MachineView {
+    let m = |id: &str,
+             name: &str,
+             host: &str,
+             os: &str,
+             mons: Vec<MonitorInfo>,
+             online: bool,
+             seen: u64| MachineView {
         machine: MachineSummary {
             id: id.into(),
             name: name.into(),
@@ -1494,12 +1915,27 @@ pub fn sample_overview() -> Overview {
         added: None,
     };
     const G: u64 = 1 << 30;
-    let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat { name: name.into(), total: total * G, free: free * G };
-    let mut anna = m("demo-anna", "Anna's laptop", "ANNA-NB", "Windows 11 Home", vec![mon(0, 0, 1920, 1080)], true, 0);
+    let disk = |name: &str, total: u64, free: u64| crate::sysstat::DiskStat {
+        name: name.into(),
+        total: total * G,
+        free: free * G,
+    };
+    let mut anna = m(
+        "demo-anna",
+        "Anna's laptop",
+        "ANNA-NB",
+        "Windows 11 Home",
+        vec![mon(0, 0, 1920, 1080)],
+        true,
+        0,
+    );
     anna.machine.users = vec!["demo-user-anna".into()];
     anna.user_names = vec!["Anna".into()];
     // Someone is typing on Anna's laptop; the reception mostly uses the mouse.
-    anna.activity = Some(crate::activity::Activity { mouse: 46.0, keys: 640 });
+    anna.activity = Some(crate::activity::Activity {
+        mouse: 46.0,
+        keys: 640,
+    });
     // Hidden switch for screenshots: Anna just clicked the Locate icon.
     let locate_shot = std::env::var_os("FARLINK_SHOT_LOCATE").is_some();
     if locate_shot {
@@ -1513,10 +1949,19 @@ pub fn sample_overview() -> Overview {
         }];
     }
     // One helper behind the published version, to show the "Update" button.
-    let mut srv = m("demo-srv", "Accounting server", "ACC-SRV16", "Windows Server 2016", vec![mon(0, 0, 1920, 1080)], true, 0);
+    let mut srv = m(
+        "demo-srv",
+        "Accounting server",
+        "ACC-SRV16",
+        "Windows Server 2016",
+        vec![mon(0, 0, 1920, 1080)],
+        true,
+        0,
+    );
     srv.machine.version = "0.0.9".into();
     srv.up_to_date = false;
-    srv.machine.notes = "Backups run at 02:00, do not restart at night.\nUPS in the server room.".into();
+    srv.machine.notes =
+        "Backups run at 02:00, do not restart at night.\nUPS in the server room.".into();
     if let Some(s) = srv.stats.as_mut() {
         s.cpu = 94.0;
         s.mem_used = 15 * G;
@@ -1529,9 +1974,20 @@ pub fn sample_overview() -> Overview {
         }];
         s.joined = Some(crate::sysstat::Joined::Domain("acme.local".into()));
     }
-    let mut office = m("demo-office", "Office PC", "OFFICE-PC", "Windows 11 Pro 23H2 (build 22631)", vec![mon(0, 0, 1600, 900), mon(1, 1600, 1280, 1024)], true, 0);
+    let mut office = m(
+        "demo-office",
+        "Office PC",
+        "OFFICE-PC",
+        "Windows 11 Pro 23H2 (build 22631)",
+        vec![mon(0, 0, 1600, 900), mon(1, 1600, 1280, 1024)],
+        true,
+        0,
+    );
     office.machine.notes = "Reception, printer on USB".into();
-    office.activity = Some(crate::activity::Activity { mouse: 9.5, keys: 12 });
+    office.activity = Some(crate::activity::Activity {
+        mouse: 9.5,
+        keys: 12,
+    });
     if let Some(s) = office.stats.as_mut() {
         s.disks = vec![disk("C:", 476, 212)];
         s.user = Some("Reception".into());
@@ -1554,8 +2010,16 @@ pub fn sample_overview() -> Overview {
         use crate::disk_health::{DiskStore, Health, PhysicalDisk};
         const DAY: u64 = 86_400;
         let mut disks = DiskStore::default();
-        disks.record("demo-office", crate::disk_health::demo_disks(), now - 2 * 3600);
-        disks.record("demo-anna", crate::disk_health::demo_disks()[..1].to_vec(), now - 40 * 60);
+        disks.record(
+            "demo-office",
+            crate::disk_health::demo_disks(),
+            now - 2 * 3600,
+        );
+        disks.record(
+            "demo-anna",
+            crate::disk_health::demo_disks()[..1].to_vec(),
+            now - 40 * 60,
+        );
         let ssd = PhysicalDisk {
             model: "INTEL SSDSC2KB240G8".into(),
             serial: "PHYF0123".into(),
@@ -1611,7 +2075,15 @@ pub fn sample_overview() -> Overview {
             anna,
             MachineView {
                 asleep: true,
-                ..m("demo-front", "Front desk", "FRONTDESK", "Windows 10 Pro", vec![mon(0, 0, 1366, 768)], false, 3 * 3600)
+                ..m(
+                    "demo-front",
+                    "Front desk",
+                    "FRONTDESK",
+                    "Windows 10 Pro",
+                    vec![mon(0, 0, 1366, 768)],
+                    false,
+                    3 * 3600,
+                )
             },
         ],
         grants: vec![],
@@ -1645,9 +2117,21 @@ pub fn sample_overview() -> Overview {
         slow_after_pause_fix: None,
         locate: locate_shot,
         tags: vec![
-            Tag { id: "demo-tag-office".into(), name: "Office".into(), color: "blue".into() },
-            Tag { id: "demo-tag-servers".into(), name: "Servers".into(), color: "red".into() },
-            Tag { id: "demo-tag-wol".into(), name: "WoL".into(), color: "teal".into() },
+            Tag {
+                id: "demo-tag-office".into(),
+                name: "Office".into(),
+                color: "blue".into(),
+            },
+            Tag {
+                id: "demo-tag-servers".into(),
+                name: "Servers".into(),
+                color: "red".into(),
+            },
+            Tag {
+                id: "demo-tag-wol".into(),
+                name: "WoL".into(),
+                color: "teal".into(),
+            },
         ],
         admin_off: false,
     };
@@ -1676,7 +2160,11 @@ pub fn sample_overview() -> Overview {
 /// The sample as Anna sees it: a user given three of the computers.
 fn sample_as_user(o: &mut Overview) {
     const ANNA: &str = "demo-user-anna";
-    for m in o.machines.iter_mut().filter(|m| ["demo-office", "demo-anna", "demo-front"].contains(&m.machine.id.as_str())) {
+    for m in o
+        .machines
+        .iter_mut()
+        .filter(|m| ["demo-office", "demo-anna", "demo-front"].contains(&m.machine.id.as_str()))
+    {
         if !m.machine.users.iter().any(|u| u == ANNA) {
             m.machine.users.push(ANNA.into());
         }
@@ -1689,10 +2177,22 @@ impl ViewerApp {
         style(ctx);
         let screenshot = opts.screenshot.is_some();
         let dir = viewer_dir();
-        let (cfg_path, layouts_path) =
-            if screenshot { (None, None) } else { (Some(dir.join("viewer.json")), Some(dir.join("layouts.json"))) };
-        let cfg: ViewerConfig = cfg_path.as_ref().map(|p| load_json::<ViewerConfig>(p).upgraded()).unwrap_or_default();
-        let layouts = layouts_path.as_ref().map(|p| LayoutStore::load(p)).unwrap_or_default();
+        let (cfg_path, layouts_path) = if screenshot {
+            (None, None)
+        } else {
+            (
+                Some(dir.join("viewer.json")),
+                Some(dir.join("layouts.json")),
+            )
+        };
+        let cfg: ViewerConfig = cfg_path
+            .as_ref()
+            .map(|p| load_json::<ViewerConfig>(p).upgraded())
+            .unwrap_or_default();
+        let layouts = layouts_path
+            .as_ref()
+            .map(|p| LayoutStore::load(p))
+            .unwrap_or_default();
         let demo = opts.demo || screenshot;
         let mut app = ViewerApp {
             sized: false,
@@ -1760,7 +2260,13 @@ impl ViewerApp {
             }
             // Hidden switch for checking the preview of a selected computer (no session open).
             if screenshot && !disks_shot && std::env::var_os("FARLINK_SHOT_PREVIEW").is_none() {
-                app.open_session(ctx, Target::Demo, Some("demo-office".into()), "Office PC".into(), false);
+                app.open_session(
+                    ctx,
+                    Target::Demo,
+                    Some("demo-office".into()),
+                    "Office PC".into(),
+                    false,
+                );
                 if std::env::var_os("FARLINK_SHOT_FILES").is_some() {
                     app.sessions[0].open_files();
                 }
@@ -1770,7 +2276,11 @@ impl ViewerApp {
                 }
                 // Hidden switch for checking the rename dialog's look.
                 if std::env::var_os("FARLINK_SHOT_RENAME").is_some() {
-                    app.renaming = Some(Renaming { machine_id: "demo-office".into(), text: "Office PC".into(), focus: true });
+                    app.renaming = Some(Renaming {
+                        machine_id: "demo-office".into(),
+                        text: "Office PC".into(),
+                        focus: true,
+                    });
                 }
                 if std::env::var_os("FARLINK_SHOT_POWER").is_some() {
                     app.power_ask = Some(PowerAsk {
@@ -1792,11 +2302,16 @@ impl ViewerApp {
             for exe in app_exe().ok().into_iter().chain(crate::update::user_copy()) {
                 crate::update::cleanup_old(&exe);
             }
-            app.updater.start(ctx, &app.cfg.server_url, app.cfg.auto_update);
+            app.updater
+                .start(ctx, &app.cfg.server_url, app.cfg.auto_update);
         }
         if !screenshot {
             app.setup_autostart();
-            let retry = if app.opts.start_hidden { crate::tray::RETRY_AT_LOGIN } else { Duration::from_secs(5) };
+            let retry = if app.opts.start_hidden {
+                crate::tray::RETRY_AT_LOGIN
+            } else {
+                Duration::from_secs(5)
+            };
             app.tray = Some(Tray::start(ctx, crate::autostart::is_enabled(), retry));
         }
         // Hidden in the first frame (a command sent from here is lost).
@@ -1844,12 +2359,17 @@ impl ViewerApp {
                 TrayEvent::Open => self.show_window(ctx),
                 TrayEvent::ToggleAutostart => {
                     let on = !crate::autostart::is_enabled();
-                    match app_exe().map_err(anyhow::Error::from).and_then(|exe| crate::autostart::set(on, &exe)) {
+                    match app_exe()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|exe| crate::autostart::set(on, &exe))
+                    {
                         Ok(()) => {
                             self.cfg.autostart_set_up = true;
                             self.save_cfg();
                         }
-                        Err(e) => self.toast = Some((format!("Start at login: {e:#}"), Instant::now())),
+                        Err(e) => {
+                            self.toast = Some((format!("Start at login: {e:#}"), Instant::now()))
+                        }
                     }
                     if let Some(t) = &self.tray {
                         t.set_autostart(crate::autostart::is_enabled());
@@ -1883,7 +2403,10 @@ impl ViewerApp {
     }
 
     fn api(&self) -> Option<Api> {
-        Some(Api { server: self.cfg.server_url.clone(), token: self.cfg.admin_token.clone()? })
+        Some(Api {
+            server: self.cfg.server_url.clone(),
+            token: self.cfg.admin_token.clone()?,
+        })
     }
 
     /// How the server named the sign-in in use, and whether it is an
@@ -1963,16 +2486,26 @@ impl ViewerApp {
     /// how long ago), and tells about the ones new since the last refresh.
     fn note_located(&mut self, o: &Overview) {
         let new = update_located(&mut self.located_until, o, Instant::now());
-        if let Some(m) = new.first().and_then(|id| o.machines.iter().find(|m| &m.machine.id == id)) {
+        if let Some(m) = new
+            .first()
+            .and_then(|id| o.machines.iter().find(|m| &m.machine.id == id))
+        {
             self.scroll_to = Some(m.machine.id.clone());
-            let who = m.stats.as_ref().and_then(|s| s.user.clone()).map(|u| format!(" ({u})")).unwrap_or_default();
+            let who = m
+                .stats
+                .as_ref()
+                .and_then(|s| s.user.clone())
+                .map(|u| format!(" ({u})"))
+                .unwrap_or_default();
             self.toast(format!("Located: {}{who}", m.machine.name));
         }
     }
 
     /// Is this computer highlighted because its "Locate" icon was clicked?
     fn is_located(&self, id: &str) -> bool {
-        self.located_until.get(id).is_some_and(|until| *until > Instant::now())
+        self.located_until
+            .get(id)
+            .is_some_and(|until| *until > Instant::now())
     }
 
     /// Show or hide the "Locate" tray icon on every computer.
@@ -1981,7 +2514,11 @@ impl ViewerApp {
             if let Some(o) = self.overview.as_mut() {
                 o.locate = on;
             }
-            self.toast(if on { "Locate is on (sample computers)" } else { "Locate is off (sample computers)" });
+            self.toast(if on {
+                "Locate is on (sample computers)"
+            } else {
+                "Locate is off (sample computers)"
+            });
             return;
         }
         let Some(api) = self.api() else { return };
@@ -1992,10 +2529,16 @@ impl ViewerApp {
     /// Wake-on-LAN signal (`crate::wake`).
     fn start_wake(&mut self, ctx: &egui::Context, machine_id: &str, name: &str) {
         if self.demo {
-            if let Some(m) = self.overview.as_mut().and_then(|o| o.machines.iter_mut().find(|m| m.machine.id == machine_id)) {
+            if let Some(m) = self
+                .overview
+                .as_mut()
+                .and_then(|o| o.machines.iter_mut().find(|m| m.machine.id == machine_id))
+            {
                 m.waking = true;
             }
-            self.toast(format!("Waking {name} via Office PC (sample computers never wake)"));
+            self.toast(format!(
+                "Waking {name} via Office PC (sample computers never wake)"
+            ));
             return;
         }
         let Some(api) = self.api() else { return };
@@ -2007,23 +2550,41 @@ impl ViewerApp {
     /// computers: only shown).
     fn start_tag_op(&mut self, ctx: &egui::Context, op: TagOp) {
         let api = self.api();
-        let Some(o) = self.overview.as_mut() else { return };
+        let Some(o) = self.overview.as_mut() else {
+            return;
+        };
         if self.demo {
-            apply_tag_op(o, &op, &format!("demo-tag-{}", crate::util::random_token(4)));
+            apply_tag_op(
+                o,
+                &op,
+                &format!("demo-tag-{}", crate::util::random_token(4)),
+            );
             return;
         }
         let Some(api) = api else { return };
         // A new tag shows once the relay gave it its id (next refresh).
         let put_on_tags = match &op {
-            TagOp::Create { put_on: Some(id), .. } => o.machines.iter().find(|m| m.machine.id == *id).map(|m| m.machine.tags.clone()),
+            TagOp::Create {
+                put_on: Some(id), ..
+            } => o
+                .machines
+                .iter()
+                .find(|m| m.machine.id == *id)
+                .map(|m| m.machine.tags.clone()),
             _ => None,
         };
         if !matches!(op, TagOp::Create { .. }) {
             apply_tag_op(o, &op, "");
         }
         self.job_tags.push(spawn_job(ctx, move || match op {
-            TagOp::Set { machine, tags } => api.set_machine_tags(&machine, &tags).map(|()| String::new()),
-            TagOp::Create { name, color, put_on } => {
+            TagOp::Set { machine, tags } => api
+                .set_machine_tags(&machine, &tags)
+                .map(|()| String::new()),
+            TagOp::Create {
+                name,
+                color,
+                put_on,
+            } => {
                 let tag = api.create_tag(&name, &color)?;
                 if let (Some(id), Some(mut tags)) = (put_on, put_on_tags) {
                     tags.push(tag.id);
@@ -2031,7 +2592,9 @@ impl ViewerApp {
                 }
                 Ok(format!("Tag \"{}\" made", tag.name))
             }
-            TagOp::Edit { id, name, color } => api.edit_tag(&id, &name, &color).map(|()| "Tag saved".into()),
+            TagOp::Edit { id, name, color } => api
+                .edit_tag(&id, &name, &color)
+                .map(|()| "Tag saved".into()),
             TagOp::Delete { id } => api.delete_tag(&id).map(|()| "Tag removed".into()),
         }));
     }
@@ -2046,7 +2609,9 @@ impl ViewerApp {
     fn drop_ended_sessions(&mut self) {
         let mut ended = Vec::new();
         self.sessions.retain(|s| {
-            let ConnState::Closed(reason) = &s.handle.shared.lock().unwrap().state else { return true };
+            let ConnState::Closed(reason) = &s.handle.shared.lock().unwrap().state else {
+                return true;
+            };
             if s.shell.is_some() {
                 return true;
             }
@@ -2068,21 +2633,48 @@ impl ViewerApp {
         }
     }
 
-    fn open_session(&mut self, ctx: &egui::Context, target: Target, machine_id: Option<String>, name: String, view_only: bool) {
+    fn open_session(
+        &mut self,
+        ctx: &egui::Context,
+        target: Target,
+        machine_id: Option<String>,
+        name: String,
+        view_only: bool,
+    ) {
         // One session per machine: a new connection replaces the old one
         // (shell windows have their own and stay).
         if let Some(id) = &machine_id {
-            self.sessions.retain(|s| s.machine_id.as_ref() != Some(id) || s.shell.is_some());
+            self.sessions
+                .retain(|s| s.machine_id.as_ref() != Some(id) || s.shell.is_some());
         }
         self.start_session(ctx, target, machine_id, name, view_only);
     }
 
     /// Open a connection next to the ones already open.
-    fn start_session(&mut self, ctx: &egui::Context, target: Target, machine_id: Option<String>, name: String, view_only: bool) {
+    fn start_session(
+        &mut self,
+        ctx: &egui::Context,
+        target: Target,
+        machine_id: Option<String>,
+        name: String,
+        view_only: bool,
+    ) {
         let c = ctx.clone();
         let quality = self.cfg.quality_for(machine_id.as_deref());
-        let handle = SessionHandle::start(target, quality, view_only, Arc::new(move || c.request_repaint()));
-        let session = OpenSession::new(self.next_session, handle, machine_id, name, quality, &self.cfg);
+        let handle = SessionHandle::start(
+            target,
+            quality,
+            view_only,
+            Arc::new(move || c.request_repaint()),
+        );
+        let session = OpenSession::new(
+            self.next_session,
+            handle,
+            machine_id,
+            name,
+            quality,
+            &self.cfg,
+        );
         self.sessions.push(session);
         self.next_session += 1;
     }
@@ -2094,7 +2686,13 @@ impl ViewerApp {
             Target::Demo
         } else {
             let Some(api) = self.api() else { return };
-            Target::Admin { server: api.server, token: api.token, machine_id: m.id.clone(), view_only: false, mcp: false }
+            Target::Admin {
+                server: api.server,
+                token: api.token,
+                machine_id: m.id.clone(),
+                view_only: false,
+                mcp: false,
+            }
         };
         let number = self
             .sessions
@@ -2114,7 +2712,11 @@ impl ViewerApp {
     /// Exchange files with a computer without seeing or controlling its screens.
     fn files_machine(&mut self, ctx: &egui::Context, m: &MachineSummary) {
         self.open_machine(ctx, m, false);
-        if let Some(s) = self.sessions.last_mut().filter(|s| s.machine_id.as_deref() == Some(m.id.as_str())) {
+        if let Some(s) = self
+            .sessions
+            .last_mut()
+            .filter(|s| s.machine_id.as_deref() == Some(m.id.as_str()))
+        {
             s.files_only = true;
             s.open_files();
         }
@@ -2125,10 +2727,9 @@ impl ViewerApp {
         // windows to the front (and take control if they only watched)
         // instead of connecting again.
         if !view_only
-            && let Some(s) = self
-                .sessions
-                .iter_mut()
-                .find(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none() && !s.files_only)
+            && let Some(s) = self.sessions.iter_mut().find(|s| {
+                s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none() && !s.files_only
+            })
         {
             if s.handle.shared.lock().unwrap().view_only {
                 s.handle.set_view_only(false);
@@ -2143,11 +2744,23 @@ impl ViewerApp {
     /// A new connection to a computer, replacing the one open to it.
     fn open_machine(&mut self, ctx: &egui::Context, m: &MachineSummary, view_only: bool) {
         if self.demo {
-            self.open_session(ctx, Target::Demo, Some(m.id.clone()), m.name.clone(), view_only);
+            self.open_session(
+                ctx,
+                Target::Demo,
+                Some(m.id.clone()),
+                m.name.clone(),
+                view_only,
+            );
             return;
         }
         let Some(api) = self.api() else { return };
-        let target = Target::Admin { server: api.server, token: api.token, machine_id: m.id.clone(), view_only, mcp: false };
+        let target = Target::Admin {
+            server: api.server,
+            token: api.token,
+            machine_id: m.id.clone(),
+            view_only,
+            mcp: false,
+        };
         self.open_session(ctx, target, Some(m.id.clone()), m.name.clone(), view_only);
     }
 
@@ -2156,7 +2769,12 @@ impl ViewerApp {
             Some(g) => {
                 self.cfg.remember_link(link.trim());
                 self.save_cfg();
-                let name = format!("Link to {}", g.server.trim_start_matches("https://").trim_start_matches("http://"));
+                let name = format!(
+                    "Link to {}",
+                    g.server
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                );
                 self.open_session(ctx, Target::Guest(g), None, name, false);
                 self.link_input.clear();
             }
@@ -2173,7 +2791,13 @@ impl ViewerApp {
                     }
                     // Names changed elsewhere (web page, another app) show up in open windows too.
                     for s in &mut self.sessions {
-                        let Some(m) = o.machines.iter().find(|m| Some(&m.machine.id) == s.machine_id.as_ref()) else { continue };
+                        let Some(m) = o
+                            .machines
+                            .iter()
+                            .find(|m| Some(&m.machine.id) == s.machine_id.as_ref())
+                        else {
+                            continue;
+                        };
                         if s.name != m.machine.name {
                             s.name = m.machine.name.clone();
                             let shared = s.handle.shared.lock().unwrap();
@@ -2192,7 +2816,8 @@ impl ViewerApp {
                     }
                     self.note_located(&o);
                     // Tags removed elsewhere leave the filter.
-                    self.tag_filter.retain(|id| o.tags.iter().any(|t| t.id == *id));
+                    self.tag_filter
+                        .retain(|id| o.tags.iter().any(|t| t.id == *id));
                     self.overview = Some(o);
                     self.overview_err = None;
                 }
@@ -2268,7 +2893,9 @@ impl ViewerApp {
         }
         if let Some(r) = take_job(&mut self.job_power) {
             match r {
-                Ok((name, PowerAction::Restart)) => self.toast(format!("{name} is restarting: it should be back online in a few minutes")),
+                Ok((name, PowerAction::Restart)) => self.toast(format!(
+                    "{name} is restarting: it should be back online in a few minutes"
+                )),
                 Ok((name, PowerAction::Shutdown)) => self.toast(format!("{name} is shutting down")),
                 Err(e) => self.toast(format!("Not done: {e}")),
             }
@@ -2276,7 +2903,10 @@ impl ViewerApp {
         }
         if let Some(r) = take_job(&mut self.job_wake) {
             match r {
-                Ok((name, via)) => self.toast(format!("Waking {name} via {}: it should come online within a minute", via.join(", "))),
+                Ok((name, via)) => self.toast(format!(
+                    "Waking {name} via {}: it should come online within a minute",
+                    via.join(", ")
+                )),
                 Err(e) => self.toast(format!("Can't wake it: {e}")),
             }
             self.refresh(ctx);
@@ -2345,12 +2975,19 @@ impl ViewerApp {
                     p.textures.retain(|i, _| frames.iter().any(|(j, _)| j == i));
                     p.frames.clear();
                     for (i, f) in frames {
-                        let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [f.width as usize, f.height as usize],
+                            &f.rgba,
+                        );
                         p.frames.insert(i, Arc::new(f));
                         match p.textures.get_mut(&i) {
                             Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                             None => {
-                                let t = ctx.load_texture(format!("preview{i}"), img, egui::TextureOptions::LINEAR);
+                                let t = ctx.load_texture(
+                                    format!("preview{i}"),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                );
                                 p.textures.insert(i, t);
                             }
                         }
@@ -2363,9 +3000,18 @@ impl ViewerApp {
         let wanted = self
             .overview
             .as_ref()
-            .and_then(|o| o.machines.iter().find(|m| Some(&m.machine.id) == self.selected.as_ref()))
+            .and_then(|o| {
+                o.machines
+                    .iter()
+                    .find(|m| Some(&m.machine.id) == self.selected.as_ref())
+            })
             .filter(|m| m.online && (self.signed_in() || self.demo))
-            .filter(|m| !self.sessions.iter().any(|s| s.machine_id.as_ref() == Some(&m.machine.id) && s.shell.is_none()))
+            .filter(|m| {
+                !self
+                    .sessions
+                    .iter()
+                    .any(|s| s.machine_id.as_ref() == Some(&m.machine.id) && s.shell.is_none())
+            })
             .map(|m| (m.machine.id.clone(), m.machine.monitors.clone()));
         let Some((id, monitors)) = wanted else {
             self.remember_preview();
@@ -2373,7 +3019,15 @@ impl ViewerApp {
         };
         if self.preview.as_ref().is_none_or(|p| p.machine_id != id) {
             self.remember_preview();
-            self.preview = Some(PreviewState { machine_id: id.clone(), fetched: None, taken: 0, textures: HashMap::new(), frames: HashMap::new(), error: None, screens: monitors.iter().map(|m| m.index).collect() });
+            self.preview = Some(PreviewState {
+                machine_id: id.clone(),
+                fetched: None,
+                taken: 0,
+                textures: HashMap::new(),
+                frames: HashMap::new(),
+                error: None,
+                screens: monitors.iter().map(|m| m.index).collect(),
+            });
         }
         let p = self.preview.as_ref().unwrap();
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
@@ -2393,7 +3047,11 @@ impl ViewerApp {
             }
         }
         if let Some(t) = p.fetched {
-            ctx.request_repaint_after(PREVIEW_EVERY.saturating_sub(t.elapsed()).max(Duration::from_millis(100)));
+            ctx.request_repaint_after(
+                PREVIEW_EVERY
+                    .saturating_sub(t.elapsed())
+                    .max(Duration::from_millis(100)),
+            );
         }
     }
 
@@ -2403,7 +3061,10 @@ impl ViewerApp {
     /// of the status bar (call inside a right-to-left layout).
     fn account_status(&mut self, ui: &mut egui::Ui) {
         if self.demo {
-            if !self.opts.demo && self.opts.screenshot.is_none() && bar_text(ui, "Leave demo", ACCENT, false, Sense::click()).clicked() {
+            if !self.opts.demo
+                && self.opts.screenshot.is_none()
+                && bar_text(ui, "Leave demo", ACCENT, false, Sense::click()).clicked()
+            {
                 self.demo = false;
                 self.overview = None;
                 self.selected = None;
@@ -2419,23 +3080,56 @@ impl ViewerApp {
             return;
         }
         self.account_menu(ui);
-        let server = self.cfg.server_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
-        let who = self.overview.as_ref().map(|o| o.user_name.clone()).unwrap_or_default();
+        let server = self
+            .cfg
+            .server_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let who = self
+            .overview
+            .as_ref()
+            .map(|o| o.user_name.clone())
+            .unwrap_or_default();
         // Users are not technical people: who they are, nothing about the relay.
         if self.overview.as_ref().is_some_and(|o| o.role != "admin") {
-            let dot = if self.overview_err.is_some() { DANGER } else { OK };
+            let dot = if self.overview_err.is_some() {
+                DANGER
+            } else {
+                OK
+            };
             let resp = status_text(ui, dot, &format!("Signed in as {who}"));
             match &self.overview_err {
-                Some(_) => resp.on_hover_text("Can't reach the Farlink server right now. Check the internet connection."),
+                Some(_) => resp.on_hover_text(
+                    "Can't reach the Farlink server right now. Check the internet connection.",
+                ),
                 None => resp.on_hover_text(format!("Farlink server: {server}")),
             };
             return;
         }
-        let version = self.overview.as_ref().map(|o| format!(" {}", o.server_version)).unwrap_or_default();
-        let text = if who.is_empty() { format!("{server}{version}") } else { format!("{server}{version} · {who}") };
+        let version = self
+            .overview
+            .as_ref()
+            .map(|o| format!(" {}", o.server_version))
+            .unwrap_or_default();
+        let text = if who.is_empty() {
+            format!("{server}{version}")
+        } else {
+            format!("{server}{version} · {who}")
+        };
         // Hover: the relay's version and updates; amber when something needs a look.
-        let (tip, warn) = self.overview.as_ref().map(relay_details).unwrap_or_default();
-        let dot = if self.overview_err.is_some() { DANGER } else if warn { AMBER } else { OK };
+        let (tip, warn) = self
+            .overview
+            .as_ref()
+            .map(relay_details)
+            .unwrap_or_default();
+        let dot = if self.overview_err.is_some() {
+            DANGER
+        } else if warn {
+            AMBER
+        } else {
+            OK
+        };
         let resp = status_text(ui, dot, &text);
         match &self.overview_err {
             Some(e) => resp.on_hover_text(format!("{}: {e}", self.cfg.server_url)),
@@ -2494,10 +3188,15 @@ impl ViewerApp {
         // Only the first piece goes without the "·" in front.
         let mut first = true;
         let mut dot = |t: String| {
-            if std::mem::take(&mut first) { t.trim_start_matches("· ").to_string() } else { t }
+            if std::mem::take(&mut first) {
+                t.trim_start_matches("· ").to_string()
+            } else {
+                t
+            }
         };
         let st = self.updater.status();
-        let label = |ui: &mut egui::Ui, t: String, c: Color32| bar_text(ui, &t, c, false, Sense::hover());
+        let label =
+            |ui: &mut egui::Ui, t: String, c: Color32| bar_text(ui, &t, c, false, Sense::hover());
         let link = |ui: &mut egui::Ui, t: &str| bar_text(ui, t, ACCENT, false, Sense::click());
         if st.checking {
             label(ui, dot("· checking for updates...".into()), MUTED);
@@ -2510,10 +3209,17 @@ impl ViewerApp {
             }
         } else {
             if !st.text.is_empty() {
-                label(ui, dot(format!("· {}", st.text)), if st.error { AMBER } else { MUTED });
+                label(
+                    ui,
+                    dot(format!("· {}", st.text)),
+                    if st.error { AMBER } else { MUTED },
+                );
             }
             let tip = match st.last_check {
-                Some(t) => format!("Last checked {} ago; checks every hour by itself", human_duration(t.elapsed().as_secs())),
+                Some(t) => format!(
+                    "Last checked {} ago; checks every hour by itself",
+                    human_duration(t.elapsed().as_secs())
+                ),
                 None => "Checks every hour by itself".into(),
             };
             if link(ui, "Check for updates").on_hover_text(tip).clicked() {
@@ -2530,11 +3236,20 @@ impl ViewerApp {
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status")
             .exact_size(36.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(14, 4)).stroke(Stroke::new(1.0, LINE)))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(14, 4))
+                    .stroke(Stroke::new(1.0, LINE)),
+            )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     self.update_status(ui);
-                    if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5)) {
+                    if self
+                        .toast
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
+                    {
                         self.toast = None;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2546,7 +3261,6 @@ impl ViewerApp {
                     });
                 });
             });
-
     }
 
     // -------------------------------------------------------------- machine list
@@ -2816,7 +3530,9 @@ impl ViewerApp {
     /// Helper version vs. the published one, with "Update now" for the administrator.
     fn helper_update_row(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, mv: &MachineView) {
         let Some(ov) = &self.overview else { return };
-        let Some(release) = ov.release_version.clone() else { return };
+        let Some(release) = ov.release_version.clone() else {
+            return;
+        };
         let is_admin = ov.role == "admin";
         let m = &mv.machine;
         // Helpers are the administrators' business.
@@ -2854,7 +3570,9 @@ impl ViewerApp {
         }
         let Some(api) = self.api() else { return };
         self.job_update = Some(spawn_job(ctx, move || match machine_id {
-            Some(id) => api.update_machine(&id).map(|v| format!("Updating to {v}; the helper restarts in a moment")),
+            Some(id) => api
+                .update_machine(&id)
+                .map(|v| format!("Updating to {v}; the helper restarts in a moment")),
             None => api.update_all().map(|n| match n {
                 0 => "Every connected helper is up to date".to_string(),
                 1 => "Updating 1 computer".to_string(),
@@ -2867,9 +3585,15 @@ impl ViewerApp {
     /// Asks before restarting / shutting down a computer; only "Restart now"
     /// / "Shut down now" sends the order.
     fn power_dialog(&mut self, ctx: &egui::Context) {
-        let Some(ask) = self.power_ask.as_ref() else { return };
+        let Some(ask) = self.power_ask.as_ref() else {
+            return;
+        };
         let (title, go, effect) = match ask.action {
-            PowerAction::Restart => ("Restart", "Restart now", "It restarts at once and comes back online by itself in a few minutes."),
+            PowerAction::Restart => (
+                "Restart",
+                "Restart now",
+                "It restarts at once and comes back online by itself in a few minutes.",
+            ),
             PowerAction::Shutdown => (
                 "Shut down",
                 "Shut down now",
@@ -2904,26 +3628,42 @@ impl ViewerApp {
             cancel = true;
         }
         if confirm {
-            let Some(ask) = self.power_ask.take() else { return };
+            let Some(ask) = self.power_ask.take() else {
+                return;
+            };
             if self.demo {
-                self.toast(format!("{} would {} now (sample computers stay as they are)", ask.name, ask.action.name().replace("shutdown", "shut down")));
+                self.toast(format!(
+                    "{} would {} now (sample computers stay as they are)",
+                    ask.name,
+                    ask.action.name().replace("shutdown", "shut down")
+                ));
                 return;
             }
             let Some(api) = self.api() else { return };
-            self.job_power = Some(spawn_job(ctx, move || api.power(&ask.machine_id, ask.action).map(|()| (ask.name, ask.action))));
+            self.job_power = Some(spawn_job(ctx, move || {
+                api.power(&ask.machine_id, ask.action)
+                    .map(|()| (ask.name, ask.action))
+            }));
         } else if cancel {
             self.power_ask = None;
         }
     }
 
     fn rename_dialog(&mut self, ctx: &egui::Context) {
-        let Some(r) = self.renaming.as_mut() else { return };
+        let Some(r) = self.renaming.as_mut() else {
+            return;
+        };
         let mut save = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("rename-computer")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.label(RichText::new("Rename computer").size(17.0).strong());
-            ui.label(RichText::new("The new name shows everywhere: web page, every app and temporary links.").color(MUTED));
+            ui.label(
+                RichText::new(
+                    "The new name shows everywhere: web page, every app and temporary links.",
+                )
+                .color(MUTED),
+            );
             ui.add_space(6.0);
             let edit = ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(f32::INFINITY));
             if r.focus {
@@ -2935,11 +3675,26 @@ impl ViewerApp {
                 save = true;
             }
             if !valid {
-                ui.label(RichText::new("Use 1 to 80 characters.").color(DANGER).size(12.0));
+                ui.label(
+                    RichText::new("Use 1 to 80 characters.")
+                        .color(DANGER)
+                        .size(12.0),
+                );
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new(RichText::new("Save").strong().color(Color32::from_rgb(6, 32, 25))).fill(ACCENT)).clicked() {
+                if ui
+                    .add_enabled(
+                        valid,
+                        egui::Button::new(
+                            RichText::new("Save")
+                                .strong()
+                                .color(Color32::from_rgb(6, 32, 25)),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
                     save = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -2951,13 +3706,23 @@ impl ViewerApp {
             cancel = true;
         }
         if save {
-            let Some(r) = self.renaming.take() else { return };
+            let Some(r) = self.renaming.take() else {
+                return;
+            };
             let name = r.text.trim().to_string();
             // Show the new name right away; the server confirms on the next refresh.
-            if let Some(m) = self.overview.as_mut().and_then(|o| o.machines.iter_mut().find(|m| m.machine.id == r.machine_id)) {
+            if let Some(m) = self
+                .overview
+                .as_mut()
+                .and_then(|o| o.machines.iter_mut().find(|m| m.machine.id == r.machine_id))
+            {
                 m.machine.name = name.clone();
             }
-            for s in self.sessions.iter_mut().filter(|s| s.machine_id.as_deref() == Some(r.machine_id.as_str())) {
+            for s in self
+                .sessions
+                .iter_mut()
+                .filter(|s| s.machine_id.as_deref() == Some(r.machine_id.as_str()))
+            {
                 s.name = name.clone();
             }
             if !self.demo
@@ -2974,9 +3739,17 @@ impl ViewerApp {
     /// The "Tags" dialog: the tags with Edit / Delete, and a form that
     /// makes a new one or changes the one being edited (name + colour).
     fn tags_window(&mut self, ctx: &egui::Context) {
-        let Some(e) = self.tags_edit.as_mut() else { return };
-        let Some(ov) = self.overview.as_ref() else { return };
-        let machine_name = e.for_machine.as_ref().and_then(|id| ov.machines.iter().find(|m| m.machine.id == *id)).map(|m| m.machine.name.clone());
+        let Some(e) = self.tags_edit.as_mut() else {
+            return;
+        };
+        let Some(ov) = self.overview.as_ref() else {
+            return;
+        };
+        let machine_name = e
+            .for_machine
+            .as_ref()
+            .and_then(|id| ov.machines.iter().find(|m| m.machine.id == *id))
+            .map(|m| m.machine.name.clone());
         let mut op: Option<TagOp> = None;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("farlink-tags")).show(ctx, |ui| {
@@ -3095,25 +3868,35 @@ impl ViewerApp {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20))).show(ui, |ui| {
-            if !self.signed_in() && !self.demo {
-                self.login_card(ui);
-                return;
-            }
-            let machine = self
-                .overview
-                .as_ref()
-                .and_then(|o| o.machines.iter().find(|m| Some(&m.machine.id) == self.selected.as_ref()).cloned());
-            let Some(m) = machine else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Choose a computer on the left").color(MUTED).size(16.0));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+            .show(ui, |ui| {
+                if !self.signed_in() && !self.demo {
+                    self.login_card(ui);
+                    return;
+                }
+                let machine = self.overview.as_ref().and_then(|o| {
+                    o.machines
+                        .iter()
+                        .find(|m| Some(&m.machine.id) == self.selected.as_ref())
+                        .cloned()
                 });
-                return;
-            };
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                self.machine_details(&ctx, ui, &m);
+                let Some(m) = machine else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("Choose a computer on the left")
+                                .color(MUTED)
+                                .size(16.0),
+                        );
+                    });
+                    return;
+                };
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.machine_details(&ctx, ui, &m);
+                    });
             });
-        });
     }
 
     fn login_card(&mut self, ui: &mut egui::Ui) {
@@ -3215,15 +3998,32 @@ impl ViewerApp {
                     String::new()
                 } else {
                     let now = self.overview.as_ref().map_or(now_secs(), |o| o.now);
-                    let what = if mv.asleep { "went to sleep" } else { "last seen" };
-                    format!(" · {what} {} ago", human_duration(now.saturating_sub(m.last_seen)))
+                    let what = if mv.asleep {
+                        "went to sleep"
+                    } else {
+                        "last seen"
+                    };
+                    format!(
+                        " · {what} {} ago",
+                        human_duration(now.saturating_sub(m.last_seen))
+                    )
                 };
                 // Users see no hostname or helper version (the relay leaves them out).
                 let helper = (!m.version.is_empty()).then(|| format!("helper {}", m.version));
-                let parts: Vec<&str> = [m.hostname.as_str(), m.os.as_str()].into_iter().chain(helper.as_deref()).filter(|p| !p.is_empty()).collect();
+                let parts: Vec<&str> = [m.hostname.as_str(), m.os.as_str()]
+                    .into_iter()
+                    .chain(helper.as_deref())
+                    .filter(|p| !p.is_empty())
+                    .collect();
                 ui.label(RichText::new(format!("{}{seen}", parts.join(" · "))).color(MUTED));
                 if !mv.user_names.is_empty() {
-                    ui.label(RichText::new(format!("Also for {}: they can reach it as well", mv.user_names.join(", "))).color(AMBER));
+                    ui.label(
+                        RichText::new(format!(
+                            "Also for {}: they can reach it as well",
+                            mv.user_names.join(", ")
+                        ))
+                        .color(AMBER),
+                    );
                 }
                 self.helper_update_row(ctx, ui, mv);
             });
@@ -3357,14 +4157,24 @@ impl ViewerApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("For");
-                ui.add(egui::TextEdit::singleline(&mut self.grant.label).hint_text("e.g. Support for Ana").desired_width(200.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.grant.label)
+                        .hint_text("e.g. Support for Ana")
+                        .desired_width(200.0),
+                );
                 ui.label("Allowed to");
                 ui.radio_value(&mut self.grant.view_only, true, "only watch");
                 ui.radio_value(&mut self.grant.view_only, false, "watch and control");
             });
             ui.horizontal(|ui| {
                 ui.label("Works for");
-                for (mins, label) in [(30, "30 min"), (120, "2 hours"), (480, "8 hours"), (1440, "1 day"), (10080, "1 week")] {
+                for (mins, label) in [
+                    (30, "30 min"),
+                    (120, "2 hours"),
+                    (480, "8 hours"),
+                    (1440, "1 day"),
+                    (10080, "1 week"),
+                ] {
                     let sel = self.grant.minutes == mins;
                     if ui.add(egui::Button::new(label).selected(sel)).clicked() {
                         self.grant.minutes = mins;
@@ -3372,12 +4182,24 @@ impl ViewerApp {
                 }
                 ui.add_space(10.0);
                 let busy = self.job_grant.is_some();
-                if primary_button(ui, if busy { "Creating..." } else { "Create link" }).clicked() && !busy {
+                if primary_button(ui, if busy { "Creating..." } else { "Create link" }).clicked()
+                    && !busy
+                {
                     if self.demo {
-                        self.grant.result = Some(format!("https://remote.example.com/g/{}", crate::util::random_token(10)));
+                        self.grant.result = Some(format!(
+                            "https://remote.example.com/g/{}",
+                            crate::util::random_token(10)
+                        ));
                     } else if let Some(api) = self.api() {
-                        let (id, mins, vo, label) = (m.id.clone(), self.grant.minutes, self.grant.view_only, self.grant.label.clone());
-                        self.job_grant = Some(spawn_job(ctx, move || api.create_grant(&id, mins, vo, &label)));
+                        let (id, mins, vo, label) = (
+                            m.id.clone(),
+                            self.grant.minutes,
+                            self.grant.view_only,
+                            self.grant.label.clone(),
+                        );
+                        self.job_grant = Some(spawn_job(ctx, move || {
+                            api.create_grant(&id, mins, vo, &label)
+                        }));
                     }
                 }
             });
@@ -3393,7 +4215,13 @@ impl ViewerApp {
             let active: Vec<_> = self
                 .overview
                 .as_ref()
-                .map(|o| o.grants.iter().filter(|g| g.grant.machine_id == m.id && g.status == "active").cloned().collect())
+                .map(|o| {
+                    o.grants
+                        .iter()
+                        .filter(|g| g.grant.machine_id == m.id && g.status == "active")
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default();
             if !active.is_empty() {
                 ui.add_space(6.0);
@@ -3402,12 +4230,24 @@ impl ViewerApp {
                 for g in active {
                     ui.horizontal(|ui| {
                         badge(ui, g.grant.view_only);
-                        ui.label(if g.grant.label.is_empty() { "-" } else { &g.grant.label });
-                        ui.label(RichText::new(format!("ends in {}", human_duration(g.grant.expires.saturating_sub(now)))).color(MUTED));
+                        ui.label(if g.grant.label.is_empty() {
+                            "-"
+                        } else {
+                            &g.grant.label
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "ends in {}",
+                                human_duration(g.grant.expires.saturating_sub(now))
+                            ))
+                            .color(MUTED),
+                        );
                         if ui.button("Copy").clicked() {
                             ctx.copy_text(g.url.clone());
                         }
-                        if ui.add(egui::Button::new(RichText::new("Withdraw").color(DANGER))).clicked()
+                        if ui
+                            .add(egui::Button::new(RichText::new("Withdraw").color(DANGER)))
+                            .clicked()
                             && let Some(api) = self.api()
                         {
                             let t = g.grant.token.clone();
@@ -3423,8 +4263,13 @@ impl ViewerApp {
     /// the list's right-click menu), saved on the relay: the web admin shows
     /// and edits the same text. While nothing is typed the text follows the relay.
     fn notes_window(&mut self, ctx: &egui::Context) {
-        let Some(e) = self.notes_edit.as_mut() else { return };
-        let current = self.overview.as_ref().and_then(|o| o.machines.iter().find(|m| m.machine.id == e.machine_id));
+        let Some(e) = self.notes_edit.as_mut() else {
+            return;
+        };
+        let current = self
+            .overview
+            .as_ref()
+            .and_then(|o| o.machines.iter().find(|m| m.machine.id == e.machine_id));
         let Some(current) = current else {
             self.notes_edit = None; // the computer was removed
             return;
@@ -3445,37 +4290,61 @@ impl ViewerApp {
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 close = true;
             }
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(16))).show(ui, |ui| {
-                ui.label(RichText::new(format!("Notes about {}", e.name)).size(17.0).strong());
-                ui.label(RichText::new("Only administrators see them. The web admin shows the same notes.").color(MUTED));
-                ui.add_space(8.0);
-                let dirty = e.text != e.saved;
-                egui::Panel::bottom("notes-buttons").frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8))).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let b = egui::Button::new(RichText::new("Save").strong().color(Color32::from_rgb(6, 32, 25))).fill(ACCENT);
-                        if ui.add_enabled(dirty && !saving, b).clicked() {
-                            save = true;
-                        }
-                        if ui.button(if dirty { "Cancel" } else { "Close" }).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_sized(
-                        ui.available_size(),
-                        egui::TextEdit::multiline(&mut e.text)
-                            .hint_text("Where it is, who uses it, anything to remember...")
-                            .char_limit(crate::grants::MAX_NOTES),
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(16)))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Notes about {}", e.name))
+                            .size(17.0)
+                            .strong(),
                     );
+                    ui.label(
+                        RichText::new(
+                            "Only administrators see them. The web admin shows the same notes.",
+                        )
+                        .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    let dirty = e.text != e.saved;
+                    egui::Panel::bottom("notes-buttons")
+                        .frame(egui::Frame::new().inner_margin(Margin::symmetric(0, 8)))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let b = egui::Button::new(
+                                    RichText::new("Save")
+                                        .strong()
+                                        .color(Color32::from_rgb(6, 32, 25)),
+                                )
+                                .fill(ACCENT);
+                                if ui.add_enabled(dirty && !saving, b).clicked() {
+                                    save = true;
+                                }
+                                if ui.button(if dirty { "Cancel" } else { "Close" }).clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                ui.available_size(),
+                                egui::TextEdit::multiline(&mut e.text)
+                                    .hint_text("Where it is, who uses it, anything to remember...")
+                                    .char_limit(crate::grants::MAX_NOTES),
+                            );
+                        });
                 });
-            });
         });
         if save {
             let id = e.machine_id.clone();
             let text = e.text.trim_end().to_string();
             self.notes_edit = None;
-            if let Some(mv) = self.overview.as_mut().and_then(|o| o.machines.iter_mut().find(|x| x.machine.id == id)) {
+            if let Some(mv) = self
+                .overview
+                .as_mut()
+                .and_then(|o| o.machines.iter_mut().find(|x| x.machine.id == id))
+            {
                 mv.machine.notes = text.clone();
             }
             if !self.demo
@@ -3491,23 +4360,46 @@ impl ViewerApp {
     /// Returns true when the picture was double-clicked to connect (online, no open connection).
     fn screens_card(&mut self, ui: &mut egui::Ui, m: &MachineSummary, online: bool) -> bool {
         let mut connect = false;
-        let session_idx = self.sessions.iter().position(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none());
+        let session_idx = self
+            .sessions
+            .iter()
+            .position(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none());
         let monitors = session_idx
-            .map(|i| self.sessions[i].handle.shared.lock().unwrap().monitors.clone())
+            .map(|i| {
+                self.sessions[i]
+                    .handle
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .monitors
+                    .clone()
+            })
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| m.monitors.clone());
         card(ui, f32::INFINITY, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Screens").size(16.0).strong());
-                if let Some(e) = self.preview.as_ref().filter(|p| p.machine_id == m.id).and_then(|p| p.error.as_ref()) {
+                if let Some(e) = self
+                    .preview
+                    .as_ref()
+                    .filter(|p| p.machine_id == m.id)
+                    .and_then(|p| p.error.as_ref())
+                {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("Preview: {e}")).color(AMBER).size(12.5));
+                        ui.label(
+                            RichText::new(format!("Preview: {e}"))
+                                .color(AMBER)
+                                .size(12.5),
+                        );
                     });
                 }
             });
             ui.add_space(6.0);
             if monitors.is_empty() {
-                ui.label(RichText::new("The screen layout appears after the first connection.").color(MUTED));
+                ui.label(
+                    RichText::new("The screen layout appears after the first connection.")
+                        .color(MUTED),
+                );
                 return;
             }
             // Arrangement diagram with live pictures when connected.
@@ -3515,9 +4407,13 @@ impl ViewerApp {
             let avail_w = ui.available_width().min(760.0);
             let scale = (avail_w / vw as f32).min(260.0 / vh as f32);
             let can_connect = online && session_idx.is_none();
-            let preview_failed = self.preview.as_ref().is_some_and(|p| p.machine_id == m.id && p.error.is_some());
+            let preview_failed = self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.machine_id == m.id && p.error.is_some());
             let loading = online && (session_idx.is_some() || !preview_failed);
-            let (area, _) = ui.allocate_exact_size(Vec2::new(avail_w, vh as f32 * scale + 8.0), Sense::hover());
+            let (area, _) =
+                ui.allocate_exact_size(Vec2::new(avail_w, vh as f32 * scale + 8.0), Sense::hover());
             let key = m.id.clone();
             let mut forget: Option<String> = None;
             // "Take screenshot": the picture of an open connection, or the
@@ -3527,27 +4423,43 @@ impl ViewerApp {
             let off = Vec2::new((avail_w - vw as f32 * scale) / 2.0, 4.0);
             for mon in &monitors {
                 let r = Rect::from_min_size(
-                    area.min + off + Vec2::new((mon.x - vx) as f32 * scale, (mon.y - vy) as f32 * scale),
+                    area.min
+                        + off
+                        + Vec2::new((mon.x - vx) as f32 * scale, (mon.y - vy) as f32 * scale),
                     Vec2::new(mon.width as f32 * scale, mon.height as f32 * scale),
                 )
                 .shrink(3.0);
                 painter.rect_filled(r, CornerRadius::same(4), PANEL2);
-                let tex = session_idx.and_then(|i| self.sessions[i].textures.get(&mon.index).map(|t| t.0.id())).or_else(|| {
-                    let p = self.preview.as_ref().filter(|p| p.machine_id == m.id)?;
-                    p.textures.get(&mon.index).map(|t| t.id())
-                });
+                let tex = session_idx
+                    .and_then(|i| self.sessions[i].textures.get(&mon.index).map(|t| t.0.id()))
+                    .or_else(|| {
+                        let p = self.preview.as_ref().filter(|p| p.machine_id == m.id)?;
+                        p.textures.get(&mon.index).map(|t| t.id())
+                    });
                 let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                 if let Some(tex) = tex {
                     painter.image(tex, r.shrink(2.0), uv, Color32::WHITE);
                 } else {
                     let inner = r.shrink(2.0);
-                    painter.rect_filled(inner, CornerRadius::same(3), Color32::from_rgb(20, 30, 42));
+                    painter.rect_filled(
+                        inner,
+                        CornerRadius::same(3),
+                        Color32::from_rgb(20, 30, 42),
+                    );
                     // The picture from last time, faded, until a new one comes.
-                    if let Some(old) = self.preview_memory.get(&m.id).and_then(|t| t.get(&mon.index)) {
+                    if let Some(old) = self
+                        .preview_memory
+                        .get(&m.id)
+                        .and_then(|t| t.get(&mon.index))
+                    {
                         painter.image(old.id(), inner, uv, Color32::from_gray(85));
                     }
                     if loading {
-                        loading_animation(&painter.with_clip_rect(inner), inner, ui.input(|i| i.time) as f32);
+                        loading_animation(
+                            &painter.with_clip_rect(inner),
+                            inner,
+                            ui.input(|i| i.time) as f32,
+                        );
                         ui.ctx().request_repaint();
                     }
                 }
@@ -3555,60 +4467,90 @@ impl ViewerApp {
                 painter.rect_stroke(r, CornerRadius::same(4), border, StrokeKind::Inside);
                 // Users get no sizes: just which screen it is.
                 let simple = self.overview.as_ref().is_some_and(|o| o.role != "admin");
-                let name = if simple { format!("Screen {}", mon.index + 1) } else { mon.label() };
+                let name = if simple {
+                    format!("Screen {}", mon.index + 1)
+                } else {
+                    mon.label()
+                };
                 let label = format!("{name}{}", if mon.primary { " · main" } else { "" });
                 let galley = painter.layout_no_wrap(label, FontId::proportional(12.5), TEXT);
                 let lp = r.left_bottom() + Vec2::new(8.0, -8.0 - galley.size().y);
                 painter.rect_filled(
-                    Rect::from_min_size(lp - Vec2::new(5.0, 2.0), galley.size() + Vec2::new(10.0, 4.0)),
+                    Rect::from_min_size(
+                        lp - Vec2::new(5.0, 2.0),
+                        galley.size() + Vec2::new(10.0, 4.0),
+                    ),
                     CornerRadius::same(4),
                     Color32::from_black_alpha(180),
                 );
                 painter.galley(lp, galley, TEXT);
                 // Double-click: connect with control. Right-click: where its window opens.
-                let resp = ui.interact(r, ui.scope_id().with(("screen-preview", mon.index)), Sense::click());
+                let resp = ui.interact(
+                    r,
+                    ui.scope_id().with(("screen-preview", mon.index)),
+                    Sense::click(),
+                );
                 if can_connect && resp.double_clicked() {
                     connect = true;
                 }
-                let resp = if can_connect { resp.on_hover_text("Double-click to control this computer") } else { resp };
+                let resp = if can_connect {
+                    resp.on_hover_text("Double-click to control this computer")
+                } else {
+                    resp
+                };
                 let fp = monitor_fingerprint(mon);
                 let place = self.layouts.get(&key, &fp);
                 // Full size from an open connection, else asked from the computer.
                 let picture = || -> Option<Result<Arc<Frame>, MonitorInfo>> {
                     if let Some(i) = session_idx {
                         let shared = self.sessions[i].handle.shared.lock().unwrap();
-                        return shared.canvases.get(&mon.index).and_then(|c| c.frame.clone()).map(|f| Ok(Arc::new(f)));
+                        return shared
+                            .canvases
+                            .get(&mon.index)
+                            .and_then(|c| c.frame.clone())
+                            .map(|f| Ok(Arc::new(f)));
                     }
                     Some(Err(mon.clone()))
                 };
-                let can_shoot = tex.is_some() && (session_idx.is_some() || online) && self.job_save_shot.is_none();
+                let can_shoot = tex.is_some()
+                    && (session_idx.is_some() || online)
+                    && self.job_save_shot.is_none();
                 // People get no screenshot or window-place menu.
                 if !simple {
-                resp.context_menu(|ui| {
-                    if ui.add_enabled(can_shoot, egui::Button::new("Take screenshot")).clicked() {
-                        if let Some(f) = picture() {
-                            shoot = Some((f, mon.label()));
+                    resp.context_menu(|ui| {
+                        if ui
+                            .add_enabled(can_shoot, egui::Button::new("Take screenshot"))
+                            .clicked()
+                        {
+                            if let Some(f) = picture() {
+                                shoot = Some((f, mon.label()));
+                            }
+                            ui.close();
                         }
-                        ui.close();
-                    }
-                    ui.separator();
-                    let text = match place {
-                        Some(p) => format!(
-                            "Window remembered at {:.0}, {:.0} · {:.0}×{:.0}{}",
-                            p.x,
-                            p.y,
-                            p.w,
-                            p.h,
-                            if p.fullscreen { " · full screen" } else { "" }
-                        ),
-                        None => "Window not placed yet: opens side by side".to_string(),
-                    };
-                    ui.label(RichText::new(text).color(MUTED).size(12.0));
-                    if ui.add_enabled(place.is_some(), egui::Button::new("Forget window position")).clicked() {
-                        forget = Some(fp.clone());
-                        ui.close();
-                    }
-                });
+                        ui.separator();
+                        let text = match place {
+                            Some(p) => format!(
+                                "Window remembered at {:.0}, {:.0} · {:.0}×{:.0}{}",
+                                p.x,
+                                p.y,
+                                p.w,
+                                p.h,
+                                if p.fullscreen { " · full screen" } else { "" }
+                            ),
+                            None => "Window not placed yet: opens side by side".to_string(),
+                        };
+                        ui.label(RichText::new(text).color(MUTED).size(12.0));
+                        if ui
+                            .add_enabled(
+                                place.is_some(),
+                                egui::Button::new("Forget window position"),
+                            )
+                            .clicked()
+                        {
+                            forget = Some(fp.clone());
+                            ui.close();
+                        }
+                    });
                 }
             }
             if let Some((picture, screen)) = shoot {
@@ -3620,7 +4562,11 @@ impl ViewerApp {
                 self.job_save_shot = Some(spawn_job(ui.ctx(), move || {
                     let frame = match picture {
                         Ok(f) => f,
-                        Err(mon) if demo => Arc::new(crate::desktop::TestPattern::render(&mon, (now_secs() / 5) as u32, None)),
+                        Err(mon) if demo => Arc::new(crate::desktop::TestPattern::render(
+                            &mon,
+                            (now_secs() / 5) as u32,
+                            None,
+                        )),
                         Err(mon) => {
                             let api = api.ok_or_else(|| anyhow::anyhow!("not signed in"))?;
                             Arc::new(api.screenshot(&id, mon.index)?)
@@ -3640,7 +4586,9 @@ impl ViewerApp {
     // -------------------------------------------------------------- monitor windows
 
     fn monitor_windows(&mut self, ctx: &egui::Context) {
-        let local = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+        let local = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1920.0, 1080.0));
         let mut dirty = false;
         let mut to_close = Vec::new();
         let mut new_scale = None;
@@ -3682,7 +4630,11 @@ impl ViewerApp {
             // in to an X11 desktop): nothing to open; say why and close it.
             if monitors.is_empty() && !s.files_only && s.shell.is_none() {
                 let why = s.handle.shared.lock().unwrap().notice.clone();
-                no_screen.push(format!("{}: {}", s.name, why.unwrap_or_else(|| "no screen to show".into())));
+                no_screen.push(format!(
+                    "{}: {}",
+                    s.name,
+                    why.unwrap_or_else(|| "no screen to show".into())
+                ));
                 to_close.push(s.id);
                 continue;
             }
@@ -3692,7 +4644,8 @@ impl ViewerApp {
                 mute_changed = true;
             }
             // Screen connections play the computer's sound unless it is muted.
-            s.handle.set_sound(!s.files_only && s.shell.is_none() && !self.cfg.muted.contains(&key));
+            s.handle
+                .set_sound(!s.files_only && s.shell.is_none() && !self.cfg.muted.contains(&key));
             for mon in &monitors {
                 if s.files_only {
                     continue;
@@ -3703,10 +4656,21 @@ impl ViewerApp {
                     .entry(mon.index)
                     .or_insert_with(|| {
                         let mut place = self.layouts.get(&key, &fp).unwrap_or_else(|| {
-                            default_place(mon.index as usize, monitors.len(), mon.width, mon.height, (local.x, local.y))
+                            default_place(
+                                mon.index as usize,
+                                monitors.len(),
+                                mon.width,
+                                mon.height,
+                                (local.x, local.y),
+                            )
                         });
                         if s.scale == ScaleMode::Original {
-                            let size = original_window_size(mon, ctx.pixels_per_point(), Some(local), !s.controls_hidden);
+                            let size = original_window_size(
+                                mon,
+                                ctx.pixels_per_point(),
+                                Some(local),
+                                !s.controls_hidden,
+                            );
                             (place.w, place.h) = (size.x, size.y);
                         }
                         // Full screen and maximised at once can't be left on GNOME:
@@ -3716,7 +4680,13 @@ impl ViewerApp {
                             s.max_before_fullscreen.insert(mon.index);
                         }
                         ViewportBuilder::default()
-                            .with_title(format!("{} - Screen {} ({}x{})", s.name, mon.index + 1, mon.width, mon.height))
+                            .with_title(format!(
+                                "{} - Screen {} ({}x{})",
+                                s.name,
+                                mon.index + 1,
+                                mon.width,
+                                mon.height
+                            ))
                             .with_position([place.x, place.y])
                             .with_inner_size([place.w, place.h])
                             .with_min_inner_size([320.0, 200.0])
@@ -3734,7 +4704,9 @@ impl ViewerApp {
                     }
                 }
                 let layouts = &mut self.layouts;
-                let result = ctx.show_viewport_immediate(vid, builder, |ui, _class| monitor_window(ui, s, mon, &key, &fp, layouts));
+                let result = ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+                    monitor_window(ui, s, mon, &key, &fp, layouts)
+                });
                 match result {
                     MonitorResult::Moved => dirty = true,
                     MonitorResult::Disconnect => to_close.push(s.id),
@@ -3744,14 +4716,22 @@ impl ViewerApp {
             if std::mem::take(&mut s.raise)
                 && let Some(first) = monitors.first().filter(|_| !s.files_only)
             {
-                ctx.send_viewport_cmd_to(ViewportId::from_hash_of(("farlink-monitor", s.id, first.index)), ViewportCommand::Focus);
+                ctx.send_viewport_cmd_to(
+                    ViewportId::from_hash_of(("farlink-monitor", s.id, first.index)),
+                    ViewportCommand::Focus,
+                );
             }
             // Tell the helper which screens are actually visible here; it stops
             // capturing closed or minimised ones.
-            let visible: Vec<u8> =
-                monitors.iter().map(|m| m.index).filter(|i| !s.files_only && !s.minimized.contains(i)).collect();
+            let visible: Vec<u8> = monitors
+                .iter()
+                .map(|m| m.index)
+                .filter(|i| !s.files_only && !s.minimized.contains(i))
+                .collect();
             if s.last_watch.as_ref() != Some(&visible) {
-                s.handle.send(SessionMsg::Watch { monitors: visible.clone() });
+                s.handle.send(SessionMsg::Watch {
+                    monitors: visible.clone(),
+                });
                 s.last_watch = Some(visible);
             }
             if s.files.is_some() {
@@ -3768,7 +4748,9 @@ impl ViewerApp {
                     files_moved = true;
                 }
                 if remote_changed && let Some(key) = &s.key {
-                    self.cfg.files_remote.insert(key.clone(), s.files_remote.clone());
+                    self.cfg
+                        .files_remote
+                        .insert(key.clone(), s.files_remote.clone());
                     files_moved = true;
                 }
                 if closed {
@@ -3780,8 +4762,15 @@ impl ViewerApp {
             }
             if s.shell.is_some() {
                 let vid = ViewportId::from_hash_of(("farlink-shell", s.id));
-                let title = format!("{} - {}", s.name, s.shell.as_ref().map(ShellView::title).unwrap_or_default());
-                let builder = ViewportBuilder::default().with_title(title).with_inner_size([960.0, 600.0]).with_min_inner_size([480.0, 260.0]);
+                let title = format!(
+                    "{} - {}",
+                    s.name,
+                    s.shell.as_ref().map(ShellView::title).unwrap_or_default()
+                );
+                let builder = ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([960.0, 600.0])
+                    .with_min_inner_size([480.0, 260.0]);
                 if ctx.show_viewport_immediate(vid, builder, |ui, _| shell_window(ui, s)) {
                     s.shell = None;
                 }
@@ -3846,7 +4835,9 @@ impl ViewerApp {
     }
 
     fn screenshot_step(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.opts.screenshot.clone() else { return };
+        let Some(path) = self.opts.screenshot.clone() else {
+            return;
+        };
         self.frames += 1;
         ctx.request_repaint();
         if self.frames >= 120 && !self.shot_requested {
@@ -3861,7 +4852,13 @@ impl ViewerApp {
                     if let Some(dir) = path.parent() {
                         let _ = std::fs::create_dir_all(dir);
                     }
-                    if let Err(e) = image::save_buffer(&path, &bytes, w as u32, h as u32, image::ExtendedColorType::Rgba8) {
+                    if let Err(e) = image::save_buffer(
+                        &path,
+                        &bytes,
+                        w as u32,
+                        h as u32,
+                        image::ExtendedColorType::Rgba8,
+                    ) {
                         eprintln!("screenshot failed: {e}");
                     }
                     done.store(true, Ordering::SeqCst);
@@ -3922,8 +4919,13 @@ impl Updater {
                         if st.wanted || due {
                             break;
                         }
-                        let wait = st.last_check.map_or(UPDATE_EVERY, |t| UPDATE_EVERY.saturating_sub(t.elapsed()));
-                        st = cv.wait_timeout(st, wait.max(Duration::from_secs(1))).unwrap().0;
+                        let wait = st
+                            .last_check
+                            .map_or(UPDATE_EVERY, |t| UPDATE_EVERY.saturating_sub(t.elapsed()));
+                        st = cv
+                            .wait_timeout(st, wait.max(Duration::from_secs(1)))
+                            .unwrap()
+                            .0;
                     }
                     st.wanted = false;
                     st.checking = true;
@@ -3999,7 +5001,8 @@ fn check_and_install(server: &str, already: Option<&str>) -> anyhow::Result<Opti
     if crate::update::can_replace(&exe) {
         crate::update::replace_exe_tested(&exe, &bytes, &info.version)?;
     } else {
-        let copy = crate::update::user_copy().ok_or_else(|| anyhow::anyhow!("no folder for the update"))?;
+        let copy = crate::update::user_copy()
+            .ok_or_else(|| anyhow::anyhow!("no folder for the update"))?;
         crate::update::install_copy(&copy, &bytes, &info.version)?;
         log::info!("farlink {} put in {}", info.version, copy.display());
     }
@@ -4105,8 +5108,16 @@ fn quit_app(ctx: &egui::Context) {
 /// The controls of `key`'s screen windows were hidden or shown: the same in
 /// every open connection to that computer (others keep their own), and
 /// remembered for it. Returns whether the settings changed.
-fn apply_hidden_controls(sessions: &mut [OpenSession], cfg: &mut ViewerConfig, key: &str, hidden: bool) -> bool {
-    for s in sessions.iter_mut().filter(|s| s.key.as_deref() == Some(key)) {
+fn apply_hidden_controls(
+    sessions: &mut [OpenSession],
+    cfg: &mut ViewerConfig,
+    key: &str,
+    hidden: bool,
+) -> bool {
+    for s in sessions
+        .iter_mut()
+        .filter(|s| s.key.as_deref() == Some(key))
+    {
         s.controls_hidden = hidden;
     }
     cfg.set_controls_hidden(key, hidden)
@@ -4120,7 +5131,14 @@ enum MonitorResult {
 }
 
 /// Contents of one remote-monitor window.
-fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key: &str, fp: &str, layouts: &mut LayoutStore) -> MonitorResult {
+fn monitor_window(
+    ui: &mut egui::Ui,
+    s: &mut OpenSession,
+    mon: &MonitorInfo,
+    key: &str,
+    fp: &str,
+    layouts: &mut LayoutStore,
+) -> MonitorResult {
     let ctx = ui.ctx().clone();
     let mut result = MonitorResult::Nothing;
     let info = ctx.input(|i| i.viewport().clone());
@@ -4132,7 +5150,12 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
         && !info.fullscreen.unwrap_or(false)
         && !info.maximized.unwrap_or(false)
     {
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(original_window_size(mon, ppp, info.monitor_size, bar)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(original_window_size(
+            mon,
+            ppp,
+            info.monitor_size,
+            bar,
+        )));
     }
     if let (Some(outer), Some(inner)) = (info.outer_rect, info.inner_rect) {
         let fullscreen = info.fullscreen.unwrap_or(false);
@@ -4141,10 +5164,25 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
             // Keep the normal size/position while full screen or maximised
             // (and that it goes back to maximised after full screen).
             Some(old) if fullscreen || maximized => {
-                let maximized = if fullscreen { s.max_before_fullscreen.contains(&mon.index) } else { maximized };
-                WindowPlace { fullscreen, maximized, ..old }
+                let maximized = if fullscreen {
+                    s.max_before_fullscreen.contains(&mon.index)
+                } else {
+                    maximized
+                };
+                WindowPlace {
+                    fullscreen,
+                    maximized,
+                    ..old
+                }
             }
-            _ => WindowPlace { x: outer.min.x, y: outer.min.y, w: inner.width(), h: inner.height(), fullscreen, maximized },
+            _ => WindowPlace {
+                x: outer.min.x,
+                y: outer.min.y,
+                w: inner.width(),
+                h: inner.height(),
+                fullscreen,
+                maximized,
+            },
         };
         if layouts.set(key, fp, place) {
             result = MonitorResult::Moved;
@@ -4161,7 +5199,16 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
     }
     let (view_only, locked, stats) = {
         let sh = s.handle.shared.lock().unwrap();
-        (sh.view_only, sh.view_locked, LinkStats { fps: sh.fps, kbps: sh.kbps, latency: sh.latency, route: sh.route.clone() })
+        (
+            sh.view_only,
+            sh.view_locked,
+            LinkStats {
+                fps: sh.fps,
+                kbps: sh.kbps,
+                latency: sh.latency,
+                route: sh.route.clone(),
+            },
+        )
     };
     let picture_id = egui::Id::unique(("farlink-screen-picture", mon.index));
     if !view_only {
@@ -4171,11 +5218,17 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
     let overlay = if s.controls_hidden {
         let r = s.reveal.entry(mon.index).or_default();
         let now = Instant::now();
-        r.step(ctx.pointer_hover_pos().map(|p| p.y - screen.min.y), screen.height(), egui::Popup::is_any_open(&ctx), now);
+        r.step(
+            ctx.pointer_hover_pos().map(|p| p.y - screen.min.y),
+            screen.height(),
+            egui::Popup::is_any_open(&ctx),
+            now,
+        );
         if let Some(wait) = r.wait(now) {
             ctx.request_repaint_after(wait);
         }
-        r.shown.then(|| Rect::from_min_size(screen.min, Vec2::new(screen.width(), BAR_HEIGHT)))
+        r.shown
+            .then(|| Rect::from_min_size(screen.min, Vec2::new(screen.width(), BAR_HEIGHT)))
     } else {
         s.reveal.remove(&mon.index);
         None
@@ -4183,59 +5236,114 @@ fn monitor_window(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, key
     if !s.controls_hidden {
         egui::Panel::top("bar")
             .exact_size(BAR_HEIGHT)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(10, 5)))
-            .show(ui, |ui| monitor_bar(ui, s, mon, view_only, locked, &stats, &mut result));
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(10, 5)),
+            )
+            .show(ui, |ui| {
+                monitor_bar(ui, s, mon, view_only, locked, &stats, &mut result)
+            });
     } else if let Some(bar) = overlay {
-        egui::Area::new(egui::Id::unique(("farlink-bar", mon.index))).order(egui::Order::Foreground).fixed_pos(bar.min).show(&ctx, |ui| {
-            egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
-                let size = Vec2::new(bar.width() - 20.0, BAR_HEIGHT - 10.0);
-                ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-                    ui.set_min_size(size);
-                    monitor_bar(ui, s, mon, view_only, locked, &stats, &mut result);
-                });
-            });
-        });
-    }
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
-        let avail = ui.available_rect_before_wrap();
-        let Some((tex, _)) = s.textures.get(&mon.index) else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Waiting for the picture...").color(MUTED));
-            });
-            return;
-        };
-        let (tex, size) = (tex.id(), tex.size_vec2());
-        let sense = if view_only { Sense::hover() } else { Sense::click_and_drag() };
-        // One remote pixel = one physical pixel here.
-        let original = Vec2::new(mon.width.max(1) as f32, mon.height.max(1) as f32) / ppp;
-        match s.scale {
-            ScaleMode::Fit => {
-                let rect = fit_rect(avail, size.x, size.y);
-                let resp = picture_area(ui, avail, picture_id, sense);
-                screen_picture(ui, s, mon, tex, rect, below(avail, overlay), resp.hovered(), view_only);
-            }
-            ScaleMode::Original if original.x <= avail.width() + 0.5 && original.y <= avail.height() + 0.5 => {
-                let rect = snap_rect(Rect::from_center_size(avail.center(), original), ppp);
-                let resp = picture_area(ui, avail, picture_id, sense);
-                screen_picture(ui, s, mon, tex, rect, below(avail, overlay), resp.hovered(), view_only);
-            }
-            ScaleMode::Original => {
-                // Bigger than the window: scroll bars (not the wheel — that goes to
-                // the remote computer), kept beside the picture rather than over it.
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                egui::ScrollArea::both()
-                    .scroll_source(egui::containers::scroll_area::ScrollSource::SCROLL_BAR)
-                    .auto_shrink(false)
+        egui::Area::new(egui::Id::unique(("farlink-bar", mon.index)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bar.min)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
-                        let (outer, _) = ui.allocate_exact_size(original.max(ui.available_size()), Sense::hover());
-                        let resp = ui.interact(outer, picture_id, sense);
-                        let rect = snap_rect(Rect::from_center_size(outer.center(), original), ppp);
-                        let visible = below(ui.clip_rect(), overlay);
-                        screen_picture(ui, s, mon, tex, rect, visible, resp.hovered(), view_only);
+                        let size = Vec2::new(bar.width() - 20.0, BAR_HEIGHT - 10.0);
+                        ui.allocate_ui_with_layout(
+                            size,
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_size(size);
+                                monitor_bar(ui, s, mon, view_only, locked, &stats, &mut result);
+                            },
+                        );
                     });
+            });
+    }
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(Color32::BLACK))
+        .show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let Some((tex, _)) = s.textures.get(&mon.index) else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("Waiting for the picture...").color(MUTED));
+                });
+                return;
+            };
+            let (tex, size) = (tex.id(), tex.size_vec2());
+            let sense = if view_only {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            };
+            // One remote pixel = one physical pixel here.
+            let original = Vec2::new(mon.width.max(1) as f32, mon.height.max(1) as f32) / ppp;
+            match s.scale {
+                ScaleMode::Fit => {
+                    let rect = fit_rect(avail, size.x, size.y);
+                    let resp = picture_area(ui, avail, picture_id, sense);
+                    screen_picture(
+                        ui,
+                        s,
+                        mon,
+                        tex,
+                        rect,
+                        below(avail, overlay),
+                        resp.hovered(),
+                        view_only,
+                    );
+                }
+                ScaleMode::Original
+                    if original.x <= avail.width() + 0.5 && original.y <= avail.height() + 0.5 =>
+                {
+                    let rect = snap_rect(Rect::from_center_size(avail.center(), original), ppp);
+                    let resp = picture_area(ui, avail, picture_id, sense);
+                    screen_picture(
+                        ui,
+                        s,
+                        mon,
+                        tex,
+                        rect,
+                        below(avail, overlay),
+                        resp.hovered(),
+                        view_only,
+                    );
+                }
+                ScaleMode::Original => {
+                    // Bigger than the window: scroll bars (not the wheel — that goes to
+                    // the remote computer), kept beside the picture rather than over it.
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::both()
+                        .scroll_source(egui::containers::scroll_area::ScrollSource::SCROLL_BAR)
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            let (outer, _) = ui.allocate_exact_size(
+                                original.max(ui.available_size()),
+                                Sense::hover(),
+                            );
+                            let resp = ui.interact(outer, picture_id, sense);
+                            let rect =
+                                snap_rect(Rect::from_center_size(outer.center(), original), ppp);
+                            let visible = below(ui.clip_rect(), overlay);
+                            screen_picture(
+                                ui,
+                                s,
+                                mon,
+                                tex,
+                                rect,
+                                visible,
+                                resp.hovered(),
+                                view_only,
+                            );
+                        });
+                }
             }
-        }
-    });
+        });
     result
 }
 
@@ -4258,7 +5366,12 @@ fn keep_keys_for_remote(ui: &egui::Ui, picture: egui::Id) {
         return;
     }
     let layer = ui.layer_id();
-    let all = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+    let all = egui::EventFilter {
+        tab: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        escape: true,
+    };
     ctx.memory_mut(|m| {
         // The lock filter below only counts from the picture's second frame
         // with the focus; until then egui still moves the focus on Tab. Let
@@ -4285,8 +5398,16 @@ struct LinkStats {
 impl LinkStats {
     /// "30 fps · 512 KB/s · 45 ms · via relay"
     fn line(&self) -> String {
-        let ms = self.latency.total_ms().map_or(String::new(), |t| format!(" · {t:.0} ms"));
-        format!("{:.0} fps · {:.0} KB/s{ms} · {}", self.fps, self.kbps, self.route.short())
+        let ms = self
+            .latency
+            .total_ms()
+            .map_or(String::new(), |t| format!(" · {t:.0} ms"));
+        format!(
+            "{:.0} fps · {:.0} KB/s{ms} · {}",
+            self.fps,
+            self.kbps,
+            self.route.short()
+        )
     }
 
     fn hover(&self) -> String {
@@ -4296,7 +5417,15 @@ impl LinkStats {
 
 /// The controls of a screen window (top bar, or shown over the picture
 /// while hidden).
-fn monitor_bar(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, view_only: bool, locked: bool, stats: &LinkStats, result: &mut MonitorResult) {
+fn monitor_bar(
+    ui: &mut egui::Ui,
+    s: &mut OpenSession,
+    mon: &MonitorInfo,
+    view_only: bool,
+    locked: bool,
+    stats: &LinkStats,
+    result: &mut MonitorResult,
+) {
     let ctx = ui.ctx().clone();
     ui.horizontal_centered(|ui| {
         if let Some(v) = view_only_toggle(ui, view_only, locked) {
@@ -4371,10 +5500,16 @@ fn monitor_bar(ui: &mut egui::Ui, s: &mut OpenSession, mon: &MonitorInfo, view_o
 fn sound_button(ui: &mut egui::Ui, name: &str, sound: bool, error: Option<&str>) -> bool {
     let hint = match (sound, error) {
         (true, Some(e)) => format!("The sound from {name} can't be played here: {e}"),
-        (true, None) => format!("Sound from {name} plays here. Mute it (remembered for this computer)"),
+        (true, None) => {
+            format!("Sound from {name} plays here. Mute it (remembered for this computer)")
+        }
         (false, _) => format!("{name} is muted. Play its sound here"),
     };
-    let text = if sound { RichText::new("Mute") } else { RichText::new("Unmute").color(AMBER) };
+    let text = if sound {
+        RichText::new("Mute")
+    } else {
+        RichText::new("Unmute").color(AMBER)
+    };
     ui.button(text).on_hover_text(hint).clicked()
 }
 
@@ -4383,8 +5518,13 @@ fn dropdown_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let resp = ui.button(format!("{text}     "));
     let c = Pos2::new(resp.rect.right() - 13.0, resp.rect.center().y);
     let color = ui.style().interact(&resp).fg_stroke.color;
-    let tri = vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 3.0)];
-    ui.painter().add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+    let tri = vec![
+        c + Vec2::new(-4.0, -2.0),
+        c + Vec2::new(4.0, -2.0),
+        c + Vec2::new(0.0, 3.0),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
     resp
 }
 
@@ -4394,17 +5534,29 @@ fn dropdown_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 fn quality_controls(ui: &mut egui::Ui, q: &mut Quality, helper_video: bool) {
     ui.set_min_width(380.0);
     ui.label(RichText::new("Picture quality").strong());
-    ui.label(RichText::new("Changes apply right away and are remembered for next time.").color(MUTED).size(12.0));
+    ui.label(
+        RichText::new("Changes apply right away and are remembered for next time.")
+            .color(MUTED)
+            .size(12.0),
+    );
     ui.add_space(4.0);
     let current = q.matching_preset();
     ui.horizontal(|ui| {
         for p in Preset::BUTTONS {
-            if ui.add(egui::Button::new(p.label()).selected(current == p)).on_hover_text(p.hint()).clicked() {
+            if ui
+                .add(egui::Button::new(p.label()).selected(current == p))
+                .on_hover_text(p.hint())
+                .clicked()
+            {
                 *q = q.with_preset(p);
             }
         }
     });
-    ui.label(RichText::new(q.matching_preset().hint()).color(MUTED).size(12.0));
+    ui.label(
+        RichText::new(q.matching_preset().hint())
+            .color(MUTED)
+            .size(12.0),
+    );
     ui.add_space(6.0);
     egui::Grid::new("quality").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
         ui.label("Picture size");
@@ -4453,9 +5605,15 @@ fn quality_controls(ui: &mut egui::Ui, q: &mut Quality, helper_video: bool) {
         }
     });
     let note = match q.codec {
-        Codec::Video if !helper_video => "This computer's helper can't send video yet: Auto is used meanwhile.",
-        Codec::Video => "Video while things move (much less data for scrolling, video, dragging windows); what stops moving is sent again lossless. Remembered for this computer.",
-        _ => "Auto sends text and windows lossless and photos/video as JPEG, then sharpens them once they stop moving. The compression is remembered for this computer.",
+        Codec::Video if !helper_video => {
+            "This computer's helper can't send video yet: Auto is used meanwhile."
+        }
+        Codec::Video => {
+            "Video while things move (much less data for scrolling, video, dragging windows); what stops moving is sent again lossless. Remembered for this computer."
+        }
+        _ => {
+            "Auto sends text and windows lossless and photos/video as JPEG, then sharpens them once they stop moving. The compression is remembered for this computer."
+        }
     };
     ui.label(RichText::new(note).color(MUTED).size(12.0));
 }
@@ -4464,7 +5622,12 @@ fn quality_controls(ui: &mut egui::Ui, q: &mut Quality, helper_video: bool) {
 /// full screen (`fs`) or maximised. GNOME ignores "leave full screen" for a
 /// window that is also maximised, so a maximised window is un-maximised first
 /// and maximised again when it leaves full screen.
-fn fullscreen_commands(fs: bool, maximized: bool, index: u8, max_before: &mut HashSet<u8>) -> Vec<ViewportCommand> {
+fn fullscreen_commands(
+    fs: bool,
+    maximized: bool,
+    index: u8,
+    max_before: &mut HashSet<u8>,
+) -> Vec<ViewportCommand> {
     if fs {
         let mut cmds = vec![ViewportCommand::Fullscreen(false)];
         if max_before.remove(&index) {
@@ -4473,7 +5636,10 @@ fn fullscreen_commands(fs: bool, maximized: bool, index: u8, max_before: &mut Ha
         cmds
     } else if maximized {
         max_before.insert(index);
-        vec![ViewportCommand::Maximized(false), ViewportCommand::Fullscreen(true)]
+        vec![
+            ViewportCommand::Maximized(false),
+            ViewportCommand::Fullscreen(true),
+        ]
     } else {
         max_before.remove(&index);
         vec![ViewportCommand::Fullscreen(true)]
@@ -4539,7 +5705,10 @@ impl Reveal {
 /// (clicks there are for the controls, not the remote computer).
 fn below(visible: Rect, overlay: Option<Rect>) -> Rect {
     match overlay {
-        Some(bar) => Rect::from_min_max(Pos2::new(visible.min.x, visible.min.y.max(bar.max.y)), visible.max),
+        Some(bar) => Rect::from_min_max(
+            Pos2::new(visible.min.x, visible.min.y.max(bar.max.y)),
+            visible.max,
+        ),
         None => visible,
     }
 }
@@ -4548,7 +5717,10 @@ fn below(visible: Rect, overlay: Option<Rect>) -> Rect {
 /// limited to the local screen.
 fn original_window_size(mon: &MonitorInfo, ppp: f32, screen: Option<Vec2>, bar: bool) -> Vec2 {
     let bar = if bar { BAR_HEIGHT } else { 0.0 };
-    let mut size = Vec2::new(mon.width.max(1) as f32 / ppp, mon.height.max(1) as f32 / ppp + bar);
+    let mut size = Vec2::new(
+        mon.width.max(1) as f32 / ppp,
+        mon.height.max(1) as f32 / ppp + bar,
+    );
     if let Some(sc) = screen {
         size = size.min(Vec2::new(sc.x, sc.y - 60.0));
     }
@@ -4575,8 +5747,15 @@ fn screen_picture(
     view_only: bool,
 ) {
     let ctx = ui.ctx().clone();
-    ui.painter().image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    let local = ctx.pointer_hover_pos().filter(|p| hovering && !view_only && rect.contains(*p) && visible.contains(*p));
+    ui.painter().image(
+        tex,
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    let local = ctx
+        .pointer_hover_pos()
+        .filter(|p| hovering && !view_only && rect.contains(*p) && visible.contains(*p));
     if local.is_some() {
         // Our own pointer is hidden: the remote one is drawn instead.
         ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -4591,7 +5770,10 @@ fn screen_picture(
     // Text copied here reaches the remote clipboard before the keys that
     // paste it: on Ctrl+V, and when this window gets the keyboard (so the
     // remote right-click "Paste" works too).
-    if focused && s.focused.insert(mon.index) && let Some(text) = crate::clipboard::system_get() {
+    if focused
+        && s.focused.insert(mon.index)
+        && let Some(text) = crate::clipboard::system_get()
+    {
         s.handle.send_clipboard(&text);
     } else if !focused {
         s.focused.remove(&mon.index);
@@ -4608,14 +5790,29 @@ fn screen_picture(
     if let Some(held) = s.alt_grab.as_ref().and_then(|g| g.finished()) {
         s.alt_grab = None;
         // Alt is still down over there: let go of it as soon as egui has.
-        s.mods = egui::Modifiers { alt: true, shift: held.shift, ctrl: held.ctrl, ..s.mods };
+        s.mods = egui::Modifiers {
+            alt: true,
+            shift: held.shift,
+            ctrl: held.ctrl,
+            ..s.mods
+        };
     }
     let grabbed = s.alt_grab.is_some();
-    let alt_pressed = focused && !grabbed && s.hold.is_none() && mods.alt && !s.mods.alt && local.is_some();
+    let alt_pressed =
+        focused && !grabbed && s.hold.is_none() && mods.alt && !s.mods.alt && local.is_some();
     if let Some(m) = s.hold.as_ref().and_then(|(_, h)| h.meta_down()) {
         s.meta = m;
     }
-    for ev in map_events(&events, rect, visible, mon.index, &mut s.mods, &mut s.meta, mods, focused && !grabbed) {
+    for ev in map_events(
+        &events,
+        rect,
+        visible,
+        mon.index,
+        &mut s.mods,
+        &mut s.meta,
+        mods,
+        focused && !grabbed,
+    ) {
         match ev {
             InputEvent::Scroll { dx, dy } => {
                 if !hovering {
@@ -4625,14 +5822,19 @@ fn screen_picture(
                 let (sx, sy) = (s.scroll_acc.x.trunc(), s.scroll_acc.y.trunc());
                 if sx != 0.0 || sy != 0.0 {
                     s.scroll_acc -= Vec2::new(sx, sy);
-                    s.handle.send(SessionMsg::Input { event: InputEvent::Scroll { dx: sx, dy: sy } });
+                    s.handle.send(SessionMsg::Input {
+                        event: InputEvent::Scroll { dx: sx, dy: sy },
+                    });
                 }
             }
             other => s.handle.send(SessionMsg::Input { event: other }),
         }
     }
     if alt_pressed {
-        let held = crate::keygrab::Held { shift: s.mods.shift, ctrl: s.mods.ctrl };
+        let held = crate::keygrab::Held {
+            shift: s.mods.shift,
+            ctrl: s.mods.ctrl,
+        };
         s.alt_grab = crate::keygrab::AltGrab::start(s.handle.input_sender(), held);
     }
     if s.alt_grab.is_some() {
@@ -4658,7 +5860,9 @@ fn hold_keyboard(s: &mut OpenSession, mon: u8, focused: bool, on_picture: bool) 
             s.hold_unfocused = Some(Instant::now());
         }
     }
-    let blip = s.hold_unfocused.is_some_and(|t| t.elapsed() < HOLD_FOCUS_BLIP);
+    let blip = s
+        .hold_unfocused
+        .is_some_and(|t| t.elapsed() < HOLD_FOCUS_BLIP);
     let want = on_picture && (focused || (owns && blip));
     if !on_picture && s.hold_failed == Some(mon) {
         s.hold_failed = None;
@@ -4699,9 +5903,20 @@ fn remember_display(frame: &eframe::Frame) {
 /// is part of the picture). While the mouse is over the picture in control
 /// mode it is drawn right where the local mouse is, so it moves with no
 /// delay at all; otherwise where the remote computer says it is.
-fn draw_remote_pointer(ui: &egui::Ui, s: &OpenSession, mon: &MonitorInfo, rect: Rect, visible: Rect, local: Option<Pos2>) {
-    let Some((rx, ry, shape)) = s.remote_pointer else { return };
-    let Some((tex, [w, h, hx, hy])) = s.pointer_textures.get(&shape) else { return };
+fn draw_remote_pointer(
+    ui: &egui::Ui,
+    s: &OpenSession,
+    mon: &MonitorInfo,
+    rect: Rect,
+    visible: Rect,
+    local: Option<Pos2>,
+) {
+    let Some((rx, ry, shape)) = s.remote_pointer else {
+        return;
+    };
+    let Some((tex, [w, h, hx, hy])) = s.pointer_textures.get(&shape) else {
+        return;
+    };
     let at = match local {
         Some(p) => p,
         None => {
@@ -4709,7 +5924,11 @@ fn draw_remote_pointer(ui: &egui::Ui, s: &OpenSession, mon: &MonitorInfo, rect: 
             if lx < 0 || ly < 0 || lx >= mon.width as i32 || ly >= mon.height as i32 {
                 return; // on another screen
             }
-            rect.min + Vec2::new(lx as f32 / mon.width.max(1) as f32 * rect.width(), ly as f32 / mon.height.max(1) as f32 * rect.height())
+            rect.min
+                + Vec2::new(
+                    lx as f32 / mon.width.max(1) as f32 * rect.width(),
+                    ly as f32 / mon.height.max(1) as f32 * rect.height(),
+                )
         }
     };
     // Same size as on the remote screen, whatever the picture's scale.
@@ -4717,7 +5936,12 @@ fn draw_remote_pointer(ui: &egui::Ui, s: &OpenSession, mon: &MonitorInfo, rect: 
     let size = Vec2::new(*w as f32, *h as f32) / ppp;
     let min = at - Vec2::new(*hx as f32, *hy as f32) / ppp;
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    ui.painter().with_clip_rect(visible).image(tex.id(), Rect::from_min_size(min, size), uv, Color32::WHITE);
+    ui.painter().with_clip_rect(visible).image(
+        tex.id(),
+        Rect::from_min_size(min, size),
+        uv,
+        Color32::WHITE,
+    );
 }
 
 impl eframe::App for ViewerApp {
@@ -4728,7 +5952,12 @@ impl eframe::App for ViewerApp {
         self.tray_step(&ctx);
         self.poll_jobs(&ctx);
         self.preview_step(&ctx);
-        if self.signed_in() && !self.demo && self.last_refresh.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+        if self.signed_in()
+            && !self.demo
+            && self
+                .last_refresh
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+        {
             self.refresh(&ctx);
         }
         if self.signed_in() || !self.sessions.is_empty() {
@@ -4738,12 +5967,18 @@ impl eframe::App for ViewerApp {
             s.update_textures(&ctx);
         }
         // Hidden switch for checking the file browser's look in a screenshot.
-        if self.opts.screenshot.is_some() && std::env::var_os("FARLINK_SHOT_SHELL").is_some() && !self.sessions.is_empty() {
+        if self.opts.screenshot.is_some()
+            && std::env::var_os("FARLINK_SHOT_SHELL").is_some()
+            && !self.sessions.is_empty()
+        {
             // A few commands once the (local, demo) shell answered.
             let s = &mut self.sessions[0];
             let (ready, ran) = {
                 let sh = s.handle.shared.lock().unwrap();
-                (sh.shell.cwd.is_some() && sh.shell.running.is_none(), sh.shell.parts.len())
+                (
+                    sh.shell.cwd.is_some() && sh.shell.running.is_none(),
+                    sh.shell.parts.len(),
+                )
             };
             if ready && ran == 0 {
                 s.handle.shell_run("uname -sr; echo; ls / | head -5");
@@ -4754,7 +5989,10 @@ impl eframe::App for ViewerApp {
             self.screenshot_step(&ctx);
             return;
         }
-        if self.opts.screenshot.is_some() && std::env::var_os("FARLINK_SHOT_FILES").is_some() && !self.sessions.is_empty() {
+        if self.opts.screenshot.is_some()
+            && std::env::var_os("FARLINK_SHOT_FILES").is_some()
+            && !self.sessions.is_empty()
+        {
             files_window(ui, &mut self.sessions[0]);
             self.screenshot_step(&ctx);
             return;
@@ -4812,7 +6050,13 @@ fn save_screenshot(frame: &Frame, machine: &str, screen: &str) -> anyhow::Result
         path = dir.join(format!("{base}-{n}.png"));
         n += 1;
     }
-    image::save_buffer(&path, &frame.rgba, frame.width, frame.height, image::ExtendedColorType::Rgba8)?;
+    image::save_buffer(
+        &path,
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        image::ExtendedColorType::Rgba8,
+    )?;
     Ok(path)
 }
 
@@ -4820,8 +6064,21 @@ fn save_screenshot(frame: &Frame, machine: &str, screen: &str) -> anyhow::Result
 /// characters that are safe in file names on every system.
 fn screenshot_name(machine: &str, screen: &str, secs: u64) -> String {
     let clean = |s: &str| -> String {
-        let t: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-        let t = t.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+        let t: String = s
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let t = t
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
         t.chars().take(40).collect()
     };
     let days = (secs / 86_400) as i64;
@@ -4837,7 +6094,11 @@ fn screenshot_name(machine: &str, screen: &str, secs: u64) -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
     let mut parts = vec!["farlink".to_string()];
-    parts.extend([clean(machine), clean(screen)].into_iter().filter(|p| !p.is_empty()));
+    parts.extend(
+        [clean(machine), clean(screen)]
+            .into_iter()
+            .filter(|p| !p.is_empty()),
+    );
     format!(
         "{}-{y:04}-{mo:02}-{d:02}_{:02}-{:02}-{:02}",
         parts.join("-"),
@@ -4852,7 +6113,14 @@ fn screenshot_name(machine: &str, screen: &str, secs: u64) -> String {
 /// "Picture on its way" over a screen preview, kept quiet on purpose: a faint
 /// light sweep across the screen and a small ring of dots slowly turning.
 fn loading_animation(painter: &egui::Painter, r: Rect, t: f32) {
-    let glow = |a: f32| Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), (a.clamp(0.0, 1.0) * 255.0) as u8);
+    let glow = |a: f32| {
+        Color32::from_rgba_unmultiplied(
+            ACCENT.r(),
+            ACCENT.g(),
+            ACCENT.b(),
+            (a.clamp(0.0, 1.0) * 255.0) as u8,
+        )
+    };
     // Sweep: a slanted band moving left to right every 2.6 s.
     let band = (r.width() * 0.4).max(30.0);
     let slant = r.height() * 0.35;
@@ -4883,33 +6151,72 @@ fn loading_animation(painter: &egui::Painter, r: Rect, t: f32) {
 /// Small "● text" for the status bar, painted as one piece so it reads the
 /// same inside right-to-left rows.
 fn status_text(ui: &mut egui::Ui, dot: Color32, text: &str) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), MUTED);
-    let size = Vec2::new(14.0 + galley.size().x, ui.available_height().max(galley.size().y));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(12.0), MUTED);
+    let size = Vec2::new(
+        14.0 + galley.size().x,
+        ui.available_height().max(galley.size().y),
+    );
     let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().circle_filled(Pos2::new(r.min.x + 4.0, r.center().y), 3.5, dot);
-    ui.painter().galley(Pos2::new(r.min.x + 14.0, r.center().y - galley.size().y / 2.0), galley, MUTED);
+    ui.painter()
+        .circle_filled(Pos2::new(r.min.x + 4.0, r.center().y), 3.5, dot);
+    ui.painter().galley(
+        Pos2::new(r.min.x + 14.0, r.center().y - galley.size().y / 2.0),
+        galley,
+        MUTED,
+    );
     resp
 }
 
 /// Small text in the status bar (with `sense` click: a link, underlined on
 /// hover), centred on the bar's whole height so every piece lines up.
 /// `chevron` adds a painted ▾ after it (fonts lack that glyph).
-fn bar_text(ui: &mut egui::Ui, text: &str, color: Color32, chevron: bool, sense: Sense) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
+fn bar_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    chevron: bool,
+    sense: Sense,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(12.0), color);
     let extra = if chevron { 14.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + extra, ui.available_height().max(galley.size().y));
+    let size = Vec2::new(
+        galley.size().x + extra,
+        ui.available_height().max(galley.size().y),
+    );
     let (r, resp) = ui.allocate_exact_size(size, sense);
-    let resp = if sense.senses_click() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let resp = if sense.senses_click() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
     let top = Pos2::new(r.min.x, r.center().y - galley.size().y / 2.0);
     let text_w = galley.size().x;
     let bottom = top.y + galley.size().y;
     ui.painter().galley(top, galley, color);
     if sense.senses_click() && resp.hovered() {
-        ui.painter().line_segment([Pos2::new(r.min.x, bottom - 1.0), Pos2::new(r.min.x + text_w, bottom - 1.0)], Stroke::new(1.0, color));
+        ui.painter().line_segment(
+            [
+                Pos2::new(r.min.x, bottom - 1.0),
+                Pos2::new(r.min.x + text_w, bottom - 1.0),
+            ],
+            Stroke::new(1.0, color),
+        );
     }
     if chevron {
         let c = Pos2::new(r.min.x + text_w + 8.0, r.center().y + 1.0);
-        ui.painter().add(egui::Shape::convex_polygon(vec![c + Vec2::new(-4.0, -2.5), c + Vec2::new(4.0, -2.5), c + Vec2::new(0.0, 2.5)], color, Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                c + Vec2::new(-4.0, -2.5),
+                c + Vec2::new(4.0, -2.5),
+                c + Vec2::new(0.0, 2.5),
+            ],
+            color,
+            Stroke::NONE,
+        ));
     }
     resp
 }
@@ -4934,7 +6241,11 @@ fn pill(ui: &mut egui::Ui, c: Color32, text: &str) {
 }
 
 fn badge(ui: &mut egui::Ui, view_only: bool) {
-    if view_only { pill(ui, AMBER, "View only") } else { pill(ui, ACCENT, "Control") }
+    if view_only {
+        pill(ui, AMBER, "View only")
+    } else {
+        pill(ui, ACCENT, "Control")
+    }
 }
 
 /// "View only" switch inside an open connection. Locked view-only links show
@@ -4944,19 +6255,35 @@ fn view_only_toggle(ui: &mut egui::Ui, view_only: bool, locked: bool) -> Option<
         pill(ui, AMBER, "View only (link)");
         return None;
     }
-    let (color, text) = if view_only { (AMBER, "View only: on") } else { (ACCENT, "View only: off") };
+    let (color, text) = if view_only {
+        (AMBER, "View only: on")
+    } else {
+        (ACCENT, "View only: off")
+    };
     let b = egui::Button::new(RichText::new(text).size(12.5).color(color))
         .stroke(Stroke::new(1.0, color.linear_multiply(0.6)))
         .corner_radius(CornerRadius::same(10));
-    let hint = if view_only { "Click to control mouse and keyboard again" } else { "Click to only watch (mouse and keyboard stay yours)" };
-    ui.add(b).on_hover_text(hint).clicked().then_some(!view_only)
+    let hint = if view_only {
+        "Click to control mouse and keyboard again"
+    } else {
+        "Click to only watch (mouse and keyboard stay yours)"
+    };
+    ui.add(b)
+        .on_hover_text(hint)
+        .clicked()
+        .then_some(!view_only)
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(text).size(15.0).strong().color(Color32::from_rgb(6, 32, 25)))
-            .fill(ACCENT)
-            .min_size(Vec2::new(130.0, 34.0)),
+        egui::Button::new(
+            RichText::new(text)
+                .size(15.0)
+                .strong()
+                .color(Color32::from_rgb(6, 32, 25)),
+        )
+        .fill(ACCENT)
+        .min_size(Vec2::new(130.0, 34.0)),
     )
 }
 
@@ -4987,7 +6314,9 @@ fn os_glyph(ui: &mut egui::Ui, os: &str, size: f32, fill: Option<Color32>) -> eg
 /// An arc of a circle, `a0` to `a1` (radians, clockwise from the right).
 fn paint_arc(p: &egui::Painter, c: Pos2, radius: f32, a0: f32, a1: f32, stroke: Stroke) {
     let n = ((a1 - a0).abs() * radius / 2.0).ceil().max(4.0) as usize;
-    let points = (0..=n).map(|i| c + Vec2::angled(a0 + (a1 - a0) * i as f32 / n as f32) * radius).collect();
+    let points = (0..=n)
+        .map(|i| c + Vec2::angled(a0 + (a1 - a0) * i as f32 / n as f32) * radius)
+        .collect();
     p.add(egui::Shape::line(points, stroke));
 }
 
@@ -4997,59 +6326,141 @@ fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str, fill: Option<Color32>) {
     let round = CornerRadius::same((size / 4.0) as u8);
     p.rect_filled(r, round, fill.unwrap_or(PANEL2));
     // A faint light top edge and border, so even a black tile stands out.
-    p.rect_stroke(r, round, Stroke::new(1.0, Color32::from_white_alpha(if fill.is_some() { 30 } else { 14 })), StrokeKind::Inside);
+    p.rect_stroke(
+        r,
+        round,
+        Stroke::new(
+            1.0,
+            Color32::from_white_alpha(if fill.is_some() { 30 } else { 14 }),
+        ),
+        StrokeKind::Inside,
+    );
     let inner = r.shrink(size * 0.22);
     let c = inner.center();
     let w = inner.width();
     if o.contains("windows") {
         // Four panes, the top ones lighter (light from above).
         let (top, bottom) = if o.contains("server") {
-            (Color32::from_rgb(160, 190, 240), Color32::from_rgb(120, 155, 215))
+            (
+                Color32::from_rgb(160, 190, 240),
+                Color32::from_rgb(120, 155, 215),
+            )
         } else {
-            (Color32::from_rgb(80, 175, 255), Color32::from_rgb(30, 130, 230))
+            (
+                Color32::from_rgb(80, 175, 255),
+                Color32::from_rgb(30, 130, 230),
+            )
         };
         let gap = (size * 0.05).max(1.5);
         let h = (w - gap) / 2.0;
         for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
             let min = inner.min + Vec2::new(dx * (h + gap), dy * (h + gap));
             let pane = Rect::from_min_size(min, Vec2::splat(h));
-            p.rect_filled(pane.translate(Vec2::new(0.0, 1.0)), CornerRadius::same(1), Color32::from_black_alpha(70));
-            p.rect_filled(pane, CornerRadius::same(1), if dy == 0.0 { top } else { bottom });
+            p.rect_filled(
+                pane.translate(Vec2::new(0.0, 1.0)),
+                CornerRadius::same(1),
+                Color32::from_black_alpha(70),
+            );
+            p.rect_filled(
+                pane,
+                CornerRadius::same(1),
+                if dy == 0.0 { top } else { bottom },
+            );
         }
     } else if o.contains("ubuntu") {
         // Orange disc, white ring in three parts with a "friend" at each gap.
         let orange = Color32::from_rgb(233, 84, 32);
-        p.circle_filled(c + Vec2::new(0.0, 1.0), w * 0.52, Color32::from_black_alpha(70));
+        p.circle_filled(
+            c + Vec2::new(0.0, 1.0),
+            w * 0.52,
+            Color32::from_black_alpha(70),
+        );
         p.circle_filled(c, w * 0.52, orange);
         let ring = w * 0.27;
         let stroke = Stroke::new(size * 0.065, Color32::WHITE);
         for k in 0..3 {
             let a = k as f32 * std::f32::consts::TAU / 3.0 - std::f32::consts::FRAC_PI_2 + 0.35;
-            paint_arc(p, c, ring, a + 0.55, a + std::f32::consts::TAU / 3.0 - 0.55, stroke);
-            p.circle_filled(c + Vec2::angled(a) * (ring + size * 0.075), size * 0.07, Color32::WHITE);
+            paint_arc(
+                p,
+                c,
+                ring,
+                a + 0.55,
+                a + std::f32::consts::TAU / 3.0 - 0.55,
+                stroke,
+            );
+            p.circle_filled(
+                c + Vec2::angled(a) * (ring + size * 0.075),
+                size * 0.07,
+                Color32::WHITE,
+            );
         }
-    } else if o.contains("linux") || o.contains("debian") || o.contains("fedora") || o.contains("mint") {
+    } else if o.contains("linux")
+        || o.contains("debian")
+        || o.contains("fedora")
+        || o.contains("mint")
+    {
         // A little penguin: dark body with a light rim, white belly, yellow beak and feet.
         let yellow = Color32::from_rgb(250, 190, 40);
         let body = Rect::from_center_size(c, Vec2::new(w * 0.72, w * 0.98));
-        p.rect_filled(body.expand(1.0), CornerRadius::same((w * 0.36) as u8), Color32::from_gray(200));
-        p.rect_filled(body, CornerRadius::same((w * 0.36) as u8), Color32::from_gray(22));
-        let belly = Rect::from_center_size(c + Vec2::new(0.0, w * 0.16), Vec2::new(w * 0.46, w * 0.56));
-        p.rect_filled(belly, CornerRadius::same((w * 0.23) as u8), Color32::from_gray(235));
+        p.rect_filled(
+            body.expand(1.0),
+            CornerRadius::same((w * 0.36) as u8),
+            Color32::from_gray(200),
+        );
+        p.rect_filled(
+            body,
+            CornerRadius::same((w * 0.36) as u8),
+            Color32::from_gray(22),
+        );
+        let belly =
+            Rect::from_center_size(c + Vec2::new(0.0, w * 0.16), Vec2::new(w * 0.46, w * 0.56));
+        p.rect_filled(
+            belly,
+            CornerRadius::same((w * 0.23) as u8),
+            Color32::from_gray(235),
+        );
         for dx in [-0.11, 0.11] {
             p.circle_filled(c + Vec2::new(w * dx, -w * 0.26), w * 0.06, Color32::WHITE);
         }
         let beak = c + Vec2::new(0.0, -w * 0.14);
-        p.add(egui::Shape::convex_polygon(vec![beak + Vec2::new(-w * 0.09, -w * 0.03), beak + Vec2::new(w * 0.09, -w * 0.03), beak + Vec2::new(0.0, w * 0.07)], yellow, Stroke::NONE));
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                beak + Vec2::new(-w * 0.09, -w * 0.03),
+                beak + Vec2::new(w * 0.09, -w * 0.03),
+                beak + Vec2::new(0.0, w * 0.07),
+            ],
+            yellow,
+            Stroke::NONE,
+        ));
         for dx in [-0.18, 0.18] {
             p.circle_filled(c + Vec2::new(w * dx, w * 0.47), w * 0.1, yellow);
         }
     } else {
         // Any other system: a small monitor on its stand.
-        let screen = Rect::from_min_max(inner.min + Vec2::new(0.0, w * 0.06), inner.max - Vec2::new(0.0, w * 0.3));
-        p.rect_stroke(screen, CornerRadius::same(2), Stroke::new(size * 0.06, Color32::from_gray(200)), StrokeKind::Inside);
-        p.line_segment([Pos2::new(c.x, screen.bottom()), Pos2::new(c.x, inner.bottom() - w * 0.08)], Stroke::new(size * 0.06, Color32::from_gray(200)));
-        p.line_segment([Pos2::new(c.x - w * 0.22, inner.bottom() - w * 0.06), Pos2::new(c.x + w * 0.22, inner.bottom() - w * 0.06)], Stroke::new(size * 0.06, Color32::from_gray(200)));
+        let screen = Rect::from_min_max(
+            inner.min + Vec2::new(0.0, w * 0.06),
+            inner.max - Vec2::new(0.0, w * 0.3),
+        );
+        p.rect_stroke(
+            screen,
+            CornerRadius::same(2),
+            Stroke::new(size * 0.06, Color32::from_gray(200)),
+            StrokeKind::Inside,
+        );
+        p.line_segment(
+            [
+                Pos2::new(c.x, screen.bottom()),
+                Pos2::new(c.x, inner.bottom() - w * 0.08),
+            ],
+            Stroke::new(size * 0.06, Color32::from_gray(200)),
+        );
+        p.line_segment(
+            [
+                Pos2::new(c.x - w * 0.22, inner.bottom() - w * 0.06),
+                Pos2::new(c.x + w * 0.22, inner.bottom() - w * 0.06),
+            ],
+            Stroke::new(size * 0.06, Color32::from_gray(200)),
+        );
     }
 }
 
@@ -5058,7 +6469,11 @@ fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str, fill: Option<Color32>) {
 fn sort_machines(listed: &mut [&MachineView], by_activity: bool) {
     listed.sort_by_cached_key(|m| m.machine.name.to_lowercase());
     if by_activity {
-        let score = |m: &MachineView| m.activity.filter(|_| m.online).map_or(if m.online { -0.5 } else { -1.0 }, |a| a.score());
+        let score = |m: &MachineView| {
+            m.activity
+                .filter(|_| m.online)
+                .map_or(if m.online { -0.5 } else { -1.0 }, |a| a.score())
+        };
         listed.sort_by(|a, b| score(b).total_cmp(&score(a)));
     }
 }
@@ -5110,7 +6525,10 @@ fn update_located(until: &mut HashMap<String, Instant>, o: &Overview, now: Insta
         if left == 0 {
             continue;
         }
-        if until.insert(m.machine.id.clone(), now + Duration::from_secs(left)).is_none() {
+        if until
+            .insert(m.machine.id.clone(), now + Duration::from_secs(left))
+            .is_none()
+        {
             new.push(m.machine.id.clone());
         }
     }
@@ -5122,14 +6540,30 @@ fn hh_mm(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 3600, secs / 60 % 60)
 }
 
-fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool, in_session: bool, located: bool, now: u64) -> egui::Response {
+fn machine_row(
+    ui: &mut egui::Ui,
+    m: &MachineView,
+    tags: &[&Tag],
+    selected: bool,
+    in_session: bool,
+    located: bool,
+    now: u64,
+) -> egui::Response {
     let stats = m.stats.as_ref().filter(|_| m.online);
-    let notes = m.machine.notes.lines().map(str::trim).find(|l| !l.is_empty());
+    let notes = m
+        .machine
+        .notes
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty());
     let who = stats.and_then(crate::sysstat::user_line);
-    let extra = stats.map_or(0, |s| 1 + usize::from(!s.disks.is_empty())) + usize::from(notes.is_some()) + usize::from(who.is_some());
+    let extra = stats.map_or(0, |s| 1 + usize::from(!s.disks.is_empty()))
+        + usize::from(notes.is_some())
+        + usize::from(who.is_some());
     let tag_line = if tags.is_empty() { 0.0 } else { 21.0 };
     let height = 54.0 + 17.0 * extra as f32 + tag_line;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let p = ui.painter();
     let fill = if selected {
         Color32::from_rgb(31, 50, 52)
@@ -5141,18 +6575,33 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
     p.rect_filled(rect, CornerRadius::same(8), fill);
     if m.added.is_some() && !selected {
         p.rect_filled(rect, CornerRadius::same(8), NEW_PC.gamma_multiply(0.07));
-        let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
+        let bar = Rect::from_min_size(
+            rect.min + Vec2::new(0.0, 10.0),
+            Vec2::new(3.0, rect.height() - 20.0),
+        );
         p.rect_filled(bar, CornerRadius::same(2), NEW_PC);
     }
     if located {
         // Breathes slowly, so it is seen without blinking.
         let t = ui.input(|i| i.time) as f32;
         let glow = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin();
-        p.rect_filled(rect, CornerRadius::same(8), LOCATE.gamma_multiply(0.10 + 0.12 * glow));
-        p.rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5 + glow, LOCATE), egui::StrokeKind::Inside);
+        p.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            LOCATE.gamma_multiply(0.10 + 0.12 * glow),
+        );
+        p.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(8),
+            Stroke::new(1.5 + glow, LOCATE),
+            egui::StrokeKind::Inside,
+        );
     }
     if selected {
-        let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
+        let bar = Rect::from_min_size(
+            rect.min + Vec2::new(0.0, 10.0),
+            Vec2::new(3.0, rect.height() - 20.0),
+        );
         p.rect_filled(bar, CornerRadius::same(2), ACCENT);
     }
     let icon = Rect::from_min_size(rect.min + Vec2::new(10.0, 11.0), Vec2::splat(32.0));
@@ -5173,7 +6622,11 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         );
     }
     paint_job(p, Pos2::new(x, rect.min.y + 18.0), name, text_w);
-    let owner = if m.user_names.is_empty() { String::new() } else { format!("{} · ", m.user_names.join(", ")) };
+    let owner = if m.user_names.is_empty() {
+        String::new()
+    } else {
+        format!("{} · ", m.user_names.join(", "))
+    };
     let sub = if m.online {
         format!("{owner}{}", m.machine.os)
     } else {
@@ -5184,22 +6637,45 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         } else {
             "offline"
         };
-        format!("{state} · {} ago · {}", human_duration(now.saturating_sub(m.machine.last_seen)), m.machine.os)
+        format!(
+            "{state} · {} ago · {}",
+            human_duration(now.saturating_sub(m.machine.last_seen)),
+            m.machine.os
+        )
     };
     let mut sub_right = rect.max.x - 24.0;
     if let Some(ago) = m.added {
         // "new · 03:12 ago" at the right: found at a glance in a long list.
-        let galley = p.layout_no_wrap(format!("new · {} ago", hh_mm(ago)), FontId::proportional(11.5), NEW_PC);
+        let galley = p.layout_no_wrap(
+            format!("new · {} ago", hh_mm(ago)),
+            FontId::proportional(11.5),
+            NEW_PC,
+        );
         let size = galley.size() + Vec2::new(14.0, 4.0);
-        let pill = Rect::from_min_size(Pos2::new(sub_right - size.x, rect.min.y + 37.0 - size.y / 2.0), size);
+        let pill = Rect::from_min_size(
+            Pos2::new(sub_right - size.x, rect.min.y + 37.0 - size.y / 2.0),
+            size,
+        );
         p.rect_filled(pill, CornerRadius::same(255), NEW_PC.gamma_multiply(0.16));
-        p.rect_stroke(pill, CornerRadius::same(255), Stroke::new(1.0, NEW_PC.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            pill,
+            CornerRadius::same(255),
+            Stroke::new(1.0, NEW_PC.gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
         p.galley(pill.center() - galley.size() / 2.0, galley, NEW_PC);
         sub_right = pill.min.x - 8.0;
     } else {
         sub_right = rect.max.x - 10.0;
     }
-    one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, sub_right - x);
+    one_line(
+        p,
+        Pos2::new(x, rect.min.y + 37.0),
+        &sub,
+        12.0,
+        MUTED,
+        sub_right - x,
+    );
     let mut y = rect.min.y + 54.0;
     if !tags.is_empty() {
         paint_tags(p, Pos2::new(x, y - 2.0), tags, rect.max.x - x - 10.0);
@@ -5217,8 +6693,19 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
         };
         part(format!("CPU {:.0}%", s.cpu), load_color(s.cpu));
         part("  ·  ".into(), MUTED);
-        let mem = if s.mem_total > 0 { s.mem_used as f32 * 100.0 / s.mem_total as f32 } else { 0.0 };
-        part(format!("RAM {} of {}", crate::sysstat::human_bytes(s.mem_used), crate::sysstat::human_bytes(s.mem_total)), load_color(mem));
+        let mem = if s.mem_total > 0 {
+            s.mem_used as f32 * 100.0 / s.mem_total as f32
+        } else {
+            0.0
+        };
+        part(
+            format!(
+                "RAM {} of {}",
+                crate::sysstat::human_bytes(s.mem_used),
+                crate::sysstat::human_bytes(s.mem_total)
+            ),
+            load_color(mem),
+        );
         paint_job(p, Pos2::new(x, y), job, rect.max.x - x - 10.0);
         y += 17.0;
         if !s.disks.is_empty() {
@@ -5229,7 +6716,11 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
                 }
                 let used = 100.0 - d.free as f32 * 100.0 / d.total.max(1) as f32;
                 let text = format!("{} {} free", d.name, crate::sysstat::human_bytes(d.free));
-                job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), load_color(used)));
+                job.append(
+                    &text,
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), load_color(used)),
+                );
             }
             paint_job(p, Pos2::new(x, y), job, rect.max.x - x - 10.0);
             y += 17.0;
@@ -5238,7 +6729,12 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
     if let Some(n) = notes {
         let job = egui::text::LayoutJob::single_section(
             n.to_string(),
-            egui::TextFormat { font_id: FontId::proportional(12.0), color: AMBER.linear_multiply(0.85), italics: true, ..Default::default() },
+            egui::TextFormat {
+                font_id: FontId::proportional(12.0),
+                color: AMBER.linear_multiply(0.85),
+                italics: true,
+                ..Default::default()
+            },
         );
         paint_job(p, Pos2::new(x, y), job, rect.max.x - x - 10.0);
     }
@@ -5254,25 +6750,57 @@ fn machine_row(ui: &mut egui::Ui, m: &MachineView, tags: &[&Tag], selected: bool
     if !m.up_to_date {
         // Small "arrow up": this helper is older than the published version.
         let c = Pos2::new(rect.max.x - 30.0, mid);
-        let color = if m.update_error.is_some() { DANGER } else { AMBER };
-        let tri = vec![c + Vec2::new(0.0, -5.0), c + Vec2::new(5.0, 2.0), c + Vec2::new(-5.0, 2.0)];
+        let color = if m.update_error.is_some() {
+            DANGER
+        } else {
+            AMBER
+        };
+        let tri = vec![
+            c + Vec2::new(0.0, -5.0),
+            c + Vec2::new(5.0, 2.0),
+            c + Vec2::new(-5.0, 2.0),
+        ];
         p.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
-        p.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(3.0, 4.0)), CornerRadius::ZERO, color);
+        p.rect_filled(
+            Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(3.0, 4.0)),
+            CornerRadius::ZERO,
+            color,
+        );
     }
-    let health = m.disk_health.as_ref().filter(|r| r.level >= crate::disk_health::Level::Watch);
+    let health = m
+        .disk_health
+        .as_ref()
+        .filter(|r| r.level >= crate::disk_health::Level::Watch);
     if let Some(r) = health {
         // A small disk: one of its disks needs a look (details card says why).
         let right = if m.up_to_date { 30.0 } else { 46.0 };
         let c = Pos2::new(rect.max.x - right, mid);
         let color = disk_level_color(r.level);
-        p.rect_stroke(Rect::from_center_size(c, Vec2::new(12.0, 10.0)), CornerRadius::same(2), Stroke::new(1.5, color), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            Rect::from_center_size(c, Vec2::new(12.0, 10.0)),
+            CornerRadius::same(2),
+            Stroke::new(1.5, color),
+            egui::StrokeKind::Inside,
+        );
         p.circle_filled(c + Vec2::new(2.5, 1.5), 1.6, color);
     }
-    let mut hover: Vec<String> = stats.filter(|s| !s.disks.is_empty()).map(disk_details).into_iter().collect();
+    let mut hover: Vec<String> = stats
+        .filter(|s| !s.disks.is_empty())
+        .map(disk_details)
+        .into_iter()
+        .collect();
     if let Some(r) = health {
-        hover.push(format!("Disk health: {}\n{}", r.level.label(), r.problems().join("\n")));
+        hover.push(format!(
+            "Disk health: {}\n{}",
+            r.level.label(),
+            r.problems().join("\n")
+        ));
     }
-    let resp = if hover.is_empty() { resp } else { resp.on_hover_text(hover.join("\n\n")) };
+    let resp = if hover.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(hover.join("\n\n"))
+    };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -5301,7 +6829,10 @@ fn disk_health_card(ui: &mut egui::Ui, r: &crate::disk_health::DiskReport, now: 
                 ui.label(RichText::new("Replace the disk marked red soon, and make sure its data is backed up now.").color(DANGER));
             }
             Level::Watch => {
-                ui.label(RichText::new("Keep an eye on the disk marked yellow and plan to replace it.").color(AMBER));
+                ui.label(
+                    RichText::new("Keep an eye on the disk marked yellow and plan to replace it.")
+                        .color(AMBER),
+                );
             }
             _ => {}
         }
@@ -5314,7 +6845,8 @@ fn disk_health_card(ui: &mut egui::Ui, r: &crate::disk_health::DiskReport, now: 
             let disk = &d.disk;
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 5.0, disk_level_color(d.level));
+                ui.painter()
+                    .circle_filled(dot.center(), 5.0, disk_level_color(d.level));
                 ui.label(RichText::new(&disk.model).strong());
                 let mut about = vec![disk.kind()];
                 if disk.size > 0 {
@@ -5356,7 +6888,11 @@ fn disk_health_card(ui: &mut egui::Ui, r: &crate::disk_health::DiskReport, now: 
 }
 
 /// CPU, memory and every disk of an online computer.
-fn stats_card(ui: &mut egui::Ui, s: &crate::sysstat::SystemStats, load: &[crate::sysstat::LoadPoint]) {
+fn stats_card(
+    ui: &mut egui::Ui,
+    s: &crate::sysstat::SystemStats,
+    load: &[crate::sysstat::LoadPoint],
+) {
     use crate::sysstat::human_bytes;
     card(ui, f32::INFINITY, |ui| {
         ui.horizontal(|ui| {
@@ -5365,69 +6901,138 @@ fn stats_card(ui: &mut egui::Ui, s: &crate::sysstat::SystemStats, load: &[crate:
         });
         ui.add_space(6.0);
         if s.user.is_some() || s.joined.is_some() {
-            egui::Grid::new("who").num_columns(2).spacing(Vec2::new(14.0, 6.0)).show(ui, |ui| {
-                ui.label("Signed in");
-                ui.label(RichText::new(s.user.as_deref().unwrap_or("nobody")).color(MUTED));
-                ui.end_row();
-                if let Some(j) = &s.joined {
-                    let (kind, name) = match j {
-                        crate::sysstat::Joined::Workgroup(n) => ("Workgroup", n),
-                        crate::sysstat::Joined::Domain(n) => ("Domain", n),
-                    };
-                    ui.label(kind);
-                    ui.label(RichText::new(name).color(MUTED));
+            egui::Grid::new("who")
+                .num_columns(2)
+                .spacing(Vec2::new(14.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label("Signed in");
+                    ui.label(RichText::new(s.user.as_deref().unwrap_or("nobody")).color(MUTED));
                     ui.end_row();
-                }
-            });
+                    if let Some(j) = &s.joined {
+                        let (kind, name) = match j {
+                            crate::sysstat::Joined::Workgroup(n) => ("Workgroup", n),
+                            crate::sysstat::Joined::Domain(n) => ("Domain", n),
+                        };
+                        ui.label(kind);
+                        ui.label(RichText::new(name).color(MUTED));
+                        ui.end_row();
+                    }
+                });
             ui.add_space(6.0);
         }
         if !s.ifaces.is_empty() {
-            egui::Grid::new("ifaces").num_columns(2).spacing(Vec2::new(14.0, 6.0)).show(ui, |ui| {
-                for i in &s.ifaces {
-                    ui.label(&i.name);
-                    ui.label(RichText::new(i.addrs.join(", ")).color(MUTED));
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new("ifaces")
+                .num_columns(2)
+                .spacing(Vec2::new(14.0, 6.0))
+                .show(ui, |ui| {
+                    for i in &s.ifaces {
+                        ui.label(&i.name);
+                        ui.label(RichText::new(i.addrs.join(", ")).color(MUTED));
+                        ui.end_row();
+                    }
+                });
             ui.add_space(6.0);
         }
         let mem = s.mem_used as f32 * 100.0 / s.mem_total.max(1) as f32;
         let mut rows = vec![
-            (format!("CPU · {} cores", s.cores), s.cpu, format!("{:.0}% busy", s.cpu)),
-            ("Memory".to_string(), mem, format!("{} of {} used", human_bytes(s.mem_used), human_bytes(s.mem_total))),
+            (
+                format!("CPU · {} cores", s.cores),
+                s.cpu,
+                format!("{:.0}% busy", s.cpu),
+            ),
+            (
+                "Memory".to_string(),
+                mem,
+                format!(
+                    "{} of {} used",
+                    human_bytes(s.mem_used),
+                    human_bytes(s.mem_total)
+                ),
+            ),
         ];
         for d in &s.disks {
             let used = 100.0 - d.free as f32 * 100.0 / d.total.max(1) as f32;
-            rows.push((format!("Disk {}", d.name), used, format!("{} free of {}", human_bytes(d.free), human_bytes(d.total))));
+            rows.push((
+                format!("Disk {}", d.name),
+                used,
+                format!("{} free of {}", human_bytes(d.free), human_bytes(d.total)),
+            ));
         }
-        egui::Grid::new("stats").num_columns(3).spacing(Vec2::new(14.0, 6.0)).show(ui, |ui| {
-            for (name, pct, text) in rows {
-                ui.label(name);
-                let color = match load_color(pct) {
-                    MUTED => ACCENT,
-                    c => c,
-                };
-                ui.add(egui::ProgressBar::new(pct / 100.0).desired_width(220.0).desired_height(8.0).fill(color));
-                ui.label(RichText::new(text).color(MUTED));
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("stats")
+            .num_columns(3)
+            .spacing(Vec2::new(14.0, 6.0))
+            .show(ui, |ui| {
+                for (name, pct, text) in rows {
+                    ui.label(name);
+                    let color = match load_color(pct) {
+                        MUTED => ACCENT,
+                        c => c,
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(pct / 100.0)
+                            .desired_width(220.0)
+                            .desired_height(8.0)
+                            .fill(color),
+                    );
+                    ui.label(RichText::new(text).color(MUTED));
+                    ui.end_row();
+                }
+            });
         if !load.is_empty() {
             ui.add_space(12.0);
             let series = [
-                Series { name: "CPU", color: ACCENT, fill: true, values: load.iter().map(|l| Some(l.cpu)).collect() },
-                Series { name: "Memory", color: MEM_LINE, fill: false, values: load.iter().map(|l| Some(l.mem)).collect() },
+                Series {
+                    name: "CPU",
+                    color: ACCENT,
+                    fill: true,
+                    values: load.iter().map(|l| Some(l.cpu)).collect(),
+                },
+                Series {
+                    name: "Memory",
+                    color: MEM_LINE,
+                    fill: false,
+                    values: load.iter().map(|l| Some(l.mem)).collect(),
+                },
             ];
-            line_chart(ui, "CPU and memory · last 10 minutes", load, &series, 100.0, |v| format!("{v:.0}%"), false);
+            line_chart(
+                ui,
+                "CPU and memory · last 10 minutes",
+                load,
+                &series,
+                100.0,
+                |v| format!("{v:.0}%"),
+                false,
+            );
         }
         if load.iter().any(|l| l.net.is_some()) {
             ui.add_space(12.0);
             let series = [
-                Series { name: "In", color: ACCENT, fill: true, values: load.iter().map(|l| l.net.map(|n| n.rx as f32)).collect() },
-                Series { name: "Out", color: OUT_LINE, fill: false, values: load.iter().map(|l| l.net.map(|n| n.tx as f32)).collect() },
+                Series {
+                    name: "In",
+                    color: ACCENT,
+                    fill: true,
+                    values: load.iter().map(|l| l.net.map(|n| n.rx as f32)).collect(),
+                },
+                Series {
+                    name: "Out",
+                    color: OUT_LINE,
+                    fill: false,
+                    values: load.iter().map(|l| l.net.map(|n| n.tx as f32)).collect(),
+                },
             ];
-            let top = series.iter().flat_map(|s| s.values.iter().flatten()).fold(0.0f32, |a, &b| a.max(b));
-            line_chart(ui, "Network · last 10 minutes", load, &series, rate_axis_max(top), |v| crate::sysstat::human_rate(v as f64), true);
+            let top = series
+                .iter()
+                .flat_map(|s| s.values.iter().flatten())
+                .fold(0.0f32, |a, &b| a.max(b));
+            line_chart(
+                ui,
+                "Network · last 10 minutes",
+                load,
+                &series,
+                rate_axis_max(top),
+                |v| crate::sysstat::human_rate(v as f64),
+                true,
+            );
         }
     });
 }
@@ -5480,7 +7085,11 @@ fn rate_axis_max(top: f32) -> f32 {
     }
     let v = top / unit;
     let step = 10f32.powf(v.log10().floor());
-    let nice = [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * step).find(|&n| n >= v * 0.999).unwrap_or(10.0 * step);
+    let nice = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * step)
+        .find(|&n| n >= v * 0.999)
+        .unwrap_or(10.0 * step);
     nice * unit
 }
 
@@ -5502,7 +7111,10 @@ fn line_chart(
         ui.add_space(10.0);
         for s in series {
             let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 10.0), Sense::hover());
-            ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(2.5, s.color));
+            ui.painter().line_segment(
+                [r.left_center(), r.right_center()],
+                Stroke::new(2.5, s.color),
+            );
             let newest = s.values.last().copied().flatten().filter(|_| legend_values);
             let text = match newest {
                 Some(v) => format!("{} {}", s.name, fmt(v)),
@@ -5517,24 +7129,52 @@ fn line_chart(
     let width = ui.available_width().min(760.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 130.0), Sense::hover());
     let p = ui.painter_at(rect.expand(2.0));
-    let plot = Rect::from_min_max(Pos2::new(rect.min.x + axis_w, rect.min.y + 6.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 18.0));
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + axis_w, rect.min.y + 6.0),
+        Pos2::new(rect.max.x - 4.0, rect.max.y - 18.0),
+    );
     let small = FontId::proportional(11.0);
     for share in [0.0, 0.5, 1.0] {
         let y = plot.bottom() - plot.height() * share;
-        p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, LINE));
-        p.text(Pos2::new(plot.left() - 6.0, y), Align2::RIGHT_CENTER, fmt(max * share), small.clone(), MUTED);
+        p.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0, LINE),
+        );
+        p.text(
+            Pos2::new(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            fmt(max * share),
+            small.clone(),
+            MUTED,
+        );
     }
-    for (label, at, align) in [("10 min ago", 0.0, Align2::LEFT_TOP), ("5 min ago", 0.5, Align2::CENTER_TOP), ("now", 1.0, Align2::RIGHT_TOP)] {
-        p.text(Pos2::new(plot.left() + plot.width() * at, plot.bottom() + 4.0), align, label, small.clone(), MUTED);
+    for (label, at, align) in [
+        ("10 min ago", 0.0, Align2::LEFT_TOP),
+        ("5 min ago", 0.5, Align2::CENTER_TOP),
+        ("now", 1.0, Align2::RIGHT_TOP),
+    ] {
+        p.text(
+            Pos2::new(plot.left() + plot.width() * at, plot.bottom() + 4.0),
+            align,
+            label,
+            small.clone(),
+            MUTED,
+        );
     }
     let now = load.last().map(|l| l.t).unwrap_or_default();
     let x = |t: u64| plot.right() - plot.width() * (now.saturating_sub(t) as f32 / window).min(1.0);
-    let y = |v: f32| plot.bottom() - plot.height() * (v / max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+    let y =
+        |v: f32| plot.bottom() - plot.height() * (v / max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
     let times: Vec<u64> = load.iter().map(|l| l.t).collect();
     // Fills first, so no line is hidden under another series' fill.
     let runs: Vec<Vec<Vec<Pos2>>> = series
         .iter()
-        .map(|s| chart_runs(&times, &s.values).into_iter().map(|r| r.into_iter().map(|(t, v)| Pos2::new(x(t), y(v))).collect()).collect())
+        .map(|s| {
+            chart_runs(&times, &s.values)
+                .into_iter()
+                .map(|r| r.into_iter().map(|(t, v)| Pos2::new(x(t), y(v))).collect())
+                .collect()
+        })
         .collect();
     for (s, pieces) in series.iter().zip(&runs) {
         if !s.fill {
@@ -5542,7 +7182,12 @@ fn line_chart(
         }
         let fill = s.color.gamma_multiply(0.12);
         for w in pieces.iter().flat_map(|pts| pts.windows(2)) {
-            let quad = vec![w[0], w[1], Pos2::new(w[1].x, plot.bottom()), Pos2::new(w[0].x, plot.bottom())];
+            let quad = vec![
+                w[0],
+                w[1],
+                Pos2::new(w[1].x, plot.bottom()),
+                Pos2::new(w[0].x, plot.bottom()),
+            ];
             p.add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
         }
     }
@@ -5556,12 +7201,23 @@ fn line_chart(
         }
     }
     if let Some(pos) = resp.hover_pos().filter(|h| plot.x_range().contains(h.x))
-        && let Some(i) = (0..load.len()).min_by(|&a, &b| (x(load[a].t) - pos.x).abs().total_cmp(&(x(load[b].t) - pos.x).abs()))
+        && let Some(i) = (0..load.len()).min_by(|&a, &b| {
+            (x(load[a].t) - pos.x)
+                .abs()
+                .total_cmp(&(x(load[b].t) - pos.x).abs())
+        })
     {
         let lx = x(load[i].t);
-        p.line_segment([Pos2::new(lx, plot.top()), Pos2::new(lx, plot.bottom())], Stroke::new(1.0, MUTED));
+        p.line_segment(
+            [Pos2::new(lx, plot.top()), Pos2::new(lx, plot.bottom())],
+            Stroke::new(1.0, MUTED),
+        );
         let ago = now.saturating_sub(load[i].t);
-        let mut tip = if ago < 15 { "now".to_string() } else { format!("{} ago", human_duration(ago)) };
+        let mut tip = if ago < 15 {
+            "now".to_string()
+        } else {
+            format!("{} ago", human_duration(ago))
+        };
         for s in series.iter().rev() {
             if let Some(v) = s.values[i] {
                 p.circle_filled(Pos2::new(lx, y(v)), 3.5, s.color);
@@ -5593,7 +7249,12 @@ fn disk_details(s: &crate::sysstat::SystemStats) -> String {
         .iter()
         .map(|d| {
             let used = 100 - (d.free * 100 / d.total.max(1));
-            format!("{}  {} free of {} ({used}% used)", d.name, human_bytes(d.free), human_bytes(d.total))
+            format!(
+                "{}  {} free of {} ({used}% used)",
+                d.name,
+                human_bytes(d.free),
+                human_bytes(d.total)
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -5601,7 +7262,16 @@ fn disk_details(s: &crate::sysstat::SystemStats) -> String {
 
 /// Paint text on one line, cut with "…" when wider than `max_w`; `pos` is the left centre.
 fn one_line(p: &egui::Painter, pos: Pos2, text: &str, size: f32, color: Color32, max_w: f32) {
-    paint_job(p, pos, egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color), max_w);
+    paint_job(
+        p,
+        pos,
+        egui::text::LayoutJob::simple_singleline(
+            text.to_string(),
+            FontId::proportional(size),
+            color,
+        ),
+        max_w,
+    );
 }
 
 fn paint_job(p: &egui::Painter, pos: Pos2, mut job: egui::text::LayoutJob, max_w: f32) {
@@ -5616,7 +7286,12 @@ fn paint_job(p: &egui::Painter, pos: Pos2, mut job: egui::text::LayoutJob, max_w
 /// (update check failed, connections slow down after pauses).
 fn relay_details(o: &Overview) -> (String, bool) {
     let u = &o.server_update;
-    let ago = |t: u64| format!("{} ago", crate::util::human_duration(o.now.saturating_sub(t)));
+    let ago = |t: u64| {
+        format!(
+            "{} ago",
+            crate::util::human_duration(o.now.saturating_sub(t))
+        )
+    };
     let mut warn = false;
     let mut tip = format!("Relay server version {}", o.server_version);
     if let Some(fix) = &o.slow_after_pause_fix {
@@ -5633,10 +7308,19 @@ fn relay_details(o: &Overview) -> (String, bool) {
         tip.push_str("\nChecking for updates…");
     } else if let Some(t) = u.last_check {
         warn |= !u.last_check_ok;
-        tip.push_str(&format!("\nLast check: {} — {}{}", ago(t), if u.last_check_ok { "" } else { "failed: " }, u.last_check_result));
+        tip.push_str(&format!(
+            "\nLast check: {} — {}{}",
+            ago(t),
+            if u.last_check_ok { "" } else { "failed: " },
+            u.last_check_result
+        ));
     }
     match (u.last_update, &u.last_update_from) {
-        (Some(t), Some(from)) => tip.push_str(&format!("\nLast update: {} (from {from} to {})", ago(t), u.version)),
+        (Some(t), Some(from)) => tip.push_str(&format!(
+            "\nLast update: {} (from {from} to {})",
+            ago(t),
+            u.version
+        )),
         (Some(t), None) => tip.push_str(&format!("\nLast update: {}", ago(t))),
         _ => tip.push_str("\nNot updated since it was installed"),
     }
@@ -5690,8 +7374,14 @@ mod tests {
         let cmd = restart_command("/usr/bin/farlink".into(), ["--tray".into()]);
         assert_eq!(cmd.get_program(), "/usr/bin/farlink");
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--tray"]);
-        let launcher = cmd.get_envs().find(|(k, _)| *k == crate::update::LAUNCHER_ENV);
-        assert_eq!(launcher, Some((std::ffi::OsStr::new(crate::update::LAUNCHER_ENV), None)), "removed, not passed on");
+        let launcher = cmd
+            .get_envs()
+            .find(|(k, _)| *k == crate::update::LAUNCHER_ENV);
+        assert_eq!(
+            launcher,
+            Some((std::ffi::OsStr::new(crate::update::LAUNCHER_ENV), None)),
+            "removed, not passed on"
+        );
     }
 
     #[test]
@@ -5751,10 +7441,28 @@ mod tests {
     #[test]
     fn chart_lines_break_at_pauses_and_unknown_values() {
         let t = [0, 30, 60, 200, 230, 260, 290];
-        let v = [Some(1.0), Some(2.0), Some(3.0), Some(4.0), None, Some(6.0), Some(7.0)];
+        let v = [
+            Some(1.0),
+            Some(2.0),
+            Some(3.0),
+            Some(4.0),
+            None,
+            Some(6.0),
+            Some(7.0),
+        ];
         let runs = chart_runs(&t, &v);
-        assert_eq!(runs, vec![vec![(0, 1.0), (30, 2.0), (60, 3.0)], vec![(200, 4.0)], vec![(260, 6.0), (290, 7.0)]]);
-        assert!(chart_runs(&t, &[None; 7]).is_empty(), "older helper: no network line at all");
+        assert_eq!(
+            runs,
+            vec![
+                vec![(0, 1.0), (30, 2.0), (60, 3.0)],
+                vec![(200, 4.0)],
+                vec![(260, 6.0), (290, 7.0)]
+            ]
+        );
+        assert!(
+            chart_runs(&t, &[None; 7]).is_empty(),
+            "older helper: no network line at all"
+        );
         assert!(chart_runs(&[], &[]).is_empty());
     }
 
@@ -5767,7 +7475,10 @@ mod tests {
         assert_eq!(rate_axis_max(600.0 * K), 1000.0 * K);
         assert_eq!(rate_axis_max(2.4 * K * K), 5.0 * K * K);
         assert_eq!(rate_axis_max(5.0 * K * K), 5.0 * K * K, "already round");
-        assert_eq!(crate::sysstat::human_rate(rate_axis_max(2.4 * K * K) as f64), "5.0 MB/s");
+        assert_eq!(
+            crate::sysstat::human_rate(rate_axis_max(2.4 * K * K) as f64),
+            "5.0 MB/s"
+        );
         for top in [1.0, 900.0, 33.0 * K, 7.7 * K * K, 950.0 * K * K] {
             assert!(rate_axis_max(top) >= top, "{top} fits under the axis");
         }
@@ -5789,8 +7500,14 @@ mod tests {
 
     #[test]
     fn screenshot_names_are_safe_and_dated() {
-        assert_eq!(screenshot_name("Office PC / 2", "Screen 1", 0), "farlink-Office-PC-2-Screen-1-1970-01-01_00-00-00");
-        assert_eq!(screenshot_name("", "", 1_795_000_000), "farlink-2026-11-18_11-06-40");
+        assert_eq!(
+            screenshot_name("Office PC / 2", "Screen 1", 0),
+            "farlink-Office-PC-2-Screen-1-1970-01-01_00-00-00"
+        );
+        assert_eq!(
+            screenshot_name("", "", 1_795_000_000),
+            "farlink-2026-11-18_11-06-40"
+        );
         let f = Frame::filled(4, 3, [10, 20, 30, 255]);
         let p = save_screenshot(&f, "test", "s").unwrap();
         assert!(p.starts_with(std::env::temp_dir()));
@@ -5805,7 +7522,13 @@ mod tests {
     const PANE_W: f32 = 500.0;
 
     fn sample_dir(loading: bool) -> crate::net::RemoteDir {
-        let entry = |n: &str, dir: bool| crate::proto::FsEntry { name: n.into(), path: format!("C:\\Users\\Me\\{n}"), is_dir: dir, size: 7, modified: 0 };
+        let entry = |n: &str, dir: bool| crate::proto::FsEntry {
+            name: n.into(),
+            path: format!("C:\\Users\\Me\\{n}"),
+            is_dir: dir,
+            size: 7,
+            modified: 0,
+        };
         crate::net::RemoteDir {
             path: "C:\\Users\\Me".into(),
             parent: Some("C:\\Users".into()),
@@ -5825,16 +7548,36 @@ mod tests {
 
     impl Pane {
         fn new(dir: crate::net::RemoteDir) -> Self {
-            Pane { ctx: egui::Context::default(), dir, sel: None, bar_at: None }
+            Pane {
+                ctx: egui::Context::default(),
+                dir,
+                sel: None,
+                bar_at: None,
+            }
         }
 
         /// One frame; returns the pane's action and what was drawn.
-        fn frame(&mut self, events: Vec<egui::Event>) -> (Option<PaneAction>, Vec<egui::epaint::ClippedShape>) {
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(PANE_W, 300.0))), events, ..Default::default() };
+        fn frame(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> (Option<PaneAction>, Vec<egui::epaint::ClippedShape>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(PANE_W, 300.0))),
+                events,
+                ..Default::default()
+            };
             let (mut action, mut bar_at) = (None, None);
             let mut out = self.ctx.run_ui(raw, |ui| {
                 let bar = |ui: &mut egui::Ui| bar_at = Some(ui.label("BAR").rect);
-                action = file_pane(ui, "remote", "Remote", &self.dir, self.sel.as_ref(), true, bar);
+                action = file_pane(
+                    ui,
+                    "remote",
+                    "Remote",
+                    &self.dir,
+                    self.sel.as_ref(),
+                    true,
+                    bar,
+                );
             });
             out.textures_delta.clear();
             self.bar_at = bar_at;
@@ -5844,13 +7587,30 @@ mod tests {
         fn click(&mut self, p: Pos2) -> Option<PaneAction> {
             use egui::{Event, Modifiers, PointerButton};
             self.frame(vec![Event::PointerMoved(p)]);
-            self.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
-            let (a, _) = self.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            self.frame(vec![Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            let (a, _) = self.frame(vec![Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
             a
         }
 
         fn key(&mut self, key: egui::Key) -> Option<PaneAction> {
-            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]).0
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }])
+            .0
         }
 
         fn text_pos(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Pos2> {
@@ -5888,8 +7648,16 @@ mod tests {
     fn long_paths_keep_their_end() {
         let w = |t: &str| t.chars().count() as f32 * 10.0;
         assert_eq!(tail_that_fits("/a/b", 100.0, w), "/a/b");
-        assert_eq!(tail_that_fits("/home/artem/projects", 100.0, w), "…/projects");
-        assert_eq!(tail_that_fits("/home/artem/projects", 100.0, w).chars().count(), 10);
+        assert_eq!(
+            tail_that_fits("/home/artem/projects", 100.0, w),
+            "…/projects"
+        );
+        assert_eq!(
+            tail_that_fits("/home/artem/projects", 100.0, w)
+                .chars()
+                .count(),
+            10
+        );
         assert_eq!(tail_that_fits("ünïcødé/päth", 60.0, w), "…/päth");
         assert_eq!(tail_that_fits("abc", 5.0, w), "…");
     }
@@ -5901,10 +7669,15 @@ mod tests {
         let mut p = Pane::new(dir);
         let (_, shapes) = p.frame(vec![]);
         let shown = shapes.iter().find_map(|c| match &c.shape {
-            egui::Shape::Text(t) if t.galley.text().ends_with("last-folder") => Some(t.galley.text().to_string()),
+            egui::Shape::Text(t) if t.galley.text().ends_with("last-folder") => {
+                Some(t.galley.text().to_string())
+            }
             _ => None,
         });
-        assert!(shown.is_some_and(|t| t.starts_with('…')), "the end of the path is shown");
+        assert!(
+            shown.is_some_and(|t| t.starts_with('…')),
+            "the end of the path is shown"
+        );
     }
 
     #[test]
@@ -5939,7 +7712,10 @@ mod tests {
         }
         // While loading, the same place still works (it shows a spinner).
         let mut p = Pane::new(sample_dir(true));
-        assert!(matches!(p.click(Pos2::new(PANE_W - 14.0, at.y)), Some(PaneAction::Open(_))));
+        assert!(matches!(
+            p.click(Pos2::new(PANE_W - 14.0, at.y)),
+            Some(PaneAction::Open(_))
+        ));
     }
 
     #[test]
@@ -5958,7 +7734,10 @@ mod tests {
         let bar = p.bar_at.expect("bar drawn");
         let path = Pane::text_pos(&shapes, "Users").unwrap();
         let first = Pane::text_pos(&shapes, "Documents").unwrap();
-        assert!(path.y < bar.top() && bar.bottom() < first.y, "path {path:?}, bar {bar:?}, list {first:?}");
+        assert!(
+            path.y < bar.top() && bar.bottom() < first.y,
+            "path {path:?}, bar {bar:?}, list {first:?}"
+        );
     }
 
     #[test]
@@ -5972,7 +7751,11 @@ mod tests {
             for _ in 0..2 {
                 // Fonts take effect from the next frame.
                 let mut out = ctx.run_ui(Default::default(), |ui| {
-                    h = ui.painter().layout_no_wrap("Hg".into(), FontId::proportional(20.0), TEXT).size().y;
+                    h = ui
+                        .painter()
+                        .layout_no_wrap("Hg".into(), FontId::proportional(20.0), TEXT)
+                        .size()
+                        .y;
                 });
                 out.textures_delta.clear();
             }
@@ -5994,8 +7777,25 @@ mod tests {
             egui::Event::PointerMoved(Pos2::new(200.0, 100.0)),
             egui::Event::PointerMoved(Pos2::new(900.0, 900.0)), // outside: ignored
         ];
-        let out = map_events(&evs, rect(), rect(), 1, &mut prev, &mut false, egui::Modifiers::default(), true);
-        assert_eq!(out, vec![InputEvent::MouseMove { mon: 1, x: 0.5, y: 0.5 }], "only the last move inside is sent");
+        let out = map_events(
+            &evs,
+            rect(),
+            rect(),
+            1,
+            &mut prev,
+            &mut false,
+            egui::Modifiers::default(),
+            true,
+        );
+        assert_eq!(
+            out,
+            vec![InputEvent::MouseMove {
+                mon: 1,
+                x: 0.5,
+                y: 0.5
+            }],
+            "only the last move inside is sent"
+        );
     }
 
     #[test]
@@ -6013,54 +7813,224 @@ mod tests {
             pressed: false,
             modifiers: Default::default(),
         };
-        let out = map_events(&[press_out, release_out], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
-        assert_eq!(out, vec![InputEvent::MouseButton { mon: 0, x: 0.0, y: 0.0, button: MouseButton::Right, down: false }]);
+        let out = map_events(
+            &[press_out, release_out],
+            rect(),
+            rect(),
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            true,
+        );
+        assert_eq!(
+            out,
+            vec![InputEvent::MouseButton {
+                mon: 0,
+                x: 0.0,
+                y: 0.0,
+                button: MouseButton::Right,
+                down: false
+            }]
+        );
     }
 
     #[test]
     fn ctrl_shift_click_pings_instead_of_clicking() {
         let mut prev = egui::Modifiers::default();
-        let both = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
+        let both = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
         let at = rect().center();
-        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: both };
-        let out = map_events(&[button(true), button(false)], rect(), rect(), 1, &mut prev, &mut false, both, false);
-        assert_eq!(out, vec![InputEvent::Ping { mon: 1, x: 0.5, y: 0.5 }], "one ping, no click");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: both,
+        };
+        let out = map_events(
+            &[button(true), button(false)],
+            rect(),
+            rect(),
+            1,
+            &mut prev,
+            &mut false,
+            both,
+            false,
+        );
+        assert_eq!(
+            out,
+            vec![InputEvent::Ping {
+                mon: 1,
+                x: 0.5,
+                y: 0.5
+            }],
+            "one ping, no click"
+        );
         // Outside the picture: nothing.
-        let out_press = egui::Event::PointerButton { pos: Pos2::new(-5.0, -5.0), button: egui::PointerButton::Primary, pressed: true, modifiers: both };
-        assert!(map_events(&[out_press], rect(), rect(), 1, &mut prev, &mut false, both, false).is_empty());
+        let out_press = egui::Event::PointerButton {
+            pos: Pos2::new(-5.0, -5.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: both,
+        };
+        assert!(
+            map_events(
+                &[out_press],
+                rect(),
+                rect(),
+                1,
+                &mut prev,
+                &mut false,
+                both,
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn only_ctrl_shift_left_click_pings() {
         let mut prev = egui::Modifiers::default();
         let at = rect().center();
-        let press = |button, modifiers| egui::Event::PointerButton { pos: at, button, pressed: true, modifiers };
-        let ctrl_shift = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
-        let pinged = |ev: egui::Event, prev: &mut egui::Modifiers| {
-            map_events(&[ev], rect(), rect(), 0, prev, &mut false, Default::default(), false).iter().any(|e| matches!(e, InputEvent::Ping { .. }))
+        let press = |button, modifiers| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed: true,
+            modifiers,
         };
-        assert!(!pinged(press(egui::PointerButton::Primary, Default::default()), &mut prev), "plain click");
-        assert!(!pinged(press(egui::PointerButton::Primary, egui::Modifiers { ctrl: true, command: true, ..Default::default() }), &mut prev));
-        assert!(!pinged(press(egui::PointerButton::Primary, egui::Modifiers { shift: true, ..Default::default() }), &mut prev));
-        assert!(!pinged(press(egui::PointerButton::Primary, egui::Modifiers { alt: true, ..ctrl_shift }), &mut prev), "Ctrl+Alt+Shift");
-        assert!(!pinged(press(egui::PointerButton::Secondary, ctrl_shift), &mut prev), "right button");
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        let pinged = |ev: egui::Event, prev: &mut egui::Modifiers| {
+            map_events(
+                &[ev],
+                rect(),
+                rect(),
+                0,
+                prev,
+                &mut false,
+                Default::default(),
+                false,
+            )
+            .iter()
+            .any(|e| matches!(e, InputEvent::Ping { .. }))
+        };
+        assert!(
+            !pinged(
+                press(egui::PointerButton::Primary, Default::default()),
+                &mut prev
+            ),
+            "plain click"
+        );
+        assert!(!pinged(
+            press(
+                egui::PointerButton::Primary,
+                egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                }
+            ),
+            &mut prev
+        ));
+        assert!(!pinged(
+            press(
+                egui::PointerButton::Primary,
+                egui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            &mut prev
+        ));
+        assert!(
+            !pinged(
+                press(
+                    egui::PointerButton::Primary,
+                    egui::Modifiers {
+                        alt: true,
+                        ..ctrl_shift
+                    }
+                ),
+                &mut prev
+            ),
+            "Ctrl+Alt+Shift"
+        );
+        assert!(
+            !pinged(press(egui::PointerButton::Secondary, ctrl_shift), &mut prev),
+            "right button"
+        );
         // A Ctrl+Shift right click is still an ordinary click.
-        let out = map_events(&[press(egui::PointerButton::Secondary, ctrl_shift)], rect(), rect(), 0, &mut prev, &mut false, Default::default(), false);
-        assert!(matches!(out[..], [InputEvent::MouseButton { button: MouseButton::Right, down: true, .. }]), "{out:?}");
+        let out = map_events(
+            &[press(egui::PointerButton::Secondary, ctrl_shift)],
+            rect(),
+            rect(),
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            false,
+        );
+        assert!(
+            matches!(
+                out[..],
+                [InputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    down: true,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
     fn the_windows_key_goes_as_meta_and_makes_letters_shortcuts() {
         let mut prev = egui::Modifiers::default();
         let mut meta = false;
-        let key = |k, pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-        let k = |name: &str, down| InputEvent::Key { key: name.into(), down };
-        let mut map = |evs: &[egui::Event], meta: &mut bool| map_events(evs, rect(), rect(), 0, &mut prev, meta, Default::default(), true);
+        let key = |k, pressed| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let k = |name: &str, down| InputEvent::Key {
+            key: name.into(),
+            down,
+        };
+        let mut map = |evs: &[egui::Event], meta: &mut bool| {
+            map_events(
+                evs,
+                rect(),
+                rect(),
+                0,
+                &mut prev,
+                meta,
+                Default::default(),
+                true,
+            )
+        };
 
         assert_eq!(remote_key(egui::Key::SuperLeft), Some(("Meta", false)));
         assert_eq!(remote_key(egui::Key::SuperRight), Some(("Meta", false)));
         // Win+R: the R is a key, its text is not typed.
-        let out = map(&[key(egui::Key::SuperLeft, true), key(egui::Key::R, true), egui::Event::Text("r".into()), key(egui::Key::R, false)], &mut meta);
+        let out = map(
+            &[
+                key(egui::Key::SuperLeft, true),
+                key(egui::Key::R, true),
+                egui::Event::Text("r".into()),
+                key(egui::Key::R, false),
+            ],
+            &mut meta,
+        );
         assert_eq!(out, vec![k("Meta", true), k("R", true), k("R", false)]);
         assert!(meta);
         // Held down: repeats are not sent again.
@@ -6069,14 +8039,29 @@ mod tests {
         assert_eq!(out, vec![k("Meta", false)]);
         assert!(!meta);
         // Let go: letters are text again.
-        let out = map(&[key(egui::Key::R, true), egui::Event::Text("r".into())], &mut meta);
+        let out = map(
+            &[key(egui::Key::R, true), egui::Event::Text("r".into())],
+            &mut meta,
+        );
         assert_eq!(out, vec![InputEvent::Text { text: "r".into() }]);
         // Already down from the Windows hook: the window's own event is not sent twice.
         let mut meta = true;
         assert!(map(&[key(egui::Key::SuperLeft, true)], &mut meta).is_empty());
         // Not this window's keyboard: nothing.
         let mut meta = false;
-        assert!(map_events(&[key(egui::Key::SuperLeft, true)], rect(), rect(), 0, &mut prev, &mut meta, Default::default(), false).is_empty());
+        assert!(
+            map_events(
+                &[key(egui::Key::SuperLeft, true)],
+                rect(),
+                rect(),
+                0,
+                &mut prev,
+                &mut meta,
+                Default::default(),
+                false
+            )
+            .is_empty()
+        );
         assert!(!meta);
     }
 
@@ -6122,11 +8107,25 @@ mod tests {
     #[test]
     fn keys_text_and_modifiers() {
         let mut prev = egui::Modifiers::default();
-        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
-        let key = |k, m| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let key = |k, m| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        };
         // Plain letter: arrives as text, not as a key.
         let out = map_events(
-            &[key(egui::Key::A, Default::default()), egui::Event::Text("a".into()), key(egui::Key::Enter, Default::default())],
+            &[
+                key(egui::Key::A, Default::default()),
+                egui::Event::Text("a".into()),
+                key(egui::Key::Enter, Default::default()),
+            ],
             rect(),
             rect(),
             0,
@@ -6135,18 +8134,84 @@ mod tests {
             Default::default(),
             true,
         );
-        assert_eq!(out, vec![InputEvent::Text { text: "a".into() }, InputEvent::Key { key: "Enter".into(), down: true }]);
+        assert_eq!(
+            out,
+            vec![
+                InputEvent::Text { text: "a".into() },
+                InputEvent::Key {
+                    key: "Enter".into(),
+                    down: true
+                }
+            ]
+        );
         // Ctrl pressed: modifier goes down, Ctrl+S sent as key.
-        let out = map_events(&[key(egui::Key::S, ctrl)], rect(), rect(), 0, &mut prev, &mut false, ctrl, true);
-        assert_eq!(out, vec![InputEvent::Key { key: "Control".into(), down: true }, InputEvent::Key { key: "S".into(), down: true }]);
+        let out = map_events(
+            &[key(egui::Key::S, ctrl)],
+            rect(),
+            rect(),
+            0,
+            &mut prev,
+            &mut false,
+            ctrl,
+            true,
+        );
+        assert_eq!(
+            out,
+            vec![
+                InputEvent::Key {
+                    key: "Control".into(),
+                    down: true
+                },
+                InputEvent::Key {
+                    key: "S".into(),
+                    down: true
+                }
+            ]
+        );
         // Ctrl released.
-        let out = map_events(&[], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
-        assert_eq!(out, vec![InputEvent::Key { key: "Control".into(), down: false }]);
+        let out = map_events(
+            &[],
+            rect(),
+            rect(),
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            true,
+        );
+        assert_eq!(
+            out,
+            vec![InputEvent::Key {
+                key: "Control".into(),
+                down: false
+            }]
+        );
         // Copy shortcut becomes C.
-        let out = map_events(&[egui::Event::Copy], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
+        let out = map_events(
+            &[egui::Event::Copy],
+            rect(),
+            rect(),
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            true,
+        );
         assert_eq!(out.len(), 2);
         // No keyboard when window not focused.
-        assert!(map_events(&[egui::Event::Text("x".into())], rect(), rect(), 0, &mut prev, &mut false, Default::default(), false).is_empty());
+        assert!(
+            map_events(
+                &[egui::Event::Text("x".into())],
+                rect(),
+                rect(),
+                0,
+                &mut prev,
+                &mut false,
+                Default::default(),
+                false
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -6162,7 +8227,16 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
             modifiers: Default::default(),
         };
-        let out = map_events(&[wheel], rect(), rect(), 0, &mut prev, &mut false, Default::default(), true);
+        let out = map_events(
+            &[wheel],
+            rect(),
+            rect(),
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            true,
+        );
         assert_eq!(out, vec![InputEvent::Scroll { dx: 0.0, dy: 2.0 }]);
     }
 
@@ -6177,30 +8251,86 @@ mod tests {
             pressed: true,
             modifiers: Default::default(),
         };
-        let out = map_events(&[press(150.0), press(250.0)], rect(), visible, 0, &mut prev, &mut false, Default::default(), true);
-        assert_eq!(out, vec![InputEvent::MouseButton { mon: 0, x: 0.75, y: 0.5, button: MouseButton::Left, down: true }]);
+        let out = map_events(
+            &[press(150.0), press(250.0)],
+            rect(),
+            visible,
+            0,
+            &mut prev,
+            &mut false,
+            Default::default(),
+            true,
+        );
+        assert_eq!(
+            out,
+            vec![InputEvent::MouseButton {
+                mon: 0,
+                x: 0.75,
+                y: 0.5,
+                button: MouseButton::Left,
+                down: true
+            }]
+        );
     }
 
     #[test]
     fn original_size_window_fits_the_screen() {
-        let mon = MonitorInfo { index: 0, name: String::new(), x: 0, y: 0, width: 1280, height: 720, primary: true };
-        assert_eq!(original_window_size(&mon, 1.0, Some(Vec2::new(1920.0, 1080.0)), true), Vec2::new(1280.0, 756.0));
-        assert_eq!(original_window_size(&mon, 2.0, None, true), Vec2::new(640.0, 396.0));
-        let big = MonitorInfo { width: 3840, height: 2160, ..mon };
-        assert_eq!(original_window_size(&big, 1.0, Some(Vec2::new(1920.0, 1080.0)), true), Vec2::new(1920.0, 1020.0));
+        let mon = MonitorInfo {
+            index: 0,
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            primary: true,
+        };
+        assert_eq!(
+            original_window_size(&mon, 1.0, Some(Vec2::new(1920.0, 1080.0)), true),
+            Vec2::new(1280.0, 756.0)
+        );
+        assert_eq!(
+            original_window_size(&mon, 2.0, None, true),
+            Vec2::new(640.0, 396.0)
+        );
+        let big = MonitorInfo {
+            width: 3840,
+            height: 2160,
+            ..mon
+        };
+        assert_eq!(
+            original_window_size(&big, 1.0, Some(Vec2::new(1920.0, 1080.0)), true),
+            Vec2::new(1920.0, 1020.0)
+        );
     }
 
     #[test]
     fn original_size_window_without_controls_is_just_the_screen() {
-        let mon = MonitorInfo { index: 0, name: String::new(), x: 0, y: 0, width: 1280, height: 720, primary: true };
-        assert_eq!(original_window_size(&mon, 1.0, Some(Vec2::new(1920.0, 1080.0)), false), Vec2::new(1280.0, 720.0));
+        let mon = MonitorInfo {
+            index: 0,
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            primary: true,
+        };
+        assert_eq!(
+            original_window_size(&mon, 1.0, Some(Vec2::new(1920.0, 1080.0)), false),
+            Vec2::new(1280.0, 720.0)
+        );
     }
 
     #[test]
     fn the_file_browser_starts_where_it_was_or_somewhere_sensible() {
         use crate::net::RemoteDir;
         use crate::proto::FsEntry;
-        let entry = |p: &str| FsEntry { name: p.into(), path: p.into(), is_dir: true, size: 0, modified: 0 };
+        let entry = |p: &str| FsEntry {
+            name: p.into(),
+            path: p.into(),
+            is_dir: true,
+            size: 0,
+            modified: 0,
+        };
         // This computer: the remembered folder while it exists, else home (or the root).
         let tmp = std::env::temp_dir().display().to_string();
         assert_eq!(local_start(Some(&tmp)), tmp);
@@ -6209,9 +8339,18 @@ mod tests {
         assert!(fallback.is_empty() || std::path::Path::new(&fallback).is_dir());
 
         // The primary disk: C: on Windows (else the first drive), / elsewhere.
-        assert_eq!(primary_disk(&[entry("A:\\"), entry("C:\\"), entry("D:\\")]).as_deref(), Some("C:\\"));
-        assert_eq!(primary_disk(&[entry("D:\\"), entry("E:\\")]).as_deref(), Some("D:\\"));
-        assert_eq!(primary_disk(&[entry("/home/anna"), entry("/")]).as_deref(), Some("/"));
+        assert_eq!(
+            primary_disk(&[entry("A:\\"), entry("C:\\"), entry("D:\\")]).as_deref(),
+            Some("C:\\")
+        );
+        assert_eq!(
+            primary_disk(&[entry("D:\\"), entry("E:\\")]).as_deref(),
+            Some("D:\\")
+        );
+        assert_eq!(
+            primary_disk(&[entry("/home/anna"), entry("/")]).as_deref(),
+            Some("/")
+        );
         assert_eq!(primary_disk(&[]), None);
 
         let listing = |path: &str, entries: Vec<FsEntry>, error: Option<&str>| RemoteDir {
@@ -6222,41 +8361,103 @@ mod tests {
             loading: false,
         };
         // Nothing remembered: the drives are asked for, then the primary disk.
-        let side = |dir: &str| FilesSide { dir: dir.into(), show_hidden: true };
+        let side = |dir: &str| FilesSide {
+            dir: dir.into(),
+            show_hidden: true,
+        };
         let mut fv = FilesView::new(&FilesSide::default(), &FilesSide::default());
         assert!(!fv.local_hidden && !fv.remote_hidden);
         assert_eq!(fv.first_remote_path(), "");
-        assert_eq!(fv.remote_start_step(&RemoteDir { loading: true, ..Default::default() }), None, "still waiting");
-        assert_eq!(fv.remote_start_step(&listing("", vec![entry("C:\\"), entry("D:\\")], None)).as_deref(), Some("C:\\"));
+        assert_eq!(
+            fv.remote_start_step(&RemoteDir {
+                loading: true,
+                ..Default::default()
+            }),
+            None,
+            "still waiting"
+        );
+        assert_eq!(
+            fv.remote_start_step(&listing("", vec![entry("C:\\"), entry("D:\\")], None))
+                .as_deref(),
+            Some("C:\\")
+        );
         assert_eq!(fv.remote_start, RemoteStart::Done);
-        assert_eq!(fv.remote_start_step(&listing("", vec![entry("C:\\")], None)), None, "going to the drives later stays there");
+        assert_eq!(
+            fv.remote_start_step(&listing("", vec![entry("C:\\")], None)),
+            None,
+            "going to the drives later stays there"
+        );
 
         // A remembered folder that still exists is simply opened.
         let mut fv = FilesView::new(&FilesSide::default(), &side("D:\\Work"));
-        assert!(fv.remote_hidden && !fv.local_hidden, "hidden files are remembered per side");
+        assert!(
+            fv.remote_hidden && !fv.local_hidden,
+            "hidden files are remembered per side"
+        );
         assert_eq!(fv.first_remote_path(), "D:\\Work");
-        assert_eq!(fv.remote_start_step(&listing("D:\\Work", vec![], None)), None);
+        assert_eq!(
+            fv.remote_start_step(&listing("D:\\Work", vec![], None)),
+            None
+        );
         assert_eq!(fv.remote_start, RemoteStart::Done);
 
         // One that is gone: drives, then the primary disk.
         let mut fv = FilesView::new(&FilesSide::default(), &side("D:\\Gone"));
-        assert_eq!(fv.remote_start_step(&listing("D:\\Gone", vec![], Some("not found"))).as_deref(), Some(""));
-        assert_eq!(fv.remote_start_step(&listing("", vec![entry("C:\\")], None)).as_deref(), Some("C:\\"));
+        assert_eq!(
+            fv.remote_start_step(&listing("D:\\Gone", vec![], Some("not found")))
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            fv.remote_start_step(&listing("", vec![entry("C:\\")], None))
+                .as_deref(),
+            Some("C:\\")
+        );
     }
 
     #[test]
     fn maximised_windows_leave_full_screen_maximised() {
         let mut max = HashSet::new();
-        assert_eq!(fullscreen_commands(false, true, 1, &mut max), vec![ViewportCommand::Maximized(false), ViewportCommand::Fullscreen(true)]);
-        assert_eq!(fullscreen_commands(true, false, 1, &mut max), vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+        assert_eq!(
+            fullscreen_commands(false, true, 1, &mut max),
+            vec![
+                ViewportCommand::Maximized(false),
+                ViewportCommand::Fullscreen(true)
+            ]
+        );
+        assert_eq!(
+            fullscreen_commands(true, false, 1, &mut max),
+            vec![
+                ViewportCommand::Fullscreen(false),
+                ViewportCommand::Maximized(true)
+            ]
+        );
         assert!(max.is_empty());
-        assert_eq!(fullscreen_commands(false, false, 1, &mut max), vec![ViewportCommand::Fullscreen(true)]);
-        assert_eq!(fullscreen_commands(true, false, 1, &mut max), vec![ViewportCommand::Fullscreen(false)]);
+        assert_eq!(
+            fullscreen_commands(false, false, 1, &mut max),
+            vec![ViewportCommand::Fullscreen(true)]
+        );
+        assert_eq!(
+            fullscreen_commands(true, false, 1, &mut max),
+            vec![ViewportCommand::Fullscreen(false)]
+        );
     }
 
     fn demo_session(id: u64, machine_id: Option<&str>, cfg: &ViewerConfig) -> OpenSession {
-        let handle = SessionHandle::start(crate::net::Target::Demo, Quality::default(), false, Arc::new(|| {}));
-        OpenSession::new(id, handle, machine_id.map(str::to_string), format!("PC {id}"), Quality::default(), cfg)
+        let handle = SessionHandle::start(
+            crate::net::Target::Demo,
+            Quality::default(),
+            false,
+            Arc::new(|| {}),
+        );
+        OpenSession::new(
+            id,
+            handle,
+            machine_id.map(str::to_string),
+            format!("PC {id}"),
+            Quality::default(),
+            cfg,
+        )
     }
 
     #[test]
@@ -6271,7 +8472,10 @@ mod tests {
         ];
         assert!(sessions[0].controls_hidden, "m1 hid them last time");
         assert!(!sessions[1].controls_hidden, "shown by default");
-        assert!(!sessions[2].controls_hidden && !sessions[2].controls_loaded, "a link's key comes once live");
+        assert!(
+            !sessions[2].controls_hidden && !sessions[2].controls_loaded,
+            "a link's key comes once live"
+        );
 
         // A temporary link reads its computer's choice once the key is known, and only once.
         cfg.set_controls_hidden("host:pc", true);
@@ -6282,15 +8486,27 @@ mod tests {
         assert!(sessions[2].controls_hidden);
         sessions[2].controls_hidden = false;
         sessions[2].load_controls(&cfg);
-        assert!(!sessions[2].controls_hidden, "a switch made in the window stays");
+        assert!(
+            !sessions[2].controls_hidden,
+            "a switch made in the window stays"
+        );
 
         // Hiding them on m2 hides them in m2's connections only, and is remembered.
         assert!(apply_hidden_controls(&mut sessions, &mut cfg, "m2", true));
         assert!(sessions[1].controls_hidden && sessions[3].controls_hidden);
-        assert!(sessions[0].controls_hidden && !sessions[2].controls_hidden, "others untouched");
+        assert!(
+            sessions[0].controls_hidden && !sessions[2].controls_hidden,
+            "others untouched"
+        );
         assert!(cfg.controls_hidden("m2"));
-        assert!(!apply_hidden_controls(&mut sessions, &mut cfg, "m2", true), "nothing new to save");
-        assert!(demo_session(5, Some("m2"), &cfg).controls_hidden, "the next connection starts hidden");
+        assert!(
+            !apply_hidden_controls(&mut sessions, &mut cfg, "m2", true),
+            "nothing new to save"
+        );
+        assert!(
+            demo_session(5, Some("m2"), &cfg).controls_hidden,
+            "the next connection starts hidden"
+        );
 
         assert!(apply_hidden_controls(&mut sessions, &mut cfg, "m1", false));
         assert!(!sessions[0].controls_hidden && sessions[1].controls_hidden);
@@ -6302,12 +8518,23 @@ mod tests {
         let mut o = sample_overview();
         let now = Instant::now();
         let mut until = HashMap::new();
-        assert!(update_located(&mut until, &o, now).is_empty(), "nobody located");
+        assert!(
+            update_located(&mut until, &o, now).is_empty(),
+            "nobody located"
+        );
         o.machines[0].located = Some(10);
         o.machines[1].located = Some(crate::proto::LOCATE_SHOWN_SECS);
         let first = o.machines[0].machine.id.clone();
-        assert_eq!(update_located(&mut until, &o, now), vec![first.clone()], "time is up for the second one");
-        assert_eq!(until[&first], now + Duration::from_secs(20), "30 s from the click, not from now");
+        assert_eq!(
+            update_located(&mut until, &o, now),
+            vec![first.clone()],
+            "time is up for the second one"
+        );
+        assert_eq!(
+            until[&first],
+            now + Duration::from_secs(20),
+            "30 s from the click, not from now"
+        );
         // The next refresh: still located, but not new (no second toast or scroll).
         o.machines[0].located = Some(15);
         assert!(update_located(&mut until, &o, now + Duration::from_secs(5)).is_empty());
@@ -6320,48 +8547,106 @@ mod tests {
         assert!(update_located(&mut until, &o, now + Duration::from_secs(60)).is_empty());
         assert!(until.is_empty());
         o.machines[0].located = Some(1);
-        assert_eq!(update_located(&mut until, &o, now + Duration::from_secs(61)), vec![first]);
+        assert_eq!(
+            update_located(&mut until, &o, now + Duration::from_secs(61)),
+            vec![first]
+        );
     }
 
     #[test]
     fn closing_a_screen_window_disconnects() {
         let cfg = ViewerConfig::default();
         let mut s = demo_session(1, Some("m1"), &cfg);
-        let mon = MonitorInfo { index: 0, name: "Screen 1".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Screen 1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
         let mut layouts = LayoutStore::default();
         let ctx = egui::Context::default();
         let mut frame = |close: bool| {
-            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))), ..Default::default() };
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                ..Default::default()
+            };
             if close {
-                let info = egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() };
+                let info = egui::ViewportInfo {
+                    events: vec![egui::ViewportEvent::Close],
+                    ..Default::default()
+                };
                 raw.viewports.insert(ViewportId::ROOT, info);
             }
             let mut result = MonitorResult::Nothing;
-            let mut out = ctx.run_ui(raw, |ui| result = monitor_window(ui, &mut s, &mon, "m1", "fp", &mut layouts));
+            let mut out = ctx.run_ui(raw, |ui| {
+                result = monitor_window(ui, &mut s, &mon, "m1", "fp", &mut layouts)
+            });
             out.textures_delta.clear();
             result
         };
-        assert!(!matches!(frame(false), MonitorResult::Disconnect), "an open window stays connected");
-        assert!(matches!(frame(true), MonitorResult::Disconnect), "× ends the whole connection");
+        assert!(
+            !matches!(frame(false), MonitorResult::Disconnect),
+            "an open window stays connected"
+        );
+        assert!(
+            matches!(frame(true), MonitorResult::Disconnect),
+            "× ends the whole connection"
+        );
     }
 
     /// Keys pressed in a focused screen window (controlling), frame after
     /// frame as egui gets them, and what goes to the remote computer.
-    fn keys_sent_by_a_screen_window(frames: &[Vec<egui::Event>], modifiers: &[egui::Modifiers]) -> Vec<InputEvent> {
+    fn keys_sent_by_a_screen_window(
+        frames: &[Vec<egui::Event>],
+        modifiers: &[egui::Modifiers],
+    ) -> Vec<InputEvent> {
         let (sent, results) = screen_window_with_keys(frames, modifiers);
-        let clicked: Vec<_> = results.iter().enumerate().filter(|(_, r)| !matches!(r, MonitorResult::Nothing)).map(|(i, r)| format!("frame {i}: {r:?}")).collect();
-        assert!(clicked.is_empty(), "no button of the bar was clicked: {clicked:?}");
+        let clicked: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r, MonitorResult::Nothing))
+            .map(|(i, r)| format!("frame {i}: {r:?}"))
+            .collect();
+        assert!(
+            clicked.is_empty(),
+            "no button of the bar was clicked: {clicked:?}"
+        );
         sent
     }
 
     /// Runs a controlling screen window (controls shown) through `frames`:
     /// the input it sends and what each frame asked for (Disconnect...).
-    fn screen_window_with_keys(frames: &[Vec<egui::Event>], modifiers: &[egui::Modifiers]) -> (Vec<InputEvent>, Vec<MonitorResult>) {
+    fn screen_window_with_keys(
+        frames: &[Vec<egui::Event>],
+        modifiers: &[egui::Modifiers],
+    ) -> (Vec<InputEvent>, Vec<MonitorResult>) {
         let (handle, mut rx) = SessionHandle::recording(false);
-        let mut s = OpenSession::new(1, handle, Some("m1".into()), "PC".into(), Quality::default(), &ViewerConfig::default());
-        let mon = MonitorInfo { index: 0, name: "Screen 1".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true };
+        let mut s = OpenSession::new(
+            1,
+            handle,
+            Some("m1".into()),
+            "PC".into(),
+            Quality::default(),
+            &ViewerConfig::default(),
+        );
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Screen 1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
         let ctx = egui::Context::default();
-        let tex = ctx.load_texture("screen", egui::ColorImage::filled([4, 4], Color32::GRAY), Default::default());
+        let tex = ctx.load_texture(
+            "screen",
+            egui::ColorImage::filled([4, 4], Color32::GRAY),
+            Default::default(),
+        );
         s.textures.insert(0, (tex, 0));
         let mut layouts = LayoutStore::default();
         let mut results = Vec::new();
@@ -6369,13 +8654,23 @@ mod tests {
             let held = modifiers.get(i).copied().unwrap_or_default();
             let mut raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0))),
-                events: std::iter::once(egui::Event::ModifiersChanged(held)).chain(events.iter().cloned()).collect(),
+                events: std::iter::once(egui::Event::ModifiersChanged(held))
+                    .chain(events.iter().cloned())
+                    .collect(),
                 focused: true,
                 ..Default::default()
             };
-            raw.viewports.insert(ViewportId::ROOT, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+            raw.viewports.insert(
+                ViewportId::ROOT,
+                egui::ViewportInfo {
+                    focused: Some(true),
+                    ..Default::default()
+                },
+            );
             let mut result = MonitorResult::Nothing;
-            let mut out = ctx.run_ui(raw, |ui| result = monitor_window(ui, &mut s, &mon, "m1", "fp", &mut layouts));
+            let mut out = ctx.run_ui(raw, |ui| {
+                result = monitor_window(ui, &mut s, &mon, "m1", "fp", &mut layouts)
+            });
             out.textures_delta.clear();
             results.push(result);
         }
@@ -6391,11 +8686,20 @@ mod tests {
     }
 
     fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
-        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
     }
 
     fn remote(name: &str, down: bool) -> InputEvent {
-        InputEvent::Key { key: name.into(), down }
+        InputEvent::Key {
+            key: name.into(),
+            down,
+        }
     }
 
     #[test]
@@ -6403,10 +8707,23 @@ mod tests {
         let none = egui::Modifiers::default();
         let tab = |pressed| key_event(egui::Key::Tab, pressed, none);
         // Several presses: egui moves its own focus on Tab; that must not swallow the next one.
-        let frames = vec![vec![tab(true)], vec![tab(false)], vec![tab(true)], vec![tab(false)], vec![tab(true), tab(false)]];
+        let frames = vec![
+            vec![tab(true)],
+            vec![tab(false)],
+            vec![tab(true)],
+            vec![tab(false)],
+            vec![tab(true), tab(false)],
+        ];
         assert_eq!(
             keys_sent_by_a_screen_window(&frames, &[]),
-            vec![remote("Tab", true), remote("Tab", false), remote("Tab", true), remote("Tab", false), remote("Tab", true), remote("Tab", false)]
+            vec![
+                remote("Tab", true),
+                remote("Tab", false),
+                remote("Tab", true),
+                remote("Tab", false),
+                remote("Tab", true),
+                remote("Tab", false)
+            ]
         );
     }
 
@@ -6418,15 +8735,32 @@ mod tests {
         let none = egui::Modifiers::default();
         let press = |k: egui::Key| vec![key_event(k, true, none), key_event(k, false, none)];
         let mut frames = vec![vec![]];
-        for k in [egui::Key::Tab, egui::Key::Tab, egui::Key::ArrowRight, egui::Key::ArrowDown, egui::Key::Escape, egui::Key::Tab] {
+        for k in [
+            egui::Key::Tab,
+            egui::Key::Tab,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowDown,
+            egui::Key::Escape,
+            egui::Key::Tab,
+        ] {
             frames.push(press(k));
-            frames.push(vec![egui::Event::Text(" ".into()), key_event(egui::Key::Space, true, none), key_event(egui::Key::Space, false, none)]);
+            frames.push(vec![
+                egui::Event::Text(" ".into()),
+                key_event(egui::Key::Space, true, none),
+                key_event(egui::Key::Space, false, none),
+            ]);
             frames.push(press(egui::Key::Enter));
         }
         let sent = keys_sent_by_a_screen_window(&frames, &[]);
         let mut want = Vec::new();
         for k in ["Tab", "Tab", "ArrowRight", "ArrowDown", "Escape", "Tab"] {
-            want.extend([remote(k, true), remote(k, false), InputEvent::Text { text: " ".into() }, remote("Enter", true), remote("Enter", false)]);
+            want.extend([
+                remote(k, true),
+                remote(k, false),
+                InputEvent::Text { text: " ".into() },
+                remote("Enter", true),
+                remote("Enter", false),
+            ]);
         }
         assert_eq!(sent, want);
     }
@@ -6464,7 +8798,10 @@ mod tests {
         assert_eq!(remote_key(egui::Key::Tab), Some(("Tab", false)));
         let mut prev = egui::Modifiers::default();
         let out = map_events(
-            &[key_event(egui::Key::Tab, true, Default::default()), key_event(egui::Key::Tab, false, Default::default())],
+            &[
+                key_event(egui::Key::Tab, true, Default::default()),
+                key_event(egui::Key::Tab, false, Default::default()),
+            ],
             Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0)),
             Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0)),
             0,
@@ -6483,10 +8820,17 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut r = Reveal::default();
         r.step(Some(300.0), H, false, at(0));
-        assert!(!r.shown && r.wait(at(0)).is_none(), "nothing while the mouse is on the picture");
+        assert!(
+            !r.shown && r.wait(at(0)).is_none(),
+            "nothing while the mouse is on the picture"
+        );
         r.step(Some(1.0), H, false, at(100));
         assert!(!r.shown);
-        assert_eq!(r.wait(at(600)), Some(Duration::from_millis(510)), "looks again when the second is up");
+        assert_eq!(
+            r.wait(at(600)),
+            Some(Duration::from_millis(510)),
+            "looks again when the second is up"
+        );
         r.step(Some(2.0), H, false, at(1099));
         assert!(!r.shown, "not before a whole second");
         r.step(Some(0.0), H, false, at(1100));
@@ -6543,14 +8887,21 @@ mod tests {
         assert!(!r.shown, "gone once the mouse is on the picture");
         r.step(None, H, false, at(3300));
         r.step(None, H, false, at(5000));
-        assert!(!r.shown, "left from the middle of the picture: not the title bar");
+        assert!(
+            !r.shown,
+            "left from the middle of the picture: not the title bar"
+        );
     }
 
     #[test]
     fn shown_controls_stay_while_used_and_go_when_the_mouse_leaves() {
         const H: f32 = 1000.0;
         let t0 = Instant::now();
-        let mut r = Reveal { at_top_since: Some(t0), shown: true, ..Default::default() };
+        let mut r = Reveal {
+            at_top_since: Some(t0),
+            shown: true,
+            ..Default::default()
+        };
         r.step(Some(BAR_HEIGHT - 5.0), H, false, t0);
         assert!(r.shown, "mouse on the controls");
         r.step(Some(400.0), H, true, t0);
@@ -6567,7 +8918,10 @@ mod tests {
         assert_eq!(below(visible, None), visible);
         let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, BAR_HEIGHT));
         let cut = below(visible, Some(bar));
-        assert_eq!(cut, Rect::from_min_max(Pos2::new(0.0, BAR_HEIGHT), Pos2::new(800.0, 600.0)));
+        assert_eq!(
+            cut,
+            Rect::from_min_max(Pos2::new(0.0, BAR_HEIGHT), Pos2::new(800.0, 600.0))
+        );
         let press = egui::Event::PointerButton {
             pos: Pos2::new(400.0, 10.0),
             button: egui::PointerButton::Primary,
@@ -6575,12 +8929,28 @@ mod tests {
             modifiers: Default::default(),
         };
         let mut prev = egui::Modifiers::default();
-        assert!(map_events(&[press], visible, cut, 0, &mut prev, &mut false, Default::default(), true).is_empty());
+        assert!(
+            map_events(
+                &[press],
+                visible,
+                cut,
+                0,
+                &mut prev,
+                &mut false,
+                Default::default(),
+                true
+            )
+            .is_empty()
+        );
     }
 
     #[test]
     fn fit_keeps_aspect() {
-        let r = fit_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0)), 1920.0, 1080.0);
+        let r = fit_rect(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0)),
+            1920.0,
+            1080.0,
+        );
         assert!((r.width() / r.height() - 1920.0 / 1080.0).abs() < 0.01);
         assert_eq!(r.width(), 1000.0);
         assert_eq!(r.center(), Pos2::new(500.0, 500.0));
@@ -6603,14 +8973,32 @@ mod tests {
         assert_eq!(ids.len(), 3, "{ids:?}");
         assert!(ids.contains(&"demo-office") && !ids.contains(&"demo-srv"));
         for m in &o.machines {
-            assert!(m.machine.hostname.is_empty() && m.machine.version.is_empty() && m.machine.tags.is_empty());
-            assert!(m.stats.is_none() && m.load.is_empty() && m.activity.is_none() && m.disk_health.is_none());
+            assert!(
+                m.machine.hostname.is_empty()
+                    && m.machine.version.is_empty()
+                    && m.machine.tags.is_empty()
+            );
+            assert!(
+                m.stats.is_none()
+                    && m.load.is_empty()
+                    && m.activity.is_none()
+                    && m.disk_health.is_none()
+            );
             assert!(m.user_names.is_empty() && m.added.is_none() && m.up_to_date);
             assert!(!m.machine.os.is_empty(), "the system stays: it is the icon");
         }
-        assert!(o.users.is_empty() && o.tags.is_empty() && o.sessions.is_empty() && o.install_url.is_empty());
+        assert!(
+            o.users.is_empty()
+                && o.tags.is_empty()
+                && o.sessions.is_empty()
+                && o.install_url.is_empty()
+        );
         // Searching finds nothing technical any more (no addresses, no host names).
-        let office = o.machines.iter().find(|m| m.machine.id == "demo-office").unwrap();
+        let office = o
+            .machines
+            .iter()
+            .find(|m| m.machine.id == "demo-office")
+            .unwrap();
         assert!(matches_search(office, "office"));
     }
 
@@ -6618,12 +9006,23 @@ mod tests {
     fn sample_tags_exist_and_are_sorted() {
         let o = sample_overview();
         for m in &o.machines {
-            assert!(m.machine.tags.iter().all(|id| o.tags.iter().any(|t| t.id == *id)), "{} has an unknown tag", m.machine.name);
+            assert!(
+                m.machine
+                    .tags
+                    .iter()
+                    .all(|id| o.tags.iter().any(|t| t.id == *id)),
+                "{} has an unknown tag",
+                m.machine.name
+            );
             assert_eq!(tags_of(&m.machine, &o.tags).len(), m.machine.tags.len());
         }
         let names: Vec<_> = o.tags.iter().map(|t| t.name.to_lowercase()).collect();
         assert!(names.is_sorted());
-        assert!(o.tags.iter().all(|t| TAG_COLORS.iter().any(|(n, _)| *n == t.color)));
+        assert!(
+            o.tags
+                .iter()
+                .all(|t| TAG_COLORS.iter().any(|(n, _)| *n == t.color))
+        );
     }
 
     #[test]
@@ -6634,32 +9033,77 @@ mod tests {
         // The sample's busy one (Anna) and the reception, plus an offline
         // computer that last said it was very busy (no longer counts).
         let front = ms.iter_mut().find(|m| !m.online).unwrap();
-        front.activity = Some(Activity { mouse: 500.0, keys: 5000 });
+        front.activity = Some(Activity {
+            mouse: 500.0,
+            keys: 5000,
+        });
         let names = |ms: &[MachineView], by: bool| {
             let mut listed: Vec<&MachineView> = ms.iter().collect();
             sort_machines(&mut listed, by);
-            listed.iter().map(|m| m.machine.name.clone()).collect::<Vec<_>>()
+            listed
+                .iter()
+                .map(|m| m.machine.name.clone())
+                .collect::<Vec<_>>()
         };
-        assert_eq!(names(&ms, false), ["Accounting server", "Anna's laptop", "Design workstation", "Front desk", "Office PC"]);
+        assert_eq!(
+            names(&ms, false),
+            [
+                "Accounting server",
+                "Anna's laptop",
+                "Design workstation",
+                "Front desk",
+                "Office PC"
+            ]
+        );
         assert_eq!(
             names(&ms, true),
-            ["Anna's laptop", "Office PC", "Accounting server", "Design workstation", "Front desk"],
+            [
+                "Anna's laptop",
+                "Office PC",
+                "Accounting server",
+                "Design workstation",
+                "Front desk"
+            ],
             "busiest first, then the other online ones by name, offline last"
         );
         // An online computer from an older helper (nothing known) comes after
         // the ones that said nobody is at them, still before offline ones.
-        ms.iter_mut().find(|m| m.machine.name == "Accounting server").unwrap().activity = None;
-        assert_eq!(names(&ms, true), ["Anna's laptop", "Office PC", "Design workstation", "Accounting server", "Front desk"]);
+        ms.iter_mut()
+            .find(|m| m.machine.name == "Accounting server")
+            .unwrap()
+            .activity = None;
+        assert_eq!(
+            names(&ms, true),
+            [
+                "Anna's laptop",
+                "Office PC",
+                "Design workstation",
+                "Accounting server",
+                "Front desk"
+            ]
+        );
     }
 
     #[test]
     fn the_system_icon_shows_activity_only_while_online() {
         let o = sample_overview();
-        let anna = o.machines.iter().find(|m| m.machine.id == "demo-anna").unwrap();
-        let ubuntu = o.machines.iter().find(|m| m.machine.id == "demo-ubuntu").unwrap();
+        let anna = o
+            .machines
+            .iter()
+            .find(|m| m.machine.id == "demo-anna")
+            .unwrap();
+        let ubuntu = o
+            .machines
+            .iter()
+            .find(|m| m.machine.id == "demo-ubuntu")
+            .unwrap();
         let fill = activity_fill(anna).unwrap();
         assert!(fill.r() > 200 && fill.g() < 60, "busy = red: {fill:?}");
-        assert_eq!(activity_fill(ubuntu), Some(Color32::from_rgb(14, 14, 16)), "nobody = black");
+        assert_eq!(
+            activity_fill(ubuntu),
+            Some(Color32::from_rgb(14, 14, 16)),
+            "nobody = black"
+        );
         let mut offline = anna.clone();
         offline.online = false;
         assert_eq!(activity_fill(&offline), None);
@@ -6669,15 +9113,23 @@ mod tests {
     fn sort_by_activity_is_remembered_and_off_for_older_settings() {
         let cfg: ViewerConfig = serde_json::from_str("{}").unwrap();
         assert!(!cfg.sort_by_activity);
-        let cfg = ViewerConfig { sort_by_activity: true, ..Default::default() };
-        let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        let cfg = ViewerConfig {
+            sort_by_activity: true,
+            ..Default::default()
+        };
+        let back: ViewerConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(back.sort_by_activity);
     }
 
     #[test]
     fn control_on_an_open_computer_raises_its_windows_instead_of_reconnecting() {
         let ctx = egui::Context::default();
-        let opts = ViewerOptions { screenshot: Some(PathBuf::from("unused.png")), demo: true, ..Default::default() };
+        let opts = ViewerOptions {
+            screenshot: Some(PathBuf::from("unused.png")),
+            demo: true,
+            ..Default::default()
+        };
         let mut app = ViewerApp::new(&ctx, opts);
         app.sessions.clear();
         let m = sample_overview().machines[0].machine.clone();
@@ -6706,7 +9158,10 @@ mod tests {
 
     /// An app with no settings file, signed in to `server` (nothing listens there).
     fn signed_in_app(ctx: &egui::Context, server: &str) -> ViewerApp {
-        let opts = ViewerOptions { screenshot: Some(PathBuf::from("unused.png")), ..Default::default() };
+        let opts = ViewerOptions {
+            screenshot: Some(PathBuf::from("unused.png")),
+            ..Default::default()
+        };
         let mut app = ViewerApp::new(ctx, opts);
         app.demo = false;
         app.sessions.clear();
@@ -6739,10 +9194,19 @@ mod tests {
     /// Draws the computer list and the details card for a few frames, then
     /// right-clicks just above-right of where `target` was drawn; returns
     /// the text of the frames after the click.
-    fn right_click_text(app: &mut ViewerApp, ctx: &egui::Context, target: &str, offset: Vec2) -> String {
+    fn right_click_text(
+        app: &mut ViewerApp,
+        ctx: &egui::Context,
+        target: &str,
+        offset: Vec2,
+    ) -> String {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0));
         let frame = |app: &mut ViewerApp, events: Vec<egui::Event>| {
-            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(raw, |ui| {
                 app.machine_list(ui);
                 app.central(ui);
@@ -6752,10 +9216,18 @@ mod tests {
         };
         let mut at = None;
         for _ in 0..3 {
-            at = frame(app, Vec::new()).into_iter().find(|(t, _)| t == target).map(|(_, p)| p);
+            at = frame(app, Vec::new())
+                .into_iter()
+                .find(|(t, _)| t == target)
+                .map(|(_, p)| p);
         }
         let at = at.unwrap_or_else(|| panic!("{target} is not drawn")) + offset;
-        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
         frame(app, vec![egui::Event::PointerMoved(at)]);
         frame(app, vec![button(true)]);
         frame(app, vec![button(false)]);
@@ -6779,26 +9251,45 @@ mod tests {
             app.search = search.into();
             let mut seen = String::new();
             for _ in 0..2 {
-                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
                 let mut out = ctx.run_ui(raw, |ui| app.machine_list(ui));
                 out.textures_delta.clear();
-                seen = drawn_texts(&out).into_iter().map(|(t, _)| t + "\n").collect();
+                seen = drawn_texts(&out)
+                    .into_iter()
+                    .map(|(t, _)| t + "\n")
+                    .collect();
             }
             (seen, app.search)
         };
         let full = sample_overview();
         assert!(full.machines.len() >= FEW_COMPUTERS);
         let (seen, _) = texts(full.clone(), "");
-        assert!(seen.contains("Search computers") && seen.contains("ONLINE OF"), "{seen}");
+        assert!(
+            seen.contains("Search computers") && seen.contains("ONLINE OF"),
+            "{seen}"
+        );
 
         for role in ["admin", "user"] {
             let mut few = overview_as("Anna", role);
             few.machines.truncate(FEW_COMPUTERS - 1);
             let (seen, search) = texts(few, "nothing matches this");
-            assert!(!seen.contains("Search computers") && !seen.contains("ONLINE OF"), "{role}: {seen}");
-            assert!(search.is_empty(), "a search left from a longer list would hide computers with no box to clear it");
+            assert!(
+                !seen.contains("Search computers") && !seen.contains("ONLINE OF"),
+                "{role}: {seen}"
+            );
+            assert!(
+                search.is_empty(),
+                "a search left from a longer list would hide computers with no box to clear it"
+            );
             for m in full.machines.iter().take(FEW_COMPUTERS - 1) {
-                assert!(seen.contains(&m.machine.name), "{role}: {} is listed", m.machine.name);
+                assert!(
+                    seen.contains(&m.machine.name),
+                    "{role}: {} is listed",
+                    m.machine.name
+                );
             }
         }
     }
@@ -6808,17 +9299,30 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
         let mut o = overview_as("Anna", "user");
-        let asleep = o.machines.iter().find(|m| m.can_wake).expect("a sleeping sample computer").machine.name.clone();
+        let asleep = o
+            .machines
+            .iter()
+            .find(|m| m.can_wake)
+            .expect("a sleeping sample computer")
+            .machine
+            .name
+            .clone();
         app.overview = Some(o.clone());
         let seen = right_click_text(&mut app, &ctx, &asleep, Vec2::new(10.0, 5.0));
         assert!(seen.contains("Wake up"), "{seen}");
-        assert!(!seen.contains("Rename"), "renaming stays with administrators: {seen}");
+        assert!(
+            !seen.contains("Rename"),
+            "renaming stays with administrators: {seen}"
+        );
 
         // Administrators get it too, next to their own items.
         o.role = "admin".into();
         app.overview = Some(o);
         let seen = right_click_text(&mut app, &ctx, &asleep, Vec2::new(10.0, 5.0));
-        assert!(seen.contains("Wake up") && seen.contains("Rename"), "{seen}");
+        assert!(
+            seen.contains("Wake up") && seen.contains("Rename"),
+            "{seen}"
+        );
     }
 
     #[test]
@@ -6827,11 +9331,22 @@ mod tests {
         for role in ["user", "admin"] {
             let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
             let o = overview_as("Anna", role);
-            let mon = o.machines.iter().find(|m| m.machine.id == "demo-anna").unwrap().machine.monitors[0].clone();
+            let mon = o
+                .machines
+                .iter()
+                .find(|m| m.machine.id == "demo-anna")
+                .unwrap()
+                .machine
+                .monitors[0]
+                .clone();
             app.overview = Some(o);
             app.selected = Some("demo-anna".into());
             // People see "Screen 1", administrators the monitor's name and size.
-            let target = if role == "user" { "Screen 1 · main".to_string() } else { format!("{} · main", mon.label()) };
+            let target = if role == "user" {
+                "Screen 1 · main".to_string()
+            } else {
+                format!("{} · main", mon.label())
+            };
             // Above the screen's name, inside its picture.
             let seen = right_click_text(&mut app, &ctx, &target, Vec2::new(20.0, -30.0));
             let menu = seen.contains("Take screenshot") && seen.contains("Forget window position");
@@ -6851,7 +9366,12 @@ mod tests {
         // "Add account": the administrator is kept, the sign-in card comes with the same server.
         app.add_account();
         assert!(!app.signed_in());
-        assert!(app.overview.is_none() && app.selected.is_none() && app.tag_filter.is_empty() && app.search.is_empty());
+        assert!(
+            app.overview.is_none()
+                && app.selected.is_none()
+                && app.tag_filter.is_empty()
+                && app.search.is_empty()
+        );
         assert_eq!(app.server_input, "http://127.0.0.1:9");
         assert_eq!(app.cfg.accounts.len(), 1);
         assert_eq!(app.cfg.accounts[0].label(), "Administrator · 127.0.0.1:9");
@@ -6871,9 +9391,15 @@ mod tests {
         assert_eq!(app.cfg.server_url, "http://127.0.0.1:9");
         assert_eq!(app.cfg.admin_token.as_deref(), Some("token-a"));
         assert_eq!(app.cfg.user_name, "");
-        assert!(app.overview.is_none(), "nothing of Anna's list is shown for the administrator");
+        assert!(
+            app.overview.is_none(),
+            "nothing of Anna's list is shown for the administrator"
+        );
         assert!(app.selected.is_none());
-        assert!(app.job_overview.is_some(), "the administrator's list is asked for at once");
+        assert!(
+            app.job_overview.is_some(),
+            "the administrator's list is asked for at once"
+        );
         assert_eq!(app.cfg.accounts.len(), 1);
         assert_eq!(app.cfg.accounts[0].label(), "Anna · 127.0.0.1:7");
         assert!(!app.cfg.accounts[0].admin);
@@ -6888,7 +9414,10 @@ mod tests {
         assert_eq!(app.cfg.accounts.len(), 1);
         app.switch_account(&ctx, 0);
         assert_eq!(app.cfg.admin_token.as_deref(), Some("token-b"));
-        assert!(app.cfg.accounts.is_empty(), "the signed-out administrator is not remembered");
+        assert!(
+            app.cfg.accounts.is_empty(),
+            "the signed-out administrator is not remembered"
+        );
     }
 
     #[test]
@@ -6930,37 +9459,104 @@ mod tests {
         let o = sample_overview();
         let shown = |filter: &[&str]| -> Vec<String> {
             let f: HashSet<String> = filter.iter().map(|t| t.to_string()).collect();
-            o.machines.iter().filter(|m| matches_tags(m, &f)).map(|m| m.machine.id.clone()).collect()
+            o.machines
+                .iter()
+                .filter(|m| matches_tags(m, &f))
+                .map(|m| m.machine.id.clone())
+                .collect()
         };
         assert_eq!(shown(&[]).len(), o.machines.len(), "nothing picked: all");
         assert_eq!(shown(&["demo-tag-wol"]), ["demo-office", "demo-front"]);
-        assert_eq!(shown(&["demo-tag-wol", "demo-tag-office"]), ["demo-office", "demo-front"]);
-        assert_eq!(shown(&["demo-tag-wol", "demo-tag-servers"]), Vec::<String>::new(), "all picked tags, not any");
+        assert_eq!(
+            shown(&["demo-tag-wol", "demo-tag-office"]),
+            ["demo-office", "demo-front"]
+        );
+        assert_eq!(
+            shown(&["demo-tag-wol", "demo-tag-servers"]),
+            Vec::<String>::new(),
+            "all picked tags, not any"
+        );
     }
 
     #[test]
     fn tag_changes_show_in_the_list_at_once() {
         let mut o = sample_overview();
-        let tags = |o: &Overview, id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().machine.tags.clone();
-        apply_tag_op(&mut o, &TagOp::Set { machine: "demo-anna".into(), tags: vec!["demo-tag-wol".into()] }, "");
+        let tags = |o: &Overview, id: &str| {
+            o.machines
+                .iter()
+                .find(|m| m.machine.id == id)
+                .unwrap()
+                .machine
+                .tags
+                .clone()
+        };
+        apply_tag_op(
+            &mut o,
+            &TagOp::Set {
+                machine: "demo-anna".into(),
+                tags: vec!["demo-tag-wol".into()],
+            },
+            "",
+        );
         assert_eq!(tags(&o, "demo-anna"), ["demo-tag-wol"]);
-        let op = TagOp::Create { name: "Accounting".into(), color: "amber".into(), put_on: Some("demo-anna".into()) };
+        let op = TagOp::Create {
+            name: "Accounting".into(),
+            color: "amber".into(),
+            put_on: Some("demo-anna".into()),
+        };
         apply_tag_op(&mut o, &op, "new");
         assert_eq!(o.tags[0].name, "Accounting", "kept sorted");
         assert_eq!(tags(&o, "demo-anna"), ["demo-tag-wol", "new"]);
-        apply_tag_op(&mut o, &TagOp::Edit { id: "new".into(), name: "Zebra".into(), color: "pink".into() }, "");
-        assert_eq!((o.tags.last().unwrap().name.as_str(), o.tags.last().unwrap().color.as_str()), ("Zebra", "pink"));
-        apply_tag_op(&mut o, &TagOp::Delete { id: "demo-tag-wol".into() }, "");
+        apply_tag_op(
+            &mut o,
+            &TagOp::Edit {
+                id: "new".into(),
+                name: "Zebra".into(),
+                color: "pink".into(),
+            },
+            "",
+        );
+        assert_eq!(
+            (
+                o.tags.last().unwrap().name.as_str(),
+                o.tags.last().unwrap().color.as_str()
+            ),
+            ("Zebra", "pink")
+        );
+        apply_tag_op(
+            &mut o,
+            &TagOp::Delete {
+                id: "demo-tag-wol".into(),
+            },
+            "",
+        );
         assert!(o.tags.iter().all(|t| t.id != "demo-tag-wol"));
-        assert!(o.machines.iter().all(|m| !m.machine.tags.contains(&"demo-tag-wol".to_string())), "gone from every computer");
+        assert!(
+            o.machines
+                .iter()
+                .all(|m| !m.machine.tags.contains(&"demo-tag-wol".to_string())),
+            "gone from every computer"
+        );
         assert_eq!(tags(&o, "demo-anna"), ["new"]);
     }
 
     #[test]
     fn tag_text_stays_readable() {
-        let amber = tag_color(&Tag { id: String::new(), name: String::new(), color: "amber".into() });
-        let blue = tag_color(&Tag { id: String::new(), name: String::new(), color: "indigo".into() });
-        assert_eq!(text_on(amber), Color32::from_rgb(20, 20, 24), "dark on amber");
+        let amber = tag_color(&Tag {
+            id: String::new(),
+            name: String::new(),
+            color: "amber".into(),
+        });
+        let blue = tag_color(&Tag {
+            id: String::new(),
+            name: String::new(),
+            color: "indigo".into(),
+        });
+        assert_eq!(
+            text_on(amber),
+            Color32::from_rgb(20, 20, 24),
+            "dark on amber"
+        );
         assert_eq!(text_on(blue), Color32::WHITE);
     }
 
@@ -6975,7 +9571,11 @@ mod tests {
             v.input = c.into();
             assert_eq!(v.submit().as_deref(), Some(c));
         }
-        assert_eq!(v.history, vec!["ls", "uptime", "df -h"], "a repeat is kept once");
+        assert_eq!(
+            v.history,
+            vec!["ls", "uptime", "df -h"],
+            "a repeat is kept once"
+        );
         assert!(v.input.is_empty());
 
         v.input = "half typed".into();
@@ -7010,7 +9610,10 @@ mod tests {
         assert_eq!(v.history.len(), SHELL_HISTORY);
         assert_eq!(v.history[0], "echo 20");
         let saved = serde_json::to_string(&ViewerConfig::default()).unwrap();
-        assert!(!saved.contains("shell"), "nothing about shells is saved: {saved}");
+        assert!(
+            !saved.contains("shell"),
+            "nothing about shells is saved: {saved}"
+        );
     }
 
     /// A shell window drawn headless, on the demo session (its shell is this
@@ -7030,14 +9633,31 @@ mod tests {
     #[cfg(unix)]
     impl ShellHarness {
         fn new() -> Self {
-            let handle = SessionHandle::start(crate::net::Target::Demo, Quality::default(), false, Arc::new(|| {}));
-            ShellHarness { ctx: egui::Context::default(), view: ShellView::new(1), handle, start: Instant::now() }
+            let handle = SessionHandle::start(
+                crate::net::Target::Demo,
+                Quality::default(),
+                false,
+                Arc::new(|| {}),
+            );
+            ShellHarness {
+                ctx: egui::Context::default(),
+                view: ShellView::new(1),
+                handle,
+                start: Instant::now(),
+            }
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
             let time = Some(self.start.elapsed().as_secs_f64());
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SHELL_SIZE)), time, events, ..Default::default() };
-            let mut out = self.ctx.run_ui(raw, |ui| shell_ui(ui, &mut self.view, &self.handle, 7));
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SHELL_SIZE)),
+                time,
+                events,
+                ..Default::default()
+            };
+            let mut out = self
+                .ctx
+                .run_ui(raw, |ui| shell_ui(ui, &mut self.view, &self.handle, 7));
             out.textures_delta.clear();
             out.shapes
         }
@@ -7046,7 +9666,11 @@ mod tests {
         fn wait(&mut self, what: &str, done: impl Fn(&crate::net::ShellLog) -> bool) {
             let until = Instant::now() + Duration::from_secs(15);
             while !done(&self.handle.shared.lock().unwrap().shell) {
-                assert!(Instant::now() < until, "waited too long for {what}: {:?}", self.handle.shared.lock().unwrap().shell.text());
+                assert!(
+                    Instant::now() < until,
+                    "waited too long for {what}: {:?}",
+                    self.handle.shared.lock().unwrap().shell.text()
+                );
                 self.frame(vec![]);
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -7068,13 +9692,20 @@ mod tests {
         }
 
         fn focused(&self) -> bool {
-            self.ctx.memory(|m| m.has_focus(egui::Id::unique(("farlink-shell-input", 7u64))))
+            self.ctx
+                .memory(|m| m.has_focus(egui::Id::unique(("farlink-shell-input", 7u64))))
         }
 
         /// Types a line and presses Enter.
         fn enter(&mut self, line: &str) {
             self.frame(vec![egui::Event::Text(line.into())]);
-            self.frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            self.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
         }
 
         /// Where the transcript ends on screen (its text is one galley).
@@ -7083,7 +9714,9 @@ mod tests {
             shapes
                 .iter()
                 .find_map(|c| match &c.shape {
-                    egui::Shape::Text(t) if t.galley.text().contains("line 0\n") => Some(t.pos.y + t.galley.size().y),
+                    egui::Shape::Text(t) if t.galley.text().contains("line 0\n") => {
+                        Some(t.pos.y + t.galley.size().y)
+                    }
                     _ => None,
                 })
                 .expect("transcript drawn")
@@ -7096,7 +9729,10 @@ mod tests {
         let mut h = ShellHarness::new();
         h.frame(vec![]);
         let h = h.ready();
-        assert!(h.focused(), "the command line has the keyboard as soon as it can be used");
+        assert!(
+            h.focused(),
+            "the command line has the keyboard as soon as it can be used"
+        );
     }
 
     #[cfg(unix)]
@@ -7105,13 +9741,20 @@ mod tests {
         let mut h = ShellHarness::new().ready();
         h.enter("echo first-$((40+2))");
         assert!(h.view.input.is_empty(), "the line is emptied");
-        h.wait("the first command", |l| l.running.is_none() && l.text().contains("first-42\n"));
+        h.wait("the first command", |l| {
+            l.running.is_none() && l.text().contains("first-42\n")
+        });
         assert!(h.focused(), "the line keeps the keyboard after Enter");
         // The second Enter used to do nothing.
         h.enter("echo second-$((40+3))");
-        h.wait("the second command", |l| l.running.is_none() && l.text().contains("second-43\n"));
+        h.wait("the second command", |l| {
+            l.running.is_none() && l.text().contains("second-43\n")
+        });
         let text = h.handle.shared.lock().unwrap().shell.text();
-        assert!(text.find("first-42").unwrap() < text.find("second-43").unwrap(), "output is added below: {text}");
+        assert!(
+            text.find("first-42").unwrap() < text.find("second-43").unwrap(),
+            "output is added below: {text}"
+        );
     }
 
     #[cfg(unix)]
@@ -7123,10 +9766,16 @@ mod tests {
         {
             let sh = h.handle.shared.lock().unwrap();
             assert_eq!(sh.shell.running, None, "htop was not started");
-            assert!(sh.shell.text().contains("[htop needs a full terminal"), "{}", sh.shell.text());
+            assert!(
+                sh.shell.text().contains("[htop needs a full terminal"),
+                "{}",
+                sh.shell.text()
+            );
         }
         h.enter("echo next-$((1+1))");
-        h.wait("the next command", |l| l.running.is_none() && l.text().contains("next-2\n"));
+        h.wait("the next command", |l| {
+            l.running.is_none() && l.text().contains("next-2\n")
+        });
     }
 
     #[cfg(unix)]
@@ -7136,7 +9785,8 @@ mod tests {
         {
             let mut sh = h.handle.shared.lock().unwrap();
             for i in 0..200 {
-                sh.shell.push(crate::net::ShellText::Out, &format!("line {i}\n"));
+                sh.shell
+                    .push(crate::net::ShellText::Out, &format!("line {i}\n"));
             }
         }
         h.settle();
@@ -7156,15 +9806,31 @@ mod tests {
         }
         h.settle();
         let up = h.transcript_bottom();
-        assert!(up > SHELL_SIZE.y * 3.0, "scrolled up: transcript ends at {up}");
-        h.handle.shared.lock().unwrap().shell.push(crate::net::ShellText::Out, "more\n");
+        assert!(
+            up > SHELL_SIZE.y * 3.0,
+            "scrolled up: transcript ends at {up}"
+        );
+        h.handle
+            .shared
+            .lock()
+            .unwrap()
+            .shell
+            .push(crate::net::ShellText::Out, "more\n");
         h.settle();
-        assert!(h.transcript_bottom() > SHELL_SIZE.y * 3.0, "output arriving keeps the place");
+        assert!(
+            h.transcript_bottom() > SHELL_SIZE.y * 3.0,
+            "output arriving keeps the place"
+        );
         // Enter goes to the end, and the command's output stays in view.
         h.enter("echo after-enter");
-        h.wait("the command", |l| l.running.is_none() && l.text().contains("after-enter\n"));
+        h.wait("the command", |l| {
+            l.running.is_none() && l.text().contains("after-enter\n")
+        });
         h.settle();
         let end = h.transcript_bottom();
-        assert!(end < SHELL_SIZE.y, "Enter shows the end: transcript ends at {end}");
+        assert!(
+            end < SHELL_SIZE.y,
+            "Enter shows the end: transcript ends at {end}"
+        );
     }
 }

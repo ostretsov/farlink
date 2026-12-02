@@ -43,9 +43,17 @@ pub struct WakeInfo {
 
 impl WakeInfo {
     /// From a helper's latest stats; `None` when it told no MAC (older helpers).
-    pub fn from_stats(stats: &crate::sysstat::SystemStats, public: Option<String>) -> Option<WakeInfo> {
+    pub fn from_stats(
+        stats: &crate::sysstat::SystemStats,
+        public: Option<String>,
+    ) -> Option<WakeInfo> {
         let mut macs: Vec<String> = Vec::new();
-        for m in stats.ifaces.iter().filter_map(|i| i.mac.as_deref()).filter_map(parse_mac) {
+        for m in stats
+            .ifaces
+            .iter()
+            .filter_map(|i| i.mac.as_deref())
+            .filter_map(parse_mac)
+        {
             let m = format_mac(m);
             if !macs.contains(&m) {
                 macs.push(m);
@@ -54,7 +62,11 @@ impl WakeInfo {
         if macs.is_empty() {
             return None;
         }
-        Some(WakeInfo { macs, nets: own_nets(stats), public })
+        Some(WakeInfo {
+            macs,
+            nets: own_nets(stats),
+            public,
+        })
     }
 
     /// Directed broadcast addresses of its networks.
@@ -72,7 +84,11 @@ impl WakeInfo {
 
 /// Every IPv4 network of a helper's cards (`192.168.1.20/24`).
 pub fn own_nets(stats: &crate::sysstat::SystemStats) -> Vec<String> {
-    stats.ifaces.iter().flat_map(|i| i.nets.iter().cloned()).collect()
+    stats
+        .ifaces
+        .iter()
+        .flat_map(|i| i.nets.iter().cloned())
+        .collect()
 }
 
 /// How a helper that is awake can reach a sleeping computer.
@@ -123,7 +139,10 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
 
 /// Lowercase, colons.
 pub fn format_mac(mac: [u8; 6]) -> String {
-    mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// The packet that wakes the card `mac`: 6 × `FF`, then the MAC 16 times.
@@ -198,7 +217,9 @@ pub fn send(macs: &[String], to: &[String], own_nets: &[String]) -> Result<usize
     let mut last_err = String::new();
     for (src, mut dst) in plan {
         dst.dedup();
-        let sock = match UdpSocket::bind(SocketAddr::from((src, 0))).and_then(|s| s.set_broadcast(true).map(|_| s)) {
+        let sock = match UdpSocket::bind(SocketAddr::from((src, 0)))
+            .and_then(|s| s.set_broadcast(true).map(|_| s))
+        {
             Ok(s) => s,
             Err(e) => {
                 last_err = format!("{src}: {e}");
@@ -217,7 +238,11 @@ pub fn send(macs: &[String], to: &[String], own_nets: &[String]) -> Result<usize
         }
     }
     if sent == 0 {
-        return Err(if last_err.is_empty() { "nothing to send from".into() } else { last_err });
+        return Err(if last_err.is_empty() {
+            "nothing to send from".into()
+        } else {
+            last_err
+        });
     }
     Ok(sent)
 }
@@ -236,16 +261,34 @@ mod tests {
         for i in 0..16 {
             assert_eq!(&p[6 + i * 6..12 + i * 6], &mac);
         }
-        for bad in ["", "aa:bb:cc:dd:ee", "aa:bb:cc:dd:ee:ff:00", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "01:00:5e:00:00:01", "aa:bb:cc:dd:ee:gg", "a:bb:cc:dd:ee:ff"] {
+        for bad in [
+            "",
+            "aa:bb:cc:dd:ee",
+            "aa:bb:cc:dd:ee:ff:00",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "01:00:5e:00:00:01",
+            "aa:bb:cc:dd:ee:gg",
+            "a:bb:cc:dd:ee:ff",
+        ] {
             assert_eq!(parse_mac(bad), None, "{bad}");
         }
     }
 
     #[test]
     fn networks_and_broadcasts() {
-        assert_eq!(broadcast_of("192.168.1.20/24"), Some(Ipv4Addr::new(192, 168, 1, 255)));
-        assert_eq!(broadcast_of("10.1.2.3/16"), Some(Ipv4Addr::new(10, 1, 255, 255)));
-        assert_eq!(broadcast_of("172.16.5.9/22"), Some(Ipv4Addr::new(172, 16, 7, 255)));
+        assert_eq!(
+            broadcast_of("192.168.1.20/24"),
+            Some(Ipv4Addr::new(192, 168, 1, 255))
+        );
+        assert_eq!(
+            broadcast_of("10.1.2.3/16"),
+            Some(Ipv4Addr::new(10, 1, 255, 255))
+        );
+        assert_eq!(
+            broadcast_of("172.16.5.9/22"),
+            Some(Ipv4Addr::new(172, 16, 7, 255))
+        );
         assert_eq!(broadcast_of("10.0.0.1/32"), None);
         assert_eq!(broadcast_of("10.0.0.1/31"), None);
         assert_eq!(broadcast_of("10.0.0.1"), None);
@@ -266,15 +309,27 @@ mod tests {
         let target = info(&["192.168.1.20/24"], Some("203.0.113.7"));
         let nets = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // Same network, other address: the broadcast gets there.
-        assert_eq!(reach(&target, &nets(&["10.0.0.5/8", "192.168.1.77/24"]), None), Some(Reach::SameNet));
+        assert_eq!(
+            reach(&target, &nets(&["10.0.0.5/8", "192.168.1.77/24"]), None),
+            Some(Reach::SameNet)
+        );
         // Same numbers, other prefix: not the same network.
         assert_eq!(reach(&target, &nets(&["192.168.1.77/16"]), None), None);
         // Another subnet behind the same router: worth a try.
-        assert_eq!(reach(&target, &nets(&["192.168.2.5/24"]), Some("203.0.113.7")), Some(Reach::SamePublic));
+        assert_eq!(
+            reach(&target, &nets(&["192.168.2.5/24"]), Some("203.0.113.7")),
+            Some(Reach::SamePublic)
+        );
         assert!(Reach::SameNet < Reach::SamePublic);
         // Somewhere else entirely.
-        assert_eq!(reach(&target, &nets(&["192.168.2.5/24"]), Some("198.51.100.1")), None);
-        assert_eq!(reach(&info(&[], None), &nets(&["192.168.1.5/24"]), None), None);
+        assert_eq!(
+            reach(&target, &nets(&["192.168.2.5/24"]), Some("198.51.100.1")),
+            None
+        );
+        assert_eq!(
+            reach(&info(&[], None), &nets(&["192.168.1.5/24"]), None),
+            None
+        );
         assert_eq!(target.broadcasts(), ["192.168.1.255"]);
     }
 
@@ -288,8 +343,17 @@ mod tests {
                     mac: Some("AA:BB:CC:DD:EE:FF".into()),
                     nets: vec!["192.168.1.20/24".into()],
                 },
-                NetIface { name: "wg0".into(), addrs: vec!["10.8.0.2".into()], mac: None, nets: vec!["10.8.0.2/32".into()] },
-                NetIface { name: "eth1".into(), mac: Some("aa:bb:cc:dd:ee:ff".into()), ..Default::default() },
+                NetIface {
+                    name: "wg0".into(),
+                    addrs: vec!["10.8.0.2".into()],
+                    mac: None,
+                    nets: vec!["10.8.0.2/32".into()],
+                },
+                NetIface {
+                    name: "eth1".into(),
+                    mac: Some("aa:bb:cc:dd:ee:ff".into()),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };

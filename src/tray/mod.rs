@@ -14,9 +14,9 @@ use linux as imp;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::icon_from_rgba;
-#[cfg(windows)]
 use windows as imp;
+#[cfg(windows)]
+pub(crate) use windows::icon_from_rgba;
 
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

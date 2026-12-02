@@ -42,6 +42,60 @@ const APP_CSS: &str = include_str!("web/app.css");
 const ICON_SVG: &str = include_str!("web/icon.svg");
 const ADMIN_JS: &str = include_str!("web/admin.js");
 const VIEWER_JS: &str = include_str!("web/viewer.js");
+const HEADER_HTML: &str = include_str!("web/header.html");
+const NAV_JS: &str = include_str!("web/nav.js");
+
+/// The pages of the web admin's top menu, in order: (address, label, hover text).
+const NAV_PAGES: [(&str, &str, &str); 5] = [
+    ("/", "Computers", "Every computer and how to add one"),
+    (
+        "/users",
+        "Users",
+        "Accounts, temporary links and who is connected now",
+    ),
+    (
+        "/logs",
+        "Installation logs",
+        "What the installer and helper updates showed on each computer",
+    ),
+    (
+        "/audit",
+        "Audit log",
+        "Who connected to which computer and what they did there",
+    ),
+    (
+        "/version",
+        "Version",
+        "This relay server's version and updates",
+    ),
+];
+
+/// `html` with its `<!--header-->` replaced by the top bar shared by every
+/// page, the menu item for `active` marked as the current page.
+fn with_header(html: &str, active: &str) -> String {
+    let nav: String = NAV_PAGES
+        .iter()
+        .map(|(href, label, title)| {
+            let current = if *href == active {
+                r#" class="active" aria-current="page""#
+            } else {
+                ""
+            };
+            format!(r#"<a href="{href}"{current} title="{title}">{label}</a>"#)
+        })
+        .collect::<Vec<_>>()
+        .join("\n    ");
+    html.replacen("<!--header-->", &HEADER_HTML.replace("<!--nav-->", &nav), 1)
+}
+
+/// The admin page (Computers, Users and Version are its parts) and the log pages.
+fn page(path: &'static str) -> Html<String> {
+    Html(match path {
+        "/logs" => with_header(LOGS_HTML, path),
+        "/audit" => with_header(AUDIT_HTML, path),
+        _ => with_header(ADMIN_HTML, path),
+    })
+}
 
 /// Files that may be downloaded from the releases folder.
 const PUBLISHED_APPS: [&str; 3] = ["farlink-host", "farlink", crate::util::DEB_APP];
@@ -163,8 +217,16 @@ pub fn update_log_id(machine_id: &str, version: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(24)
         .collect();
-    let v = if v.is_empty() { "latest".to_string() } else { v };
-    let m: String = machine_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
+    let v = if v.is_empty() {
+        "latest".to_string()
+    } else {
+        v
+    };
+    let m: String = machine_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(32)
+        .collect();
     format!("update-{m}-{v}")
 }
 
@@ -499,7 +561,11 @@ impl Relay {
                     if nets.is_empty() {
                         return None;
                     }
-                    Some((crate::wake::reach(&info, &nets, a.public.as_deref())?, id, a))
+                    Some((
+                        crate::wake::reach(&info, &nets, a.public.as_deref())?,
+                        id,
+                        a,
+                    ))
                 })
                 .collect();
             near.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
@@ -525,7 +591,11 @@ impl Relay {
         let names: Vec<String> = self.read_store(|s| {
             senders
                 .iter()
-                .map(|id| s.machines.get(id).map_or_else(|| id.clone(), |m| m.name.clone()))
+                .map(|id| {
+                    s.machines
+                        .get(id)
+                        .map_or_else(|| id.clone(), |m| m.name.clone())
+                })
                 .collect()
         });
         log::info!("waking {machine_id} via {}", names.join(", "));
@@ -559,7 +629,12 @@ impl Relay {
     pub fn log_update_failure(&self, machine_id: &str, version: &str, error: &str, log: &str) {
         let Some((hostname, os, person)) = self.read_store(|s| {
             s.machines.get(machine_id).map(|m| {
-                let people: Vec<String> = m.users.iter().filter_map(|u| s.users.get(u)).map(|u| u.name.clone()).collect();
+                let people: Vec<String> = m
+                    .users
+                    .iter()
+                    .filter_map(|u| s.users.get(u))
+                    .map(|u| u.name.clone())
+                    .collect();
                 (m.hostname.clone(), m.os.clone(), people.join(", "))
             })
         }) else {
@@ -567,7 +642,14 @@ impl Relay {
         };
         let id = update_log_id(machine_id, version);
         let text = if log.trim().is_empty() {
-            format!("Update to {} failed\n(this helper sends no details)\n\nerror:\n  {error}\n", if version.is_empty() { "the published version" } else { version })
+            format!(
+                "Update to {} failed\n(this helper sends no details)\n\nerror:\n  {error}\n",
+                if version.is_empty() {
+                    "the published version"
+                } else {
+                    version
+                }
+            )
         } else {
             log.to_string()
         };
@@ -578,7 +660,10 @@ impl Relay {
             os: &os,
             text: &text,
         };
-        if let Err(e) = self.install_logs.append_for(&id, "", &person, &part, now_secs(), Some(machine_id)) {
+        if let Err(e) =
+            self.install_logs
+                .append_for(&id, "", &person, &part, now_secs(), Some(machine_id))
+        {
             log::warn!("saving the update log of {machine_id}: {e:#}");
         }
     }
@@ -795,12 +880,26 @@ impl Relay {
     /// Restart or switch off an online computer: its helper runs the system's
     /// command and says whether it was taken. No answer = a helper too old
     /// to know the order.
-    pub async fn power(&self, machine_id: &str, action: PowerAction) -> std::result::Result<(), String> {
-        let tx = self.agents.lock().unwrap().get(machine_id).map(|a| a.tx.clone());
-        let Some(tx) = tx else { return Err("This computer is offline".into()) };
+    pub async fn power(
+        &self,
+        machine_id: &str,
+        action: PowerAction,
+    ) -> std::result::Result<(), String> {
+        let tx = self
+            .agents
+            .lock()
+            .unwrap()
+            .get(machine_id)
+            .map(|a| a.tx.clone());
+        let Some(tx) = tx else {
+            return Err("This computer is offline".into());
+        };
         let req = self.preview_seq.fetch_add(1, Ordering::Relaxed);
         let (otx, orx) = oneshot::channel();
-        self.power_waits.lock().unwrap().insert(req, (machine_id.to_string(), otx));
+        self.power_waits
+            .lock()
+            .unwrap()
+            .insert(req, (machine_id.to_string(), otx));
         if tx.send(AgentMsg::Power { req, action }).is_err() {
             self.power_waits.lock().unwrap().remove(&req);
             return Err("This computer just went offline".into());
@@ -809,11 +908,17 @@ impl Relay {
         self.power_waits.lock().unwrap().remove(&req);
         match answer {
             Ok(Ok(None)) => {
-                log::info!("{machine_id}: {} on the administrator's order", action.name());
+                log::info!(
+                    "{machine_id}: {} on the administrator's order",
+                    action.name()
+                );
                 Ok(())
             }
             Ok(Ok(Some(e))) => Err(format!("The computer refused: {e}")),
-            _ => Err("The computer did not answer: its helper may be too old for this (update it first)".into()),
+            _ => Err(
+                "The computer did not answer: its helper may be too old for this (update it first)"
+                    .into(),
+            ),
         }
     }
 
@@ -848,7 +953,9 @@ fn safe_segment(s: &str) -> bool {
 
 pub fn router(relay: Shared) -> Router {
     Router::new()
-        .route("/", get(admin_page))
+        .route("/", get(|| async { page("/") }))
+        .route("/users", get(|| async { page("/users") }))
+        .route("/version", get(|| async { page("/version") }))
         .route(
             "/assets/app.css",
             get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS) }),
@@ -904,8 +1011,17 @@ pub fn router(relay: Shared) -> Router {
             get(install_windows_cmd),
         )
         .route("/install/{token}/log", post(install_log_upload))
-        .route("/logs", get(|| async { Html(LOGS_HTML) }))
-        .route("/audit", get(|| async { Html(AUDIT_HTML) }))
+        .route("/logs", get(|| async { page("/logs") }))
+        .route("/audit", get(|| async { page("/audit") }))
+        .route(
+            "/assets/nav.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    NAV_JS,
+                )
+            }),
+        )
         .route(
             "/assets/audit.js",
             get(|| async {
@@ -1055,7 +1171,10 @@ fn client_ip(ext: &axum::http::Extensions, headers: &HeaderMap) -> Option<std::n
 /// `net::CLIENT_HEADER`), "browser" (browsers always send these headers on
 /// fetches and WebSockets), else unknown. A label only: it grants nothing.
 fn client_kind(headers: &HeaderMap) -> &'static str {
-    match headers.get(crate::net::CLIENT_HEADER).and_then(|v| v.to_str().ok()) {
+    match headers
+        .get(crate::net::CLIENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
         Some("mcp") => "mcp",
         Some("app") => "app",
         _ if headers.contains_key("origin") || headers.contains_key("sec-fetch-site") => "browser",
@@ -1065,7 +1184,12 @@ fn client_kind(headers: &HeaderMap) -> &'static str {
 
 impl Relay {
     /// Who is asking, for the audit log.
-    fn actor(&self, who: &Who, ext: &axum::http::Extensions, headers: &HeaderMap) -> crate::audit::Actor {
+    fn actor(
+        &self,
+        who: &Who,
+        ext: &axum::http::Extensions,
+        headers: &HeaderMap,
+    ) -> crate::audit::Actor {
         let (role, name) = match who {
             Who::Admin(None) => ("admin", "admin".to_string()),
             Who::Admin(Some(_)) => ("admin", self.read_store(|s| s.display_name(who))),
@@ -1075,21 +1199,38 @@ impl Relay {
             role,
             name,
             client: client_kind(headers),
-            ip: client_ip(ext, headers).map(|ip| ip.to_string()).unwrap_or_default(),
+            ip: client_ip(ext, headers)
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
         }
     }
 
     /// A computer's name now ("" if unknown).
     fn computer_name(&self, id: &str) -> String {
-        self.read_store(|s| s.machines.get(id).map(|m| m.name.clone()).unwrap_or_default())
+        self.read_store(|s| {
+            s.machines
+                .get(id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default()
+        })
     }
 
     /// An audit line for an API call on computer `machine` ("" = none) by
     /// whoever signed this request.
-    fn api_entry(&self, event: &str, ext: &axum::http::Extensions, headers: &HeaderMap, machine: &str) -> crate::audit::Entry {
+    fn api_entry(
+        &self,
+        event: &str,
+        ext: &axum::http::Extensions,
+        headers: &HeaderMap,
+        machine: &str,
+    ) -> crate::audit::Entry {
         let who = who(self, headers).unwrap_or(Who::BUILT_IN);
         let e = crate::audit::Entry::new(event).by(&self.actor(&who, ext, headers));
-        if machine.is_empty() { e } else { e.on(machine, &self.computer_name(machine)) }
+        if machine.is_empty() {
+            e
+        } else {
+            e.on(machine, &self.computer_name(machine))
+        }
     }
 }
 
@@ -1239,10 +1380,6 @@ async fn app_download_page() -> Html<String> {
                  <p class=\"muted\">Sign in with the server address and your sign-in name and password. You can also use this web page instead.",
             ),
     )
-}
-
-async fn admin_page() -> Html<&'static str> {
-    Html(ADMIN_HTML)
 }
 
 /// The page itself is public (the sign-in token lives in the browser), so it
@@ -1577,7 +1714,8 @@ async fn install_log_upload(
             os: &q.os,
             text: &text,
         };
-        r2.install_logs.append(&q.id, &token, &person, &part, now_secs())
+        r2.install_logs
+            .append(&q.id, &token, &person, &part, now_secs())
     })
     .await;
     match saved {
@@ -1604,9 +1742,17 @@ async fn api_audit(
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
-    let day = |k: &str| q.get(k).map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    let day = |k: &str| {
+        q.get(k)
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+    };
     let (from, to) = (day("from"), day("to"));
-    if [&from, &to].into_iter().flatten().any(|d| !crate::audit::valid_day(d)) {
+    if [&from, &to]
+        .into_iter()
+        .flatten()
+        .any(|d| !crate::audit::valid_day(d))
+    {
         return bad("Days look like 2026-11-30");
     }
     let filter = crate::audit::Filter {
@@ -1655,13 +1801,24 @@ async fn api_audit_file(
         .ok()
         .flatten()
     else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "No such audit log file"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "No such audit log file"})),
+        )
+            .into_response();
     };
-    let kind = if name.ends_with(".gz") { "application/gzip" } else { "application/x-ndjson" };
+    let kind = if name.ends_with(".gz") {
+        "application/gzip"
+    } else {
+        "application/x-ndjson"
+    };
     (
         [
             (header::CONTENT_TYPE, kind.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
         ],
         data,
     )
@@ -1735,7 +1892,10 @@ async fn api_install_log(
     );
     (
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
             (
                 header::CONTENT_DISPOSITION,
                 format!(
@@ -1876,7 +2036,8 @@ async fn api_login(
     match ok {
         Some((t, who, name)) => {
             r.login_guard.lock().unwrap().succeeded(&addr);
-            r.audit.record(crate::audit::Entry::new("sign_in").by(&r.actor(&who, &ext, &headers)));
+            r.audit
+                .record(crate::audit::Entry::new("sign_in").by(&r.actor(&who, &ext, &headers)));
             let role = who.role().as_str();
             Json(json!({"token": t, "role": role, "name": name})).into_response()
         }
@@ -1889,8 +2050,20 @@ async fn api_login(
             let name: String = req.username.chars().take(80).collect();
             r.audit.record(
                 crate::audit::Entry::new("sign_in_failed")
-                    .with("name", if name.is_empty() { "admin".to_string() } else { name })
-                    .with("ip", client_ip(&ext, &headers).map(|ip| ip.to_string()).unwrap_or_default())
+                    .with(
+                        "name",
+                        if name.is_empty() {
+                            "admin".to_string()
+                        } else {
+                            name
+                        },
+                    )
+                    .with(
+                        "ip",
+                        client_ip(&ext, &headers)
+                            .map(|ip| ip.to_string())
+                            .unwrap_or_default(),
+                    )
                     .with("client", client_kind(&headers)),
             );
             tokio::time::sleep(Duration::from_millis(800)).await; // slow down guessing
@@ -2102,11 +2275,26 @@ pub fn overview_for(r: &Relay, who: &Who) -> Overview {
 /// → "Ubuntu".
 pub fn simple_os(os: &str) -> String {
     let mut words = os.split_whitespace();
-    let Some(first) = words.next() else { return String::new() };
+    let Some(first) = words.next() else {
+        return String::new();
+    };
     match words.next() {
-        Some(w) if first.eq_ignore_ascii_case("windows") && (w.chars().all(|c| c.is_ascii_digit()) || w == "Server") => {
-            let year = if w == "Server" { words.next().filter(|y| y.chars().all(|c| c.is_ascii_digit())) } else { None };
-            [Some(first), Some(w), year].into_iter().flatten().collect::<Vec<_>>().join(" ")
+        Some(w)
+            if first.eq_ignore_ascii_case("windows")
+                && (w.chars().all(|c| c.is_ascii_digit()) || w == "Server") =>
+        {
+            let year = if w == "Server" {
+                words
+                    .next()
+                    .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+            } else {
+                None
+            };
+            [Some(first), Some(w), year]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
         }
         _ => first.to_string(),
     }
@@ -2176,7 +2364,12 @@ pub fn overview(r: &Relay) -> Overview {
                     up_to_date: release
                         .as_ref()
                         .is_none_or(|v| !crate::version::is_newer(v, &m.version)),
-                    user_names: m.users.iter().filter_map(|u| s.users.get(u)).map(|u| u.name.clone()).collect(),
+                    user_names: m
+                        .users
+                        .iter()
+                        .filter_map(|u| s.users.get(u))
+                        .map(|u| u.name.clone())
+                        .collect(),
                     updating,
                     update_error,
                     stats: if online {
@@ -2296,13 +2489,22 @@ struct NewUserReq {
 fn parse_role(role: Option<&str>) -> Result<Role, Response> {
     match role.unwrap_or("") {
         "" => Ok(Role::User),
-        r => Role::parse(r).ok_or_else(|| bad(StoreError::InvalidRequest("role must be admin or user".into()))),
+        r => Role::parse(r).ok_or_else(|| {
+            bad(StoreError::InvalidRequest(
+                "role must be admin or user".into(),
+            ))
+        }),
     }
 }
 
 /// An account's name and sign-in name for the audit log.
 fn account_names(r: &Relay, id: &str) -> (String, String) {
-    r.read_store(|s| s.users.get(id).map(|u| (u.name.clone(), u.login.clone())).unwrap_or_default())
+    r.read_store(|s| {
+        s.users
+            .get(id)
+            .map(|u| (u.name.clone(), u.login.clone()))
+            .unwrap_or_default()
+    })
 }
 
 async fn api_create_user(
@@ -2331,7 +2533,8 @@ async fn api_create_user(
                 r.cfg.public_url.trim_end_matches('/'),
                 u.enroll_token
             );
-            Json(json!({"id": u.id, "login": u.login, "role": role.as_str(), "install_url": url})).into_response()
+            Json(json!({"id": u.id, "login": u.login, "role": role.as_str(), "install_url": url}))
+                .into_response()
         }
         Err(e) => bad(e),
     }
@@ -2353,7 +2556,9 @@ async fn api_delete_user(
         return unauthorized();
     }
     if own_account(&r, &headers, &id) {
-        return bad(StoreError::InvalidRequest("you can't remove your own account".into()));
+        return bad(StoreError::InvalidRequest(
+            "you can't remove your own account".into(),
+        ));
     }
     let (name, login) = account_names(&r, &id);
     match r.with_store(|s| s.delete_user(&id)) {
@@ -2361,7 +2566,11 @@ async fn api_delete_user(
             r.kill_sessions("Your access was removed by the administrator", |s| {
                 s.user.as_deref() == Some(id.as_str())
             });
-            r.audit.record(r.api_entry("account_remove", &ext, &headers, "").with("account", name).with("login", login));
+            r.audit.record(
+                r.api_entry("account_remove", &ext, &headers, "")
+                    .with("account", name)
+                    .with("login", login),
+            );
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2397,7 +2606,11 @@ async fn api_user_password(
                 });
             }
             let (name, login) = account_names(&r, &id);
-            r.audit.record(r.api_entry("account_password", &ext, &headers, "").with("account", name).with("login", login));
+            r.audit.record(
+                r.api_entry("account_password", &ext, &headers, "")
+                    .with("account", name)
+                    .with("login", login),
+            );
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2425,9 +2638,15 @@ async fn api_admin_password(
     match r.with_store(|s| s.change_admin_password(&req.password, own.then_some(token.as_str()))) {
         Ok(()) => {
             if !own {
-                r.kill_sessions("The admin password was changed. Please sign in again", built_in_admin_session);
+                r.kill_sessions(
+                    "The admin password was changed. Please sign in again",
+                    built_in_admin_session,
+                );
             }
-            r.audit.record(r.api_entry("admin_password", &ext, &headers, "").with("login", "admin"));
+            r.audit.record(
+                r.api_entry("admin_password", &ext, &headers, "")
+                    .with("login", "admin"),
+            );
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2454,12 +2673,17 @@ async fn api_admin_off(
         return unauthorized();
     }
     // Who asked, before turning "admin" off makes the request nobody's.
-    let entry = r.api_entry("admin_off", &ext, &headers, "").with("on", !req.off);
+    let entry = r
+        .api_entry("admin_off", &ext, &headers, "")
+        .with("on", !req.off);
     let was_off = r.read_store(|s| s.admin_off);
     match r.with_store(|s| s.set_admin_off(req.off, req.password.as_deref())) {
         Ok(()) => {
             if req.off && !was_off {
-                r.kill_sessions("The built-in admin sign-in was turned off", built_in_admin_session);
+                r.kill_sessions(
+                    "The built-in admin sign-in was turned off",
+                    built_in_admin_session,
+                );
             }
             if req.off != was_off {
                 r.audit.record(entry);
@@ -2490,7 +2714,9 @@ async fn api_user_role(
         Err(e) => return e,
     };
     if own_account(&r, &headers, &id) {
-        return bad(StoreError::InvalidRequest("you can't change your own role".into()));
+        return bad(StoreError::InvalidRequest(
+            "you can't change your own role".into(),
+        ));
     }
     let before = r.read_store(|s| s.users.get(&id).map(|u| u.role));
     match r.with_store(|s| s.set_user_role(&id, role)) {
@@ -2525,7 +2751,11 @@ fn kill_lost_access(r: &Relay) {
             .collect()
     });
     let users = r.read_store(|s| {
-        s.users.values().filter(|u| u.role == Role::User).map(|u| u.id.clone()).collect::<Vec<_>>()
+        s.users
+            .values()
+            .filter(|u| u.role == Role::User)
+            .map(|u| u.id.clone())
+            .collect::<Vec<_>>()
     });
     r.kill_sessions("You can't use this computer any more", |s| {
         s.user.as_ref().is_some_and(|u| {
@@ -2555,7 +2785,11 @@ async fn api_user_machines(
             kill_lost_access(&r);
             let (name, login) = account_names(&r, &id);
             let computers = r.read_store(|s| {
-                s.machines_of(&id).iter().filter_map(|m| s.machines.get(m)).map(|m| m.name.clone()).collect::<Vec<_>>()
+                s.machines_of(&id)
+                    .iter()
+                    .filter_map(|m| s.machines.get(m))
+                    .map(|m| m.name.clone())
+                    .collect::<Vec<_>>()
             });
             r.audit.record(
                 r.api_entry("account_computers", &ext, &headers, "")
@@ -2589,9 +2823,21 @@ async fn api_machine_users(
         Ok(()) => {
             kill_lost_access(&r);
             let names = r.read_store(|s| {
-                s.machines.get(&id).map(|m| m.users.iter().filter_map(|u| s.users.get(u)).map(|u| u.name.clone()).collect::<Vec<_>>()).unwrap_or_default()
+                s.machines
+                    .get(&id)
+                    .map(|m| {
+                        m.users
+                            .iter()
+                            .filter_map(|u| s.users.get(u))
+                            .map(|u| u.name.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
             });
-            r.audit.record(r.api_entry("computer_users", &ext, &headers, &id).with("users", names.join(", ")));
+            r.audit.record(
+                r.api_entry("computer_users", &ext, &headers, &id)
+                    .with("users", names.join(", ")),
+            );
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2640,7 +2886,10 @@ async fn api_notes(
     }
     match r.with_store(|s| s.set_notes(&id, &req.notes)) {
         Ok(()) => {
-            r.audit.record(r.api_entry("notes", &ext, &headers, &id).with("chars", req.notes.chars().count()));
+            r.audit.record(
+                r.api_entry("notes", &ext, &headers, &id)
+                    .with("chars", req.notes.chars().count()),
+            );
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2654,7 +2903,11 @@ struct TagReq {
 }
 
 /// Make a new tag (admin): answers the tag with its id.
-async fn api_create_tag(State(r): State<Shared>, headers: HeaderMap, Json(req): Json<TagReq>) -> Response {
+async fn api_create_tag(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<TagReq>,
+) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
@@ -2681,7 +2934,11 @@ async fn api_edit_tag(
 }
 
 /// Remove a tag from the server and every computer (admin).
-async fn api_delete_tag(State(r): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn api_delete_tag(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
@@ -2710,10 +2967,17 @@ async fn api_machine_tags(
     match r.with_store(|s| s.set_machine_tags(&id, &req.tags)) {
         Ok(()) => {
             let names: Vec<String> = r.read_store(|s| {
-                let ids = s.machines.get(&id).map(|m| m.tags.clone()).unwrap_or_default();
-                ids.iter().filter_map(|t| s.tags.get(t).map(|t| t.name.clone())).collect()
+                let ids = s
+                    .machines
+                    .get(&id)
+                    .map(|m| m.tags.clone())
+                    .unwrap_or_default();
+                ids.iter()
+                    .filter_map(|t| s.tags.get(t).map(|t| t.name.clone()))
+                    .collect()
             });
-            r.audit.record(r.api_entry("tags", &ext, &headers, &id).with("tags", names));
+            r.audit
+                .record(r.api_entry("tags", &ext, &headers, &id).with("tags", names));
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
@@ -2753,7 +3017,10 @@ async fn api_screenshot(
     }
     match r.preview(&id, Some(index)).await {
         Ok(p) => {
-            r.audit.record(r.api_entry("screenshot", &ext, &headers, &id).with("screen", index));
+            r.audit.record(
+                r.api_entry("screenshot", &ext, &headers, &id)
+                    .with("screen", index),
+            );
             Json(p).into_response()
         }
         Err((code, msg)) => (code, msg).into_response(),
@@ -2772,7 +3039,10 @@ async fn api_update_machine(
     }
     match r.force_update(&id) {
         Ok(v) => {
-            r.audit.record(r.api_entry("update", &ext, &headers, &id).with("version", v.clone()));
+            r.audit.record(
+                r.api_entry("update", &ext, &headers, &id)
+                    .with("version", v.clone()),
+            );
             Json(json!({"ok": true, "version": v})).into_response()
         }
         Err(e) => bad(e),
@@ -2795,7 +3065,10 @@ async fn api_wake(
     }
     match r.wake(&id) {
         Ok(via) => {
-            r.audit.record(r.api_entry("wake", &ext, &headers, &id).with("via", via.clone()));
+            r.audit.record(
+                r.api_entry("wake", &ext, &headers, &id)
+                    .with("via", via.clone()),
+            );
             Json(json!({"ok": true, "via": via})).into_response()
         }
         Err(e) => bad(e),
@@ -2822,12 +3095,22 @@ async fn api_shutdown(
 
 /// Restart / shut down a computer (administrators only; the app asks first).
 /// Audited whether or not the computer took it.
-async fn api_power(r: Shared, ext: axum::http::Extensions, headers: HeaderMap, id: String, action: PowerAction) -> Response {
+async fn api_power(
+    r: Shared,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    id: String,
+    action: PowerAction,
+) -> Response {
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
     if !r.read_store(|s| s.machines.contains_key(&id)) {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "Unknown computer"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown computer"})),
+        )
+            .into_response();
     }
     let result = r.power(&id, action).await;
     let entry = r.api_entry(action.name(), &ext, &headers, &id);
@@ -2856,7 +3139,10 @@ async fn api_update_all(
         return bad("No version is published for computers yet");
     }
     let updating = r.force_update_all();
-    r.audit.record(r.api_entry("update_all", &ext, &headers, "").with("computers", json!(updating)));
+    r.audit.record(
+        r.api_entry("update_all", &ext, &headers, "")
+            .with("computers", json!(updating)),
+    );
     Json(json!({"ok": true, "updating": updating})).into_response()
 }
 
@@ -2876,7 +3162,8 @@ async fn api_locate(
         return unauthorized();
     }
     r.set_locate(req.on);
-    r.audit.record(r.api_entry("locate", &ext, &headers, "").with("on", req.on));
+    r.audit
+        .record(r.api_entry("locate", &ext, &headers, "").with("on", req.on));
     Json(json!({"ok": true, "locate": req.on})).into_response()
 }
 
@@ -2959,10 +3246,17 @@ async fn api_revoke(
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
-    let grant = r.read_store(|s| s.grants.get(&token).map(|g| (g.machine_id.clone(), g.label.clone())));
+    let grant = r.read_store(|s| {
+        s.grants
+            .get(&token)
+            .map(|g| (g.machine_id.clone(), g.label.clone()))
+    });
     let changed = r.with_store(|s| s.revoke(&token));
     if let Some((machine, label)) = grant {
-        r.audit.record(r.api_entry("link_withdrawn", &ext, &headers, &machine).with("label", label));
+        r.audit.record(
+            r.api_entry("link_withdrawn", &ext, &headers, &machine)
+                .with("label", label),
+        );
     }
     let ended = r.kill_sessions("The administrator withdrew this access", |s| {
         s.grant.as_deref() == Some(token.as_str())
@@ -2979,10 +3273,18 @@ async fn api_end_session(
     if !is_admin(&r, &headers) {
         return unauthorized();
     }
-    let machine = r.sessions.lock().unwrap().get(&id).map(|e| e.view.machine_id.clone());
+    let machine = r
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|e| e.view.machine_id.clone());
     let n = r.kill_sessions("The administrator ended this session", |s| s.id == id);
     if let Some(machine) = machine {
-        r.audit.record(r.api_entry("end_session", &ext, &headers, &machine).session(&id));
+        r.audit.record(
+            r.api_entry("end_session", &ext, &headers, &machine)
+                .session(&id),
+        );
     }
     Json(json!({"ok": n > 0})).into_response()
 }
@@ -3168,7 +3470,10 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
     drop(tx);
     // A sleeping or unplugged computer leaves its connection open but silent:
     // only our own pings show that nobody is there any more.
-    let ping_every = r.cfg.agent_ping.unwrap_or(Duration::from_secs(crate::proto::AGENT_PING_SECS));
+    let ping_every = r
+        .cfg
+        .agent_ping
+        .unwrap_or(Duration::from_secs(crate::proto::AGENT_PING_SECS));
     let silent_limit = ping_every * crate::proto::AGENT_SILENT_PINGS;
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3327,16 +3632,23 @@ async fn ws_view(
     let view_only = q.get("view_only").is_some_and(|v| v == "1" || v == "true");
     // Only a label for the session list: it grants nothing.
     let mcp = q.get("client").is_some_and(|c| c == "mcp");
-    actor.client = if mcp { "mcp" } else if actor.client == "browser" { "browser" } else { "app" };
-    ws.max_message_size(1 << 20)
-        .on_upgrade(move |socket| {
-            let by = if admin {
-                ConnectedBy::Admin { assistant: mcp }
-            } else {
-                ConnectedBy::Person { name: name.clone() }
-            };
-            viewer_loop(r, socket, machine, view_only, None, user, admin, name, mcp, by, actor)
-        })
+    actor.client = if mcp {
+        "mcp"
+    } else if actor.client == "browser" {
+        "browser"
+    } else {
+        "app"
+    };
+    ws.max_message_size(1 << 20).on_upgrade(move |socket| {
+        let by = if admin {
+            ConnectedBy::Admin { assistant: mcp }
+        } else {
+            ConnectedBy::Person { name: name.clone() }
+        };
+        viewer_loop(
+            r, socket, machine, view_only, None, user, admin, name, mcp, by, actor,
+        )
+    })
 }
 
 async fn ws_guest(
@@ -3367,12 +3679,30 @@ async fn ws_guest(
     let actor = crate::audit::Actor {
         role: "link",
         name: label.clone(),
-        client: if client_kind(&headers) == "browser" { "browser" } else { "app" },
-        ip: client_ip(&ext, &headers).map(|ip| ip.to_string()).unwrap_or_default(),
+        client: if client_kind(&headers) == "browser" {
+            "browser"
+        } else {
+            "app"
+        },
+        ip: client_ip(&ext, &headers)
+            .map(|ip| ip.to_string())
+            .unwrap_or_default(),
     };
     let by = ConnectedBy::Link { label };
     ws.max_message_size(1 << 20).on_upgrade(move |socket| {
-        viewer_loop(r, socket, machine, view_only, Some(token), None, false, who, false, by, actor)
+        viewer_loop(
+            r,
+            socket,
+            machine,
+            view_only,
+            Some(token),
+            None,
+            false,
+            who,
+            false,
+            by,
+            actor,
+        )
     })
 }
 
@@ -3436,28 +3766,44 @@ async fn viewer_loop(
     // The remote shell: administrators only (no user, no temporary link).
     let shell = grant.is_none() && admin;
     let mut view_only = view_only;
-    let (session_id, host, mut kill) =
-        match r.open_session(&machine, view_only, shell, grant, user, who, mcp, by).await {
-            Ok(x) => x,
-            Err(reason) => {
-                r.audit.record(
-                    crate::audit::Entry::new("connect_failed")
-                        .on(&machine, &computer)
-                        .by(&actor)
-                        .with("mode", mode_word(view_only))
-                        .with("reason", reason.clone()),
-                );
-                send_closed(&mut vs, &reason).await;
-                return;
-            }
-        };
+    let (session_id, host, mut kill) = match r
+        .open_session(&machine, view_only, shell, grant, user, who, mcp, by)
+        .await
+    {
+        Ok(x) => x,
+        Err(reason) => {
+            r.audit.record(
+                crate::audit::Entry::new("connect_failed")
+                    .on(&machine, &computer)
+                    .by(&actor)
+                    .with("mode", mode_word(view_only))
+                    .with("reason", reason.clone()),
+            );
+            send_closed(&mut vs, &reason).await;
+            return;
+        }
+    };
     let started = Instant::now();
     // Every line of this session names the computer, the session and who.
     let session_entry = {
-        let (machine, computer, session_id, actor) = (machine.clone(), computer.clone(), session_id.clone(), actor.clone());
-        move |event: &str| crate::audit::Entry::new(event).on(&machine, &computer).session(&session_id).by(&actor)
+        let (machine, computer, session_id, actor) = (
+            machine.clone(),
+            computer.clone(),
+            session_id.clone(),
+            actor.clone(),
+        );
+        move |event: &str| {
+            crate::audit::Entry::new(event)
+                .on(&machine, &computer)
+                .session(&session_id)
+                .by(&actor)
+        }
     };
-    r.audit.record(session_entry("connect").with("mode", mode_word(view_only)).with("shell", shell));
+    r.audit.record(
+        session_entry("connect")
+            .with("mode", mode_word(view_only))
+            .with("shell", shell),
+    );
     let mode = |v: bool| {
         Message::Text(
             serde_json::to_string(&SessionMsg::ViewMode {
@@ -3615,12 +3961,19 @@ async fn viewer_loop(
             // The viewer hears why at once; the helper task still reads the
             // helper's last audit reports until it closes (5 s at most).
             if !reason.is_empty() {
-                let closed = SessionMsg::Closed { reason: reason.clone() };
-                let _ = to_viewer.send(Message::Text(serde_json::to_string(&closed).unwrap().into()));
+                let closed = SessionMsg::Closed {
+                    reason: reason.clone(),
+                };
+                let _ = to_viewer.send(Message::Text(
+                    serde_json::to_string(&closed).unwrap().into(),
+                ));
                 let _ = to_viewer.send(Message::Close(None));
             }
             drop(to_viewer);
-            if tokio::time::timeout(Duration::from_secs(5), &mut down).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(5), &mut down)
+                .await
+                .is_err()
+            {
                 down.abort();
             }
             None
@@ -3629,7 +3982,14 @@ async fn viewer_loop(
     r.audit.record(
         session_entry("disconnect")
             .with("secs", started.elapsed().as_secs())
-            .with("reason", if reason.is_empty() { "viewer left".to_string() } else { reason.clone() }),
+            .with(
+                "reason",
+                if reason.is_empty() {
+                    "viewer left".to_string()
+                } else {
+                    reason.clone()
+                },
+            ),
     );
     if let Some(mut vs) = vs
         && !reason.is_empty()
@@ -3646,7 +4006,10 @@ mod tests {
     fn users_see_the_system_in_plain_words() {
         assert_eq!(simple_os("Windows 11 Pro 23H2 (build 22631)"), "Windows 11");
         assert_eq!(simple_os("Windows 10 Pro"), "Windows 10");
-        assert_eq!(simple_os("Windows Server 2016 Standard (build 14393)"), "Windows Server 2016");
+        assert_eq!(
+            simple_os("Windows Server 2016 Standard (build 14393)"),
+            "Windows Server 2016"
+        );
         assert_eq!(simple_os("Windows"), "Windows");
         assert_eq!(simple_os("Ubuntu 22.04.4 LTS"), "Ubuntu");
         assert_eq!(simple_os(""), "");
@@ -3669,7 +4032,11 @@ mod tests {
         let now = 1_000_000;
         assert_eq!(added_ago(now - 3 * 3600, now), Some(3 * 3600));
         assert_eq!(added_ago(now, now), Some(0));
-        assert_eq!(added_ago(now - NEW_COMPUTER_SECS, now), None, "a day old: no longer new");
+        assert_eq!(
+            added_ago(now - NEW_COMPUTER_SECS, now),
+            None,
+            "a day old: no longer new"
+        );
         assert_eq!(added_ago(now + 60, now), None, "clock went back");
         assert_eq!(added_ago(0, now), None, "unknown");
     }
@@ -3677,7 +4044,11 @@ mod tests {
     #[test]
     fn located_computers_are_highlighted_while_locate_is_on() {
         let dir = crate::util::unique_temp_dir("farlink-locate");
-        let cfg = ServerConfig { data_dir: dir.clone(), releases_dir: dir.join("releases"), ..Default::default() };
+        let cfg = ServerConfig {
+            data_dir: dir.clone(),
+            releases_dir: dir.join("releases"),
+            ..Default::default()
+        };
         let (r, _) = Relay::new(cfg).unwrap();
         r.located("m1");
         assert_eq!(r.located_secs("m1"), None, "off: a click does nothing");
@@ -3695,10 +4066,12 @@ mod tests {
         r.located("m1");
         r.set_locate(false);
         assert_eq!(r.located_secs("m1"), None);
-        let saved: Store = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        let saved: Store =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert!(!saved.locate);
         r.set_locate(true);
-        let saved: Store = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        let saved: Store =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
         assert!(saved.locate, "kept over a restart");
     }
 
@@ -3709,20 +4082,41 @@ mod tests {
         let src = include_str!("server.rs");
         let js = include_str!("web/audit.js");
         let mut events = std::collections::BTreeSet::new();
-        for call in ["Entry::new(\"", "api_entry(\"", "session_entry(\"", "down_entry(\""] {
+        for call in [
+            "Entry::new(\"",
+            "api_entry(\"",
+            "session_entry(\"",
+            "down_entry(\"",
+        ] {
             for (i, _) in src.match_indices(call) {
                 let rest = &src[i + call.len()..];
                 let name = &rest[..rest.find('"').unwrap()];
-                if !name.contains('{') && !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                if !name.contains('{')
+                    && !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                {
                     events.insert(name.to_string());
                 }
             }
         }
-        for must in ["connect", "connect_failed", "disconnect", "mode", "path", "sign_in", "sign_in_failed", "screenshot", "rename"] {
+        for must in [
+            "connect",
+            "connect_failed",
+            "disconnect",
+            "mode",
+            "path",
+            "sign_in",
+            "sign_in_failed",
+            "screenshot",
+            "rename",
+        ] {
             assert!(events.contains(must), "{must} not found in {events:?}");
         }
         for e in &events {
-            assert!(js.contains(&format!("case '{e}':")), "web/audit.js has no words for {e}");
+            assert!(
+                js.contains(&format!("case '{e}':")),
+                "web/audit.js has no words for {e}"
+            );
         }
     }
 
@@ -3772,7 +4166,10 @@ mod tests {
             true
         ));
         let ping = r#"{"t":"input","event":{"k":"ping","mon":0,"x":0.5,"y":0.5}}"#;
-        assert!(!viewer_message_allowed(ping, true, true), "view-only can't ping");
+        assert!(
+            !viewer_message_allowed(ping, true, true),
+            "view-only can't ping"
+        );
         assert!(viewer_message_allowed(ping, false, true));
     }
 
@@ -3782,9 +4179,15 @@ mod tests {
         let stop = r#"{"t":"shell_stop","req":1}"#;
         assert!(viewer_message_allowed(run, false, true));
         assert!(viewer_message_allowed(stop, false, true));
-        assert!(!viewer_message_allowed(run, false, false), "people and links get no shell");
+        assert!(
+            !viewer_message_allowed(run, false, false),
+            "people and links get no shell"
+        );
         assert!(!viewer_message_allowed(stop, false, false));
-        assert!(!viewer_message_allowed(run, true, true), "not while watching only");
+        assert!(
+            !viewer_message_allowed(run, true, true),
+            "not while watching only"
+        );
     }
 
     #[test]
@@ -3830,16 +4233,28 @@ mod tests {
         // The .cmd asks for administrator rights itself and runs the install only when it has them.
         assert!(cmd.find("fltmc").unwrap() < cmd.find("windows.ps1").unwrap());
         assert!(cmd.contains("-Verb RunAs"));
-        assert!(cmd.contains("timeout /t 30"), "a refused UAC prompt is explained, then closes");
-        assert!(!cmd.replace("\r\n", "").contains('\n'), "Windows line endings");
+        assert!(
+            cmd.contains("timeout /t 30"),
+            "a refused UAC prompt is explained, then closes"
+        );
+        assert!(
+            !cmd.replace("\r\n", "").contains('\n'),
+            "Windows line endings"
+        );
     }
 
     #[test]
     fn scripts_send_the_installation_log() {
         let sh = linux_script("https://rd.example.com", "abc");
         assert!(sh.contains("$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=$1"));
-        assert!(sh.contains("--install-id \"$ID\""), "the helper's part joins the same log");
-        assert!(sh.contains("report started"), "a record even if the window is closed early");
+        assert!(
+            sh.contains("--install-id \"$ID\""),
+            "the helper's part joins the same log"
+        );
+        assert!(
+            sh.contains("report started"),
+            "a record even if the window is closed early"
+        );
         assert!(sh.contains("tee -a \"$LOG\""), "everything shown is kept");
         assert!(sh.find("report started").unwrap() < sh.find("( main )").unwrap());
         let ps = windows_script("https://rd.example.com", "abc");
@@ -3861,8 +4276,16 @@ mod tests {
         let dir = crate::util::unique_temp_dir("farlink-sh");
         let p = dir.join("linux.sh");
         std::fs::write(&p, linux_script("https://rd.example.com", "abc")).unwrap();
-        let out = std::process::Command::new("sh").arg("-n").arg(&p).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

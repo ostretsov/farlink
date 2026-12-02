@@ -197,7 +197,10 @@ pub struct SavedAccount {
 impl SavedAccount {
     /// Server address without `https://` and the trailing `/`.
     pub fn host(&self) -> &str {
-        self.server_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/')
+        self.server_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
     }
 
     /// "Anna · relay.example.com".
@@ -213,7 +216,8 @@ impl SavedAccount {
     }
 
     fn same(&self, server_url: &str, user_name: &str) -> bool {
-        crate::util::normalize_server_url(&self.server_url) == crate::util::normalize_server_url(server_url)
+        crate::util::normalize_server_url(&self.server_url)
+            == crate::util::normalize_server_url(server_url)
             && self.user_name.trim().eq_ignore_ascii_case(user_name.trim())
     }
 }
@@ -235,7 +239,11 @@ impl ViewerConfig {
     /// Remember whether `key`'s screen windows hide their controls.
     /// Returns whether that changed anything (so it needs saving).
     pub fn set_controls_hidden(&mut self, key: &str, hidden: bool) -> bool {
-        if hidden { self.hidden_controls.insert(key.to_string()) } else { self.hidden_controls.remove(key) }
+        if hidden {
+            self.hidden_controls.insert(key.to_string())
+        } else {
+            self.hidden_controls.remove(key)
+        }
     }
 
     /// Settings saved before video was the default: computers left on Auto
@@ -243,7 +251,8 @@ impl ViewerConfig {
     /// compression's) start with the default (video) again, once.
     pub fn upgraded(mut self) -> ViewerConfig {
         if !self.video_default {
-            self.codec_remote.retain(|_, c| *c != crate::quality::Codec::Auto);
+            self.codec_remote
+                .retain(|_, c| *c != crate::quality::Codec::Auto);
             self.video_default = true;
         }
         self
@@ -377,7 +386,8 @@ impl ViewerConfig {
     }
 
     fn remember_account(&mut self, a: SavedAccount) {
-        self.accounts.retain(|o| !o.same(&a.server_url, &a.user_name));
+        self.accounts
+            .retain(|o| !o.same(&a.server_url, &a.user_name));
         self.accounts.push(a);
     }
 }
@@ -506,7 +516,11 @@ mod tests {
         v.quality.codec = Codec::Png;
         v.codec_remote.insert("m1".into(), Codec::Video);
         assert_eq!(v.quality_for(Some("m1")).codec, Codec::Video);
-        assert_eq!(v.quality_for(Some("m2")).codec, Codec::Png, "never chosen: the last choice");
+        assert_eq!(
+            v.quality_for(Some("m2")).codec,
+            Codec::Png,
+            "never chosen: the last choice"
+        );
         assert_eq!(v.quality_for(None).codec, Codec::Png);
         assert_eq!(v.quality_for(Some("m1")).scale_pct, v.quality.scale_pct);
         let back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
@@ -524,7 +538,10 @@ mod tests {
             admin_token: Some("ta".into()),
             ..Default::default()
         };
-        assert!(!v.switch_account(0, "Administrator", true), "nothing to switch to");
+        assert!(
+            !v.switch_account(0, "Administrator", true),
+            "nothing to switch to"
+        );
         // "Add account": the admin sign-in is put aside, a person signs in on another server.
         v.set_current_aside("Administrator", true);
         assert_eq!(v.admin_token, None);
@@ -537,14 +554,24 @@ mod tests {
         assert_eq!(v.accounts[0].label(), "Administrator · a.example.com");
         // Switch back: anna is remembered in its place.
         assert!(v.switch_account(0, "Anna", false));
-        assert_eq!((v.server_url.as_str(), v.user_name.as_str(), v.admin_token.as_deref()), ("https://a.example.com", "", Some("ta")));
-        assert_eq!(v.accounts, vec![SavedAccount {
-            server_url: "https://b.example.com".into(),
-            user_name: "anna".into(),
-            token: "tb".into(),
-            display: "Anna".into(),
-            admin: false,
-        }]);
+        assert_eq!(
+            (
+                v.server_url.as_str(),
+                v.user_name.as_str(),
+                v.admin_token.as_deref()
+            ),
+            ("https://a.example.com", "", Some("ta"))
+        );
+        assert_eq!(
+            v.accounts,
+            vec![SavedAccount {
+                server_url: "https://b.example.com".into(),
+                user_name: "anna".into(),
+                token: "tb".into(),
+                display: "Anna".into(),
+                admin: false,
+            }]
+        );
         // Signing in again as anna (expired token) does not keep two of her.
         v.set_current_aside("Administrator", true);
         v.server_url = "b.example.com".into();
@@ -657,7 +684,11 @@ mod tests {
         let v: ViewerConfig = serde_json::from_str(r#"{"server_url":"https://x"}"#).unwrap();
         assert!(v.auto_update);
         assert_eq!(v.quality, Quality::preset(crate::quality::Preset::Balanced));
-        assert_eq!(v.quality.codec, crate::quality::Codec::Video, "video by default");
+        assert_eq!(
+            v.quality.codec,
+            crate::quality::Codec::Video,
+            "video by default"
+        );
     }
 
     #[test]
@@ -671,28 +702,48 @@ mod tests {
         assert!(!old.video_default);
         let mut v = old.upgraded();
         assert_eq!(v.quality_for(Some("a")).codec, Codec::Video);
-        assert_eq!(v.quality_for(Some("b")).codec, Codec::Png, "other choices are kept");
+        assert_eq!(
+            v.quality_for(Some("b")).codec,
+            Codec::Png,
+            "other choices are kept"
+        );
         assert_eq!(v.quality_for(Some("c")).codec, Codec::Video);
         v.codec_remote.insert("a".into(), Codec::Auto);
-        let again: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
-        assert_eq!(again.upgraded().quality_for(Some("a")).codec, Codec::Auto, "Auto chosen after that stays");
+        let again: ViewerConfig =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(
+            again.upgraded().quality_for(Some("a")).codec,
+            Codec::Auto,
+            "Auto chosen after that stays"
+        );
     }
 
     #[test]
     fn hidden_controls_are_remembered_per_computer() {
         let v: ViewerConfig = serde_json::from_str(r#"{"server_url":"https://x"}"#).unwrap();
-        assert!(!v.controls_hidden("m1"), "controls shown unless hidden before");
+        assert!(
+            !v.controls_hidden("m1"),
+            "controls shown unless hidden before"
+        );
         // The old shared switch no longer hides anything.
-        let old: ViewerConfig = serde_json::from_str(r#"{"server_url":"https://x","hide_controls":true}"#).unwrap();
+        let old: ViewerConfig =
+            serde_json::from_str(r#"{"server_url":"https://x","hide_controls":true}"#).unwrap();
         assert!(!old.controls_hidden("m1"));
 
         let mut v = ViewerConfig::default();
         assert!(v.set_controls_hidden("m1", true));
-        assert!(!v.set_controls_hidden("m1", true), "no change, nothing to save");
+        assert!(
+            !v.set_controls_hidden("m1", true),
+            "no change, nothing to save"
+        );
         assert!(v.set_controls_hidden("host:pc", true));
         assert!(v.controls_hidden("m1") && v.controls_hidden("host:pc"));
-        assert!(!v.controls_hidden("m2"), "other computers keep their controls");
-        let mut back: ViewerConfig = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert!(
+            !v.controls_hidden("m2"),
+            "other computers keep their controls"
+        );
+        let mut back: ViewerConfig =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
         assert!(back.controls_hidden("m1") && !back.controls_hidden("m2"));
         assert!(back.set_controls_hidden("m1", false));
         assert!(!back.set_controls_hidden("m1", false));

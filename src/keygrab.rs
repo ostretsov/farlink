@@ -125,17 +125,24 @@ impl KeyboardHold {
     /// `display`: the address of winit's X `Display` (Linux; from the
     /// window's display handle). `send`: input for the remote computer
     /// (Windows: the Windows keys the hook takes).
-    pub fn start(display: Option<usize>, send: impl Fn(InputEvent) + Send + 'static) -> Option<KeyboardHold> {
+    pub fn start(
+        display: Option<usize>,
+        send: impl Fn(InputEvent) + Send + 'static,
+    ) -> Option<KeyboardHold> {
         #[cfg(target_os = "linux")]
         {
             let _ = send;
-            let grab = xhold::Grab::start(display?).map_err(|e| log::debug!("keyboard not held: {e:#}")).ok()?;
+            let grab = xhold::Grab::start(display?)
+                .map_err(|e| log::debug!("keyboard not held: {e:#}"))
+                .ok()?;
             Some(KeyboardHold { _grab: grab })
         }
         #[cfg(windows)]
         {
             let _ = display;
-            Some(KeyboardHold { _hook: winhook::Hook::start(Box::new(send)) })
+            Some(KeyboardHold {
+                _hook: winhook::Hook::start(Box::new(send)),
+            })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -187,7 +194,14 @@ mod xhold {
                 bail!("no window has the keyboard");
             }
             let status = unsafe {
-                let s = (x.XGrabKeyboard)(d, focus, xlib::True, xlib::GrabModeAsync, xlib::GrabModeAsync, xlib::CurrentTime);
+                let s = (x.XGrabKeyboard)(
+                    d,
+                    focus,
+                    xlib::True,
+                    xlib::GrabModeAsync,
+                    xlib::GrabModeAsync,
+                    xlib::CurrentTime,
+                );
                 (x.XFlush)(d);
                 s
             };
@@ -220,7 +234,8 @@ mod winhook {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+        CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
     };
 
     static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -239,15 +254,22 @@ mod winhook {
         pub fn start(send: Box<dyn Fn(InputEvent) + Send>) -> Hook {
             static INSTALL: Once = Once::new();
             INSTALL.call_once(|| {
-                let _ = std::thread::Builder::new().name("win-key-hook".into()).spawn(|| unsafe {
-                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(std::ptr::null()), 0);
-                    if hook.is_null() {
-                        log::warn!("Windows key hook not installed");
-                        return;
-                    }
-                    let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
-                });
+                let _ = std::thread::Builder::new()
+                    .name("win-key-hook".into())
+                    .spawn(|| unsafe {
+                        let hook = SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(on_key),
+                            GetModuleHandleW(std::ptr::null()),
+                            0,
+                        );
+                        if hook.is_null() {
+                            log::warn!("Windows key hook not installed");
+                            return;
+                        }
+                        let mut msg: MSG = std::mem::zeroed();
+                        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                    });
             });
             *SEND.lock().unwrap() = Some(send);
             ACTIVE.store(true, Ordering::SeqCst);
@@ -263,7 +285,10 @@ mod winhook {
             if META.swap(false, Ordering::SeqCst)
                 && let Some(send) = send
             {
-                send(InputEvent::Key { key: "Meta".into(), down: false });
+                send(InputEvent::Key {
+                    key: "Meta".into(),
+                    down: false,
+                });
             }
         }
     }
@@ -277,7 +302,10 @@ mod winhook {
                 if META.swap(down, Ordering::SeqCst) != down
                     && let Some(send) = SEND.lock().unwrap().as_ref()
                 {
-                    send(InputEvent::Key { key: "Meta".into(), down });
+                    send(InputEvent::Key {
+                        key: "Meta".into(),
+                        down,
+                    });
                 }
                 // Taken: no Start menu here.
                 return 1;
@@ -587,7 +615,13 @@ mod tests {
             use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, GrabStatus};
             let other_root = x11rb::connection::Connection::setup(&conn).roots[screen].root;
             let status = conn
-                .grab_keyboard(false, other_root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+                .grab_keyboard(
+                    false,
+                    other_root,
+                    x11rb::CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )
                 .unwrap()
                 .reply()
                 .unwrap()

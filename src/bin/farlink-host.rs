@@ -32,7 +32,10 @@ const STOP_HINT: &str = "sc stop FarlinkHost";
 const STOP_HINT: &str = "sudo systemctl stop farlink-host";
 
 fn main() {
-    let args = Args::parse(std::env::args().skip(1), &["server", "token", "user", "install-id"]);
+    let args = Args::parse(
+        std::env::args().skip(1),
+        &["server", "token", "user", "install-id"],
+    );
     let code = match real_main(&args) {
         Ok(code) => code,
         Err(e) => {
@@ -132,16 +135,23 @@ fn real_main(args: &Args) -> Result<i32> {
             #[cfg(not(windows))]
             {
                 if !args.has("dry-run") && unsafe { libc::geteuid() } != 0 {
-                    anyhow::bail!("run it as root: sudo {} uninstall", std::env::current_exe()?.display());
+                    anyhow::bail!(
+                        "run it as root: sudo {} uninstall",
+                        std::env::current_exe()?.display()
+                    );
                 }
-                farlink::install::execute(&farlink::install::host_linux_uninstall_plan(), args.has("dry-run"))?;
+                farlink::install::execute(
+                    &farlink::install::host_linux_uninstall_plan(),
+                    args.has("dry-run"),
+                )?;
             }
             Ok(0)
         }
         "service" => {
             let (path, _) = load_host_config();
             if std::env::var_os("FARLINK_LOG_STDERR").is_some() || args.has("verbose") {
-                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                    .init();
             } else {
                 let _ = FileLogger::install(&path.with_file_name("service.log"));
             }
@@ -160,7 +170,11 @@ fn real_main(args: &Args) -> Result<i32> {
         }
         // The Linux service asks whether a display opens with a cookie
         // (`linux_service`): 0 = yes.
-        "probe-display" => Ok(if farlink::desktop::open_desktop().is_ok() { 0 } else { 1 }),
+        "probe-display" => Ok(if farlink::desktop::open_desktop().is_ok() {
+            0
+        } else {
+            1
+        }),
         "version" | "--version" => {
             println!("{}", farlink::VERSION);
             Ok(0)
@@ -186,7 +200,13 @@ fn install_helper(
         let _ = args;
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-        farlink::install::host_windows_plan(server, token, Some(install_id), pf.as_ref(), pd.as_ref())
+        farlink::install::host_windows_plan(
+            server,
+            token,
+            Some(install_id),
+            pf.as_ref(),
+            pd.as_ref(),
+        )
     };
     #[cfg(not(windows))]
     let steps = {
@@ -200,7 +220,8 @@ fn install_helper(
             .filter(|u| !u.is_empty() && u != "root");
         let old_user = match user {
             Some(name) => {
-                let (uid, home) = user_entry(&name).with_context(|| format!("user '{name}' not found"))?;
+                let (uid, home) =
+                    user_entry(&name).with_context(|| format!("user '{name}' not found"))?;
                 Some(OldLinuxUser { name, uid, home })
             }
             None => None,
@@ -208,13 +229,18 @@ fn install_helper(
         if !dry && unsafe { libc::geteuid() } != 0 {
             anyhow::bail!("the helper is installed as root: run the install command with sudo");
         }
-        if !dry && detach_if_inside_helper(args, server, token, install_id, old_user.as_ref(), log)? {
+        if !dry && detach_if_inside_helper(args, server, token, install_id, old_user.as_ref(), log)?
+        {
             return Ok(());
         }
-        let mut previous = vec![farlink::config::load_json::<HostConfig>(farlink::config::LINUX_HOST_CONFIG.as_ref())];
+        let mut previous = vec![farlink::config::load_json::<HostConfig>(
+            farlink::config::LINUX_HOST_CONFIG.as_ref(),
+        )];
         if let Some(u) = &old_user {
             log.push_str(&format!("Desktop user before: {}\n", u.name));
-            previous.push(farlink::config::load_json(&u.home.join(".config/farlink/host.json")));
+            previous.push(farlink::config::load_json(
+                &u.home.join(".config/farlink/host.json"),
+            ));
         }
         let here = LinuxHost {
             previous,
@@ -244,7 +270,9 @@ fn user_entry(name: &str) -> Option<(u32, std::path::PathBuf)> {
         let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
         return farlink::install::passwd_entry(name, &passwd);
     }
-    let home = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_string_lossy().into_owned();
+    let home = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }
+        .to_string_lossy()
+        .into_owned();
     Some((unsafe { (*pw).pw_uid }, home.into()))
 }
 
@@ -273,7 +301,16 @@ fn detach_if_inside_helper(
     let mut cmd = std::process::Command::new("systemd-run");
     cmd.args(["--unit", &unit, "--collect", "--quiet", "--"])
         .arg(&exe)
-        .args(["install", "--server", server, "--token", token, "--install-id", install_id, "--detached"]);
+        .args([
+            "install",
+            "--server",
+            server,
+            "--token",
+            token,
+            "--install-id",
+            install_id,
+            "--detached",
+        ]);
     if let Some(u) = old_user {
         cmd.args(["--user", &u.name]);
     }

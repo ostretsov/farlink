@@ -67,7 +67,8 @@ impl Api {
     /// Sign in. `username` empty = administrator; otherwise a person.
     pub fn login(server: &str, username: &str, password: &str) -> Result<String> {
         let url = format!("{}/api/login", server.trim_end_matches('/'));
-        let mut r = crate::dns::http().post(&url)
+        let mut r = crate::dns::http()
+            .post(&url)
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "username": username, "password": password }))
             .map_err(api_error)?;
@@ -87,7 +88,8 @@ impl Api {
     }
 
     pub fn overview(&self) -> Result<Overview> {
-        let mut r = crate::dns::http().get(&self.url("/api/overview"))
+        let mut r = crate::dns::http()
+            .get(&self.url("/api/overview"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -97,24 +99,28 @@ impl Api {
 
     /// Small pictures of a computer's screens (taken by its helper right now).
     pub fn preview(&self, machine_id: &str) -> Result<Preview> {
-        let mut r =
-            crate::dns::http().get(&self.url(&format!("/api/machines/{}/preview", url_encode(machine_id))))
-                .header("Authorization", &self.auth())
-                .header(CLIENT_HEADER, client_name())
-                .call()
-                .map_err(|e| match e {
-                    ureq::Error::StatusCode(503) => anyhow!("This computer is offline right now"),
-                    ureq::Error::StatusCode(504) => {
-                        anyhow!("No preview from this computer (its helper may be too old)")
-                    }
-                    e => api_error(e),
-                })?;
+        let mut r = crate::dns::http()
+            .get(&self.url(&format!("/api/machines/{}/preview", url_encode(machine_id))))
+            .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(503) => anyhow!("This computer is offline right now"),
+                ureq::Error::StatusCode(504) => {
+                    anyhow!("No preview from this computer (its helper may be too old)")
+                }
+                e => api_error(e),
+            })?;
         Ok(r.body_mut().read_json()?)
     }
 
     /// Audit log lines (administrator; see `server::api_audit`): oldest
     /// first, and whether older matching lines were left out.
-    pub fn audit(&self, filter: &crate::audit::Filter, limit: usize) -> Result<(Vec<String>, bool)> {
+    pub fn audit(
+        &self,
+        filter: &crate::audit::Filter,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool)> {
         let mut q = vec![format!("limit={limit}")];
         let mut add = |k: &str, v: &Option<String>| {
             if let Some(v) = v {
@@ -125,7 +131,8 @@ impl Api {
         add("from", &filter.from);
         add("to", &filter.to);
         add("q", &filter.text);
-        let mut r = crate::dns::http().get(&self.url(&format!("/api/audit?{}", q.join("&"))))
+        let mut r = crate::dns::http()
+            .get(&self.url(&format!("/api/audit?{}", q.join("&"))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -141,7 +148,8 @@ impl Api {
 
     /// The audit log's files, oldest first (administrator).
     pub fn audit_files(&self) -> Result<Vec<crate::audit::FileInfo>> {
-        let mut r = crate::dns::http().get(&self.url("/api/audit/files"))
+        let mut r = crate::dns::http()
+            .get(&self.url("/api/audit/files"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -155,7 +163,8 @@ impl Api {
 
     /// One audit log file as stored (`.jsonl` or `.jsonl.gz`).
     pub fn audit_file(&self, name: &str) -> Result<Vec<u8>> {
-        let mut r = crate::dns::http().get(&self.url(&format!("/api/audit/files/{}", url_encode(name))))
+        let mut r = crate::dns::http()
+            .get(&self.url(&format!("/api/audit/files/{}", url_encode(name))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -166,21 +175,22 @@ impl Api {
     /// One screen at full size, taken by the computer's helper right now.
     /// Older helpers answer with the small preview pictures instead.
     pub fn screenshot(&self, machine_id: &str, index: u8) -> Result<Frame> {
-        let mut r = crate::dns::http().get(&self.url(&format!(
-            "/api/machines/{}/screenshot/{index}",
-            url_encode(machine_id)
-        )))
-        .header("Authorization", &self.auth())
-        .header(CLIENT_HEADER, client_name())
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::StatusCode(503) => anyhow!("This computer is offline right now"),
-            ureq::Error::StatusCode(504) => anyhow!("The computer did not send the screenshot"),
-            e => api_error(e),
-        })?;
+        let mut r = crate::dns::http()
+            .get(&self.url(&format!(
+                "/api/machines/{}/screenshot/{index}",
+                url_encode(machine_id)
+            )))
+            .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(503) => anyhow!("This computer is offline right now"),
+                ureq::Error::StatusCode(504) => anyhow!("The computer did not send the screenshot"),
+                e => api_error(e),
+            })?;
         let p: Preview = r.body_mut().with_config().limit(64 << 20).read_json()?;
         decode_preview(&p)
             .into_iter()
@@ -210,7 +220,8 @@ impl Api {
 
     /// Give a computer a new display name (administrator only).
     pub fn rename(&self, machine_id: &str, name: &str) -> Result<()> {
-        crate::dns::http().post(&self.url(&format!("/api/machines/{machine_id}/rename")))
+        crate::dns::http()
+            .post(&self.url(&format!("/api/machines/{machine_id}/rename")))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name }))
@@ -220,7 +231,8 @@ impl Api {
 
     /// Replace the administrator's notes about a computer.
     pub fn set_notes(&self, machine_id: &str, notes: &str) -> Result<()> {
-        crate::dns::http().post(&self.url(&format!("/api/machines/{}/notes", url_encode(machine_id))))
+        crate::dns::http()
+            .post(&self.url(&format!("/api/machines/{}/notes", url_encode(machine_id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "notes": notes }))
@@ -230,7 +242,8 @@ impl Api {
 
     /// Replace a computer's tags (administrator only).
     pub fn set_machine_tags(&self, machine_id: &str, tags: &[String]) -> Result<()> {
-        crate::dns::http().post(&self.url(&format!("/api/machines/{}/tags", url_encode(machine_id))))
+        crate::dns::http()
+            .post(&self.url(&format!("/api/machines/{}/tags", url_encode(machine_id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "tags": tags }))
@@ -240,7 +253,8 @@ impl Api {
 
     /// Make a new tag (administrator only).
     pub fn create_tag(&self, name: &str, color: &str) -> Result<crate::grants::Tag> {
-        let mut r = crate::dns::http().post(&self.url("/api/tags"))
+        let mut r = crate::dns::http()
+            .post(&self.url("/api/tags"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name, "color": color }))
@@ -250,7 +264,8 @@ impl Api {
 
     /// Rename or recolour a tag (administrator only).
     pub fn edit_tag(&self, id: &str, name: &str, color: &str) -> Result<()> {
-        crate::dns::http().post(&self.url(&format!("/api/tags/{}", url_encode(id))))
+        crate::dns::http()
+            .post(&self.url(&format!("/api/tags/{}", url_encode(id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "name": name, "color": color }))
@@ -260,7 +275,8 @@ impl Api {
 
     /// Remove a tag from the server and every computer (administrator only).
     pub fn delete_tag(&self, id: &str) -> Result<()> {
-        crate::dns::http().delete(&self.url(&format!("/api/tags/{}", url_encode(id))))
+        crate::dns::http()
+            .delete(&self.url(&format!("/api/tags/{}", url_encode(id))))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -287,7 +303,8 @@ impl Api {
 
     /// Show or hide the "Locate" tray icon on every computer (administrator only).
     pub fn set_locate(&self, on: bool) -> Result<()> {
-        crate::dns::http().post(&self.url("/api/locate"))
+        crate::dns::http()
+            .post(&self.url("/api/locate"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_json(json!({ "on": on }))
@@ -298,23 +315,33 @@ impl Api {
     /// Wake a sleeping computer (Wake-on-LAN through another computer in its
     /// LAN). Returns the names of the computers sending the signal.
     pub fn wake(&self, machine_id: &str) -> Result<Vec<String>> {
-        let v = self.post_reading_error(&format!("/api/machines/{}/wake", url_encode(machine_id)))?;
+        let v =
+            self.post_reading_error(&format!("/api/machines/{}/wake", url_encode(machine_id)))?;
         Ok(v["via"]
             .as_array()
-            .map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
     /// Restart or switch off a computer (administrator only); returns once
     /// its helper took the order.
     pub fn power(&self, machine_id: &str, action: crate::proto::PowerAction) -> Result<()> {
-        self.post_reading_error(&format!("/api/machines/{}/{}", url_encode(machine_id), action.name()))?;
+        self.post_reading_error(&format!(
+            "/api/machines/{}/{}",
+            url_encode(machine_id),
+            action.name()
+        ))?;
         Ok(())
     }
 
     /// POST without a body; a refusal shows the server's own explanation.
     fn post_reading_error(&self, path: &str) -> Result<serde_json::Value> {
-        let mut r = crate::dns::http().post(&self.url(path))
+        let mut r = crate::dns::http()
+            .post(&self.url(path))
             .config()
             .http_status_as_error(false)
             .build()
@@ -334,7 +361,8 @@ impl Api {
     }
 
     pub fn revoke(&self, token: &str) -> Result<()> {
-        crate::dns::http().delete(&self.url(&format!("/api/grants/{token}")))
+        crate::dns::http()
+            .delete(&self.url(&format!("/api/grants/{token}")))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -343,7 +371,8 @@ impl Api {
     }
 
     pub fn logout(&self) {
-        let _ = crate::dns::http().post(&self.url("/api/logout"))
+        let _ = crate::dns::http()
+            .post(&self.url("/api/logout"))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .send_empty();
@@ -573,20 +602,31 @@ impl Default for ShellLog {
 pub fn needs_terminal(command: &str) -> Option<String> {
     for part in command.split(['|', ';', '&', '\n', '(', ')', '`']) {
         let mut words = part.split_whitespace().skip_while(|w| {
-            matches!(*w, "sudo" | "env" | "nice" | "time" | "exec" | "command" | "nohup") || w.starts_with('-') || w.contains('=')
+            matches!(
+                *w,
+                "sudo" | "env" | "nice" | "time" | "exec" | "command" | "nohup"
+            ) || w.starts_with('-')
+                || w.contains('=')
         });
         let Some(first) = words.next() else { continue };
         let program = first.rsplit('/').next().unwrap_or(first);
         let args: Vec<&str> = words.collect();
         // Only the program's own first option: `watch df -h` still needs a terminal.
-        if args.first().is_some_and(|a| matches!(*a, "--help" | "--version")) {
+        if args
+            .first()
+            .is_some_and(|a| matches!(*a, "--help" | "--version"))
+        {
             continue;
         }
         // `top -b`, `top -bn1`, `iotop --batch`: printed once, no terminal needed.
-        let batch = args.iter().any(|a| *a == "--batch" || (a.starts_with('-') && !a.starts_with("--") && a.contains('b')));
+        let batch = args.iter().any(|a| {
+            *a == "--batch" || (a.starts_with('-') && !a.starts_with("--") && a.contains('b'))
+        });
         let instead = match program {
             "top" | "atop" if batch => continue,
-            "top" | "htop" | "btop" | "atop" | "glances" => "try `top -b -n 1 | head -20` or `ps aux --sort=-%cpu | head`",
+            "top" | "htop" | "btop" | "atop" | "glances" => {
+                "try `top -b -n 1 | head -20` or `ps aux --sort=-%cpu | head`"
+            }
             "iotop" if batch => continue,
             "iotop" => "try `iotop -b -n 1`",
             "iftop" | "nload" | "bmon" => "try `ip -s link` or `cat /proc/net/dev`",
@@ -598,7 +638,9 @@ pub fn needs_terminal(command: &str) -> Option<String> {
             "tmux" | "screen" => "run the commands here directly",
             _ => continue,
         };
-        return Some(format!("{program} needs a full terminal, which this window is not: {instead}"));
+        return Some(format!(
+            "{program} needs a full terminal, which this window is not: {instead}"
+        ));
     }
     None
 }
@@ -640,7 +682,9 @@ pub fn clean_output(text: &str) -> String {
 impl ShellLog {
     /// The remote computer is Windows (its folders start with a drive letter).
     pub fn windows(&self) -> bool {
-        self.cwd.as_deref().is_some_and(|c| c.as_bytes().get(1) == Some(&b':'))
+        self.cwd
+            .as_deref()
+            .is_some_and(|c| c.as_bytes().get(1) == Some(&b':'))
     }
 
     /// The prompt shown before a command.
@@ -654,7 +698,11 @@ impl ShellLog {
     }
 
     pub fn push(&mut self, kind: ShellText, text: &str) {
-        let text = if kind == ShellText::Command { text.to_string() } else { clean_output(text) };
+        let text = if kind == ShellText::Command {
+            text.to_string()
+        } else {
+            clean_output(text)
+        };
         if text.is_empty() {
             return;
         }
@@ -703,7 +751,12 @@ impl ShellLog {
             SessionMsg::ShellOutput { text, err, .. } => {
                 self.push(if err { ShellText::Err } else { ShellText::Out }, &text)
             }
-            SessionMsg::ShellDone { req, code, cwd, error } => {
+            SessionMsg::ShellDone {
+                req,
+                code,
+                cwd,
+                error,
+            } => {
                 if !cwd.is_empty() {
                     self.cwd = Some(cwd);
                 }
@@ -1333,7 +1386,8 @@ impl Pictures {
         }
         let dec = match self.video.entry(h.monitor) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => match crate::video::VideoDecoder::new() {
+            std::collections::hash_map::Entry::Vacant(e) => match crate::video::VideoDecoder::new()
+            {
                 Ok(d) => e.insert(d),
                 Err(err) => {
                     log::warn!("{err:#}");
@@ -1403,7 +1457,15 @@ impl SessionHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let (raw, _) = mpsc::channel(4);
         let shared = Arc::new(Mutex::new(SessionShared::new(view_only)));
-        (SessionHandle { shared, tx, raw, repaint: Arc::new(|| {}) }, rx)
+        (
+            SessionHandle {
+                shared,
+                tx,
+                raw,
+                repaint: Arc::new(|| {}),
+            },
+            rx,
+        )
     }
 
     pub fn send(&self, m: SessionMsg) {
@@ -1621,7 +1683,11 @@ impl SessionHandle {
             s.shell.asked = Some(Instant::now());
             s.take_req()
         };
-        self.send(SessionMsg::ShellRun { req, command: String::new(), powershell: false });
+        self.send(SessionMsg::ShellRun {
+            req,
+            command: String::new(),
+            powershell: false,
+        });
     }
 
     /// Run a command in the remote shell (one at a time).
@@ -1638,7 +1704,11 @@ impl SessionHandle {
             (req, s.shell.windows() && s.shell.powershell)
         };
         let (req, powershell) = req;
-        self.send(SessionMsg::ShellRun { req, command: command.to_string(), powershell });
+        self.send(SessionMsg::ShellRun {
+            req,
+            command: command.to_string(),
+            powershell,
+        });
     }
 
     /// A command that is not run (`why` says so): shown in the transcript only.
@@ -1661,7 +1731,10 @@ impl SessionHandle {
             }
             req
         };
-        self.send(SessionMsg::ShellInput { req, text: text.to_string() });
+        self.send(SessionMsg::ShellInput {
+            req,
+            text: text.to_string(),
+        });
     }
 
     pub fn shell_stop(&self) {
@@ -1971,14 +2044,20 @@ mod tests {
             for m in msgs {
                 let m = Message::Binary(m.into());
                 let decoded = p.decode(&m);
-                assert!(s.apply_decoded(&m, decoded, &q).is_empty(), "no refresh needed");
+                assert!(
+                    s.apply_decoded(&m, decoded, &q).is_empty(),
+                    "no refresh needed"
+                );
             }
         };
         for shift in [0, 3, 9] {
             seq += 1;
             let msgs = enc.encode(screen(shift), &q, 0, seq).unwrap();
             assert_eq!(msgs.len(), 1, "one video frame");
-            assert_eq!(TileHeader::decode(&msgs[0]).unwrap().0.format, TileFormat::H264);
+            assert_eq!(
+                TileHeader::decode(&msgs[0]).unwrap().0.format,
+                TileFormat::H264
+            );
             send(msgs, &mut s, &mut pictures);
             let got = s.canvases[&0].frame.as_ref().unwrap();
             assert_eq!((got.width, got.height), (w, h));
@@ -1990,22 +2069,49 @@ mod tests {
                     (0..3).any(|i| a[i].abs_diff(b[i]) > 60)
                 })
                 .count();
-            assert!(off < (w * h / 50) as usize, "picture {shift}: {off} pixels far off");
+            assert!(
+                off < (w * h / 50) as usize,
+                "picture {shift}: {off} pixels far off"
+            );
         }
         // Nothing moved: nothing sent.
         assert!(enc.encode(screen(9), &q, 0, seq + 1).unwrap().is_empty());
         // Still: the soft parts come again lossless, as pictures.
         assert!(enc.needs_refine());
         let sharp = enc.refine(&q, 0, seq + 2).unwrap();
-        assert!(sharp.iter().all(|m| TileHeader::decode(m).unwrap().0.format != TileFormat::H264));
+        assert!(
+            sharp
+                .iter()
+                .all(|m| TileHeader::decode(m).unwrap().0.format != TileFormat::H264)
+        );
         send(sharp, &mut s, &mut pictures);
-        assert_eq!(s.canvases[&0].frame.as_ref().unwrap(), &screen(9), "exact once still");
+        assert_eq!(
+            s.canvases[&0].frame.as_ref().unwrap(),
+            &screen(9),
+            "exact once still"
+        );
         // A small change: only that part is copied from the next video frame.
         let mut moved = screen(9);
-        moved.fill_rect(Rect { x: 200, y: 150, w: 20, h: 20 }, [200, 0, 0, 255]);
-        send(enc.encode(moved, &q, 0, seq + 3).unwrap(), &mut s, &mut pictures);
+        moved.fill_rect(
+            Rect {
+                x: 200,
+                y: 150,
+                w: 20,
+                h: 20,
+            },
+            [200, 0, 0, 255],
+        );
+        send(
+            enc.encode(moved, &q, 0, seq + 3).unwrap(),
+            &mut s,
+            &mut pictures,
+        );
         let got = s.canvases[&0].frame.as_ref().unwrap();
-        assert_eq!(got.pixel(10, 10), screen(9).pixel(10, 10), "still parts stay sharp");
+        assert_eq!(
+            got.pixel(10, 10),
+            screen(9).pixel(10, 10),
+            "still parts stay sharp"
+        );
         let red = got.pixel(210, 160);
         assert!(red[0] > 150 && red[1] < 60, "{red:?}");
     }
@@ -2013,7 +2119,10 @@ mod tests {
     #[test]
     fn a_lost_video_frame_asks_for_one_refresh() {
         use crate::codec::MonitorEncoder;
-        let q = Quality { codec: crate::quality::Codec::Video, ..Quality::default() };
+        let q = Quality {
+            codec: crate::quality::Codec::Video,
+            ..Quality::default()
+        };
         let f = |c: u8| crate::codec::Frame::filled(64, 48, [c, 100, 100, 255]);
         let mut enc = MonitorEncoder::default();
         let mut pictures = Pictures::default();
@@ -2035,14 +2144,19 @@ mod tests {
 
     #[test]
     fn video_only_goes_to_helpers_that_can() {
-        let q = Quality { codec: crate::quality::Codec::Video, ..Quality::default() };
+        let q = Quality {
+            codec: crate::quality::Codec::Video,
+            ..Quality::default()
+        };
         assert_eq!(q.for_helper(true).codec, crate::quality::Codec::Video);
         assert_eq!(q.for_helper(false).codec, crate::quality::Codec::Auto);
         let old_hello = r#"{"t":"hello","hostname":"pc","os":"Linux","version":"0.1.27","monitors":[],"view_only":false}"#;
         let mut s = SessionShared::new(false);
         let r = s.apply(&Message::Text(old_hello.into()), &q);
         assert!(!s.helper_video);
-        assert!(r.contains(&SessionMsg::Quality { quality: q.for_helper(false) }));
+        assert!(r.contains(&SessionMsg::Quality {
+            quality: q.for_helper(false)
+        }));
     }
 
     use super::*;
@@ -2067,7 +2181,11 @@ mod tests {
         s.transfer(1).unwrap().done = 5_000_000;
         assert_eq!(s.transfer(1).unwrap().progress(), 5_000_000);
         let progress = |req, done| {
-            Message::Text(serde_json::to_string(&SessionMsg::FsProgress { req, done }).unwrap().into())
+            Message::Text(
+                serde_json::to_string(&SessionMsg::FsProgress { req, done })
+                    .unwrap()
+                    .into(),
+            )
         };
         let q = Quality::default();
         s.apply_decoded(&progress(1, 1_048_576), None, &q);
@@ -2082,10 +2200,21 @@ mod tests {
         assert_eq!(s.transfer(2).unwrap().confirmed, None);
         // The end confirms all of it.
         s.transfer(1).unwrap().confirmed = Some(2_000_000);
-        let done = SessionMsg::FsDone { req: 1, path: "C:\\big.bin".into(), error: None };
-        s.apply_decoded(&Message::Text(serde_json::to_string(&done).unwrap().into()), None, &q);
+        let done = SessionMsg::FsDone {
+            req: 1,
+            path: "C:\\big.bin".into(),
+            error: None,
+        };
+        s.apply_decoded(
+            &Message::Text(serde_json::to_string(&done).unwrap().into()),
+            None,
+            &q,
+        );
         let t = s.transfer(1).unwrap();
-        assert_eq!((t.confirmed, &t.state), (Some(5_000_000), &TransferState::Done));
+        assert_eq!(
+            (t.confirmed, &t.state),
+            (Some(5_000_000), &TransferState::Done)
+        );
         assert_eq!(t.remote.as_deref(), Some("C:\\big.bin"));
     }
 
@@ -2217,7 +2346,10 @@ mod tests {
             view_only: false,
             mcp: true,
         };
-        assert_eq!(t.url().unwrap(), "ws://h:1/ws/view/m1?token=tk&view_only=0&client=mcp");
+        assert_eq!(
+            t.url().unwrap(),
+            "ws://h:1/ws/view/m1?token=tk&view_only=0&client=mcp"
+        );
         let g = Target::Guest(GuestLink {
             server: "http://h:1".into(),
             token: "zz".into(),
@@ -2262,10 +2394,12 @@ mod tests {
                 Ok(())
             }
         }
-        s.sound_out = Arc::new(move || Ok(Box::new(Count(p2.clone())) as Box<dyn crate::audio::Sink>));
+        s.sound_out =
+            Arc::new(move || Ok(Box::new(Count(p2.clone())) as Box<dyn crate::audio::Sink>));
         let mut enc = crate::audio::Encoder::new().unwrap();
         let piece = Message::Binary(
-            crate::proto::audio_encode(&enc.encode(&[0; crate::audio::FRAME_SAMPLES]).unwrap()).into(),
+            crate::proto::audio_encode(&enc.encode(&[0; crate::audio::FRAME_SAMPLES]).unwrap())
+                .into(),
         );
         assert!(s.apply(&piece, &q).is_empty());
         assert_eq!(s.sound_packets, 1);
@@ -2399,10 +2533,28 @@ mod tests {
 
     #[test]
     fn full_screen_programs_are_explained_instead_of_run() {
-        for c in ["htop", "top", "sudo htop", "/usr/bin/top -d 1", "vim notes.txt", "nano", "watch df -h", "watch -n 1 ls -b", "ps aux | less && htop", "LANG=C top", "iftop -i eth0", "tmux", "cd /tmp; vi x"] {
+        for c in [
+            "htop",
+            "top",
+            "sudo htop",
+            "/usr/bin/top -d 1",
+            "vim notes.txt",
+            "nano",
+            "watch df -h",
+            "watch -n 1 ls -b",
+            "ps aux | less && htop",
+            "LANG=C top",
+            "iftop -i eth0",
+            "tmux",
+            "cd /tmp; vi x",
+        ] {
             assert!(needs_terminal(c).is_some(), "{c}");
         }
-        assert!(needs_terminal("htop").unwrap().starts_with("htop needs a full terminal"));
+        assert!(
+            needs_terminal("htop")
+                .unwrap()
+                .starts_with("htop needs a full terminal")
+        );
         for c in [
             "top -b -n 1",
             "top -bn1 | head",
@@ -2426,7 +2578,10 @@ mod tests {
         let handle = SessionHandle::start(Target::Demo, Quality::default(), false, Arc::new(|| {}));
         handle.shell_not_run("htop", "htop needs a full terminal");
         let s = handle.shared.lock().unwrap();
-        assert_eq!(s.shell.running, None, "nothing runs, so the next command can");
+        assert_eq!(
+            s.shell.running, None,
+            "nothing runs, so the next command can"
+        );
         assert_eq!(s.shell.text(), " $ htop\n[htop needs a full terminal]\n");
     }
 
@@ -2443,17 +2598,42 @@ mod tests {
     fn shell_transcript_marks_failures_and_keeps_the_folder() {
         let mut log = ShellLog::default();
         assert_eq!(log.cwd, None);
-        log.message(SessionMsg::ShellDone { req: 1, code: None, cwd: "/home/a".into(), error: None });
+        log.message(SessionMsg::ShellDone {
+            req: 1,
+            code: None,
+            cwd: "/home/a".into(),
+            error: None,
+        });
         assert_eq!(log.cwd.as_deref(), Some("/home/a"));
-        assert!(log.parts.is_empty(), "the first answer only names the folder");
+        assert!(
+            log.parts.is_empty(),
+            "the first answer only names the folder"
+        );
         assert_eq!(log.prompt(), "/home/a $");
         assert!(!log.windows());
 
         log.running = Some(2);
-        log.message(SessionMsg::ShellOutput { req: 2, text: "partial".into(), err: false });
-        log.message(SessionMsg::ShellOutput { req: 2, text: " line".into(), err: false });
-        log.message(SessionMsg::ShellOutput { req: 2, text: "boom\n".into(), err: true });
-        log.message(SessionMsg::ShellDone { req: 2, code: Some(2), cwd: "/tmp".into(), error: None });
+        log.message(SessionMsg::ShellOutput {
+            req: 2,
+            text: "partial".into(),
+            err: false,
+        });
+        log.message(SessionMsg::ShellOutput {
+            req: 2,
+            text: " line".into(),
+            err: false,
+        });
+        log.message(SessionMsg::ShellOutput {
+            req: 2,
+            text: "boom\n".into(),
+            err: true,
+        });
+        log.message(SessionMsg::ShellDone {
+            req: 2,
+            code: Some(2),
+            cwd: "/tmp".into(),
+            error: None,
+        });
         assert_eq!(log.running, None);
         assert_eq!(log.cwd.as_deref(), Some("/tmp"));
         assert_eq!(
@@ -2466,10 +2646,27 @@ mod tests {
         );
 
         log.running = Some(3);
-        log.message(SessionMsg::ShellOutput { req: 3, text: "no newline".into(), err: false });
-        log.message(SessionMsg::ShellDone { req: 3, code: Some(0), cwd: "/tmp".into(), error: None });
-        assert!(log.text().ends_with("no newline\n"), "the next prompt starts on its own line");
-        log.message(SessionMsg::ShellDone { req: 4, code: None, cwd: "/tmp".into(), error: Some("Another command is still running".into()) });
+        log.message(SessionMsg::ShellOutput {
+            req: 3,
+            text: "no newline".into(),
+            err: false,
+        });
+        log.message(SessionMsg::ShellDone {
+            req: 3,
+            code: Some(0),
+            cwd: "/tmp".into(),
+            error: None,
+        });
+        assert!(
+            log.text().ends_with("no newline\n"),
+            "the next prompt starts on its own line"
+        );
+        log.message(SessionMsg::ShellDone {
+            req: 4,
+            code: None,
+            cwd: "/tmp".into(),
+            error: Some("Another command is still running".into()),
+        });
         assert!(log.text().ends_with("[Another command is still running]\n"));
 
         log.clear();
@@ -2478,7 +2675,10 @@ mod tests {
 
     #[test]
     fn windows_prompts_follow_the_chosen_shell() {
-        let mut log = ShellLog { cwd: Some("C:\\Users\\admin".into()), ..Default::default() };
+        let mut log = ShellLog {
+            cwd: Some("C:\\Users\\admin".into()),
+            ..Default::default()
+        };
         assert!(log.windows());
         assert!(log.powershell, "PowerShell by default");
         assert_eq!(log.prompt(), "PS C:\\Users\\admin>");
@@ -2492,7 +2692,14 @@ mod tests {
         log.push(ShellText::Command, "first\n");
         let chunk = "ж".repeat(1000); // 2 bytes each: cuts must land between characters
         for i in 0..400 {
-            log.push(if i % 2 == 0 { ShellText::Out } else { ShellText::Err }, &chunk);
+            log.push(
+                if i % 2 == 0 {
+                    ShellText::Out
+                } else {
+                    ShellText::Err
+                },
+                &chunk,
+            );
         }
         let text = log.text();
         assert!(text.len() <= MAX_SHELL_TEXT);
@@ -2510,7 +2717,10 @@ mod tests {
         let wait = |what: &str, done: &dyn Fn(&ShellLog) -> bool| {
             let start = Instant::now();
             while !done(&handle.shared.lock().unwrap().shell) {
-                assert!(start.elapsed() < std::time::Duration::from_secs(10), "waiting for {what}");
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "waiting for {what}"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
@@ -2523,9 +2733,16 @@ mod tests {
         let shared = handle.shared.lock().unwrap();
         let log = &shared.shell;
         let text = log.text();
-        assert!(text.contains("$ echo from-the-shell; echo warn >&2\n"), "{text}");
+        assert!(
+            text.contains("$ echo from-the-shell; echo warn >&2\n"),
+            "{text}"
+        );
         assert!(text.contains("from-the-shell\n"), "{text}");
-        assert!(log.parts.iter().any(|(k, t)| *k == ShellText::Err && t.contains("warn")));
+        assert!(
+            log.parts
+                .iter()
+                .any(|(k, t)| *k == ShellText::Err && t.contains("warn"))
+        );
         assert!(!text.contains("ignored"), "one command at a time");
     }
 }

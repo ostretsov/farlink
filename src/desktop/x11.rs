@@ -471,24 +471,42 @@ mod bench_video {
             f
         };
         for codec in [Codec::Auto, Codec::Jpeg, Codec::Video] {
-            let q = Quality { codec, ..Quality::default() };
+            let q = Quality {
+                codec,
+                ..Quality::default()
+            };
             let mut enc = MonitorEncoder::default();
-            let first: usize = enc.encode(scrolled(0), &q, 0, 1).unwrap().iter().map(|m| m.len()).sum();
+            let first: usize = enc
+                .encode(scrolled(0), &q, 0, 1)
+                .unwrap()
+                .iter()
+                .map(|m| m.len())
+                .sum();
             let t = std::time::Instant::now();
             let n = 30;
             let mut bytes = 0;
             for k in 1..=n {
-                bytes += enc.encode(scrolled(k), &q, 0, k + 1).unwrap().iter().map(|m| m.len()).sum::<usize>();
+                bytes += enc
+                    .encode(scrolled(k), &q, 0, k + 1)
+                    .unwrap()
+                    .iter()
+                    .map(|m| m.len())
+                    .sum::<usize>();
             }
             let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
             // The viewer's side: decode the same pictures again.
             let mut pictures = crate::net::Pictures::default();
             let mut enc2 = MonitorEncoder::default();
-            let msgs: Vec<_> = (0..=n).flat_map(|k| enc2.encode(scrolled(k), &q, 0, k + 1).unwrap()).collect();
+            let msgs: Vec<_> = (0..=n)
+                .flat_map(|k| enc2.encode(scrolled(k), &q, 0, k + 1).unwrap())
+                .collect();
             let t = std::time::Instant::now();
             for m in msgs {
                 let m = tokio_tungstenite::tungstenite::Message::Binary(m.into());
-                assert!(!matches!(pictures.decode(&m), Some(crate::net::Picture::Broken { .. }) | None));
+                assert!(!matches!(
+                    pictures.decode(&m),
+                    Some(crate::net::Picture::Broken { .. }) | None
+                ));
             }
             let decode_ms = t.elapsed().as_secs_f64() * 1000.0 / (n + 1) as f64;
             let sharp: usize = enc.refine(&q, 0, 99).unwrap().iter().map(|m| m.len()).sum();

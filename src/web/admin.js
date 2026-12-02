@@ -14,6 +14,10 @@ const TAG_COLORS = { grey: '#8b8d98', red: '#e5484d', orange: '#f76b15', amber: 
   blue: '#0090ff', indigo: '#3e63dd', purple: '#8e4ec6', pink: '#d6409f' };
 // Tags picked above the list: only computers with all of them are shown (this page only).
 const tagFilter = new Set();
+// Which part of the page is open: Computers (/), Users or Version. People
+// (not administrators) only ever see their computers.
+const PAGES = { '/': 'Farlink', '/users': 'Users · Farlink', '/version': 'Version · Farlink' };
+const PAGE = PAGES[location.pathname] ? location.pathname : '/';
 let sortActivity = localStorage.getItem('farlink_sort_activity') === '1';
 
 // Mouse and keyboard use of the last 5 minutes (src/activity.rs: same numbers and colours).
@@ -124,6 +128,10 @@ function render() {
   if (!data) return;
   const admin = data.role === 'admin';
   document.querySelectorAll('.admin-only').forEach((el) => el.classList.toggle('hidden', !admin));
+  $('nav').classList.toggle('hidden', !admin);
+  const page = admin ? PAGE : '/';
+  document.querySelectorAll('[data-page]').forEach((el) => el.classList.toggle('offpage', el.dataset.page !== page));
+  document.title = PAGES[page];
   $('me').textContent = data.user_name;
   $('filter').classList.toggle('hidden', !admin && data.machines.length < 8);
   $('mtitle').textContent = admin ? 'Computers' : 'My computers';
@@ -342,12 +350,11 @@ async function setLocate(on) {
   refresh();
 }
 
-// Relay version in the header; update details and the "Update now" button
-// are in the administrator's "Relay server" card.
+// The administrator's "Relay server" card (Version page): version, update
+// details and the "Update now" button.
 function renderServer(admin) {
   const u = data.server_update || {};
   const when = (t) => t ? ago(data.now - t) : 'never';
-  $('ver').textContent = admin ? 'relay ' + data.server_version : '';
   if (!admin) return;
   $('srvSource').innerHTML = u.source
     ? 'updates itself from <a href="https://github.com/' + esc(u.source) + '/releases" target="_blank">github.com/' + esc(u.source) + '</a>, hourly'

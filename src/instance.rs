@@ -29,7 +29,9 @@ impl HelperLock {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let Some(mut file) = open_locked(path)? else { return Ok(None) };
+        let Some(mut file) = open_locked(path)? else {
+            return Ok(None);
+        };
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         write!(file, "{}", std::process::id())?;
@@ -40,7 +42,10 @@ impl HelperLock {
     /// Process id of the helper holding the lock, as it wrote it.
     pub fn holder(path: &Path) -> Option<u32> {
         let mut text = String::new();
-        std::fs::File::open(path).ok()?.read_to_string(&mut text).ok()?;
+        std::fs::File::open(path)
+            .ok()?
+            .read_to_string(&mut text)
+            .ok()?;
         text.trim().parse().ok()
     }
 }
@@ -96,7 +101,10 @@ mod tests {
         let path = lock_path(&dir.join("host.json"));
         let first = HelperLock::take(&path).unwrap().expect("free at first");
         assert_eq!(HelperLock::holder(&path), Some(std::process::id()));
-        assert!(HelperLock::take(&path).unwrap().is_none(), "a second copy must not get it");
+        assert!(
+            HelperLock::take(&path).unwrap().is_none(),
+            "a second copy must not get it"
+        );
         drop(first);
         let again = HelperLock::take(&path).unwrap();
         assert!(again.is_some(), "free again once the holder is gone");

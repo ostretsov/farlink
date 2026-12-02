@@ -301,7 +301,9 @@ impl SessionMsg {
     pub fn is_shell_request(&self) -> bool {
         matches!(
             self,
-            SessionMsg::ShellRun { .. } | SessionMsg::ShellInput { .. } | SessionMsg::ShellStop { .. }
+            SessionMsg::ShellRun { .. }
+                | SessionMsg::ShellInput { .. }
+                | SessionMsg::ShellStop { .. }
         )
     }
 }
@@ -505,7 +507,9 @@ pub enum AgentMsg {
     /// host -> relay: the health of the computer's physical disks
     /// (`crate::disk_health`), on connecting and after every new check
     /// (Windows helpers, every 6 h). Older relays ignore it.
-    DiskHealth { disks: Vec<crate::disk_health::PhysicalDisk> },
+    DiskHealth {
+        disks: Vec<crate::disk_health::PhysicalDisk>,
+    },
     /// host -> relay: this computer is about to go to sleep (Windows said so).
     /// The relay shows it as asleep (a wake signal makes sense) and closes the
     /// connection; older relays ignore it and notice the silence instead.
@@ -701,13 +705,27 @@ mod tests {
         // Empty, unknown format, other messages: not sound.
         assert_eq!(audio_decode(&audio_encode(&[])), None);
         assert_eq!(audio_decode(&[AUDIO_MAGIC, 7, 1]), None);
-        assert_eq!(audio_decode(&FileChunk { req: 1, last: false }.encode(b"xyz")), None);
+        assert_eq!(
+            audio_decode(
+                &FileChunk {
+                    req: 1,
+                    last: false
+                }
+                .encode(b"xyz")
+            ),
+            None
+        );
         // The viewer's request, and helpers that never said they can.
         let on = serde_json::to_string(&SessionMsg::Audio { on: true }).unwrap();
         assert_eq!(on, r#"{"t":"audio","on":true}"#);
-        assert!(!SessionMsg::Audio { on: true }.is_control(), "watching only may listen");
+        assert!(
+            !SessionMsg::Audio { on: true }.is_control(),
+            "watching only may listen"
+        );
         let old = r#"{"t":"hello","hostname":"h","os":"o","version":"0.1.0","monitors":[],"view_only":false}"#;
-        let SessionMsg::Hello { audio, .. } = serde_json::from_str(old).unwrap() else { panic!() };
+        let SessionMsg::Hello { audio, .. } = serde_json::from_str(old).unwrap() else {
+            panic!()
+        };
         assert!(!audio);
     }
 

@@ -99,7 +99,10 @@ pub fn xserver_auth(args: &[String], display: &str) -> Option<(PathBuf, bool)> {
     if !matches!(name, "Xorg" | "X" | "Xorg.bin" | "Xwayland") {
         return None;
     }
-    let auth = args.windows(2).find(|w| w[0] == "-auth").map(|w| PathBuf::from(&w[1]))?;
+    let auth = args
+        .windows(2)
+        .find(|w| w[0] == "-auth")
+        .map(|w| PathBuf::from(&w[1]))?;
     let names_display = args.iter().skip(1).any(|a| a.starts_with(':'));
     let exact = args.iter().skip(1).any(|a| a == display);
     if names_display && !exact {
@@ -134,7 +137,11 @@ pub struct ProcEnv {
 /// their environment: first those in the session's scope
 /// (`session-ID.scope`), else the same user's (GNOME's systemd user units),
 /// the display most of them name. Only local displays (`:N`).
-pub fn session_display(procs: &[ProcEnv], session_id: &str, uid: u32) -> Option<(String, Option<String>)> {
+pub fn session_display(
+    procs: &[ProcEnv],
+    session_id: &str,
+    uid: u32,
+) -> Option<(String, Option<String>)> {
     let scope = format!("/session-{session_id}.scope");
     let local = |p: &ProcEnv| {
         environ_value(&p.environ, "DISPLAY")
@@ -150,7 +157,10 @@ pub fn session_display(procs: &[ProcEnv], session_id: &str, uid: u32) -> Option<
             }
         }
         let best = counts.iter().max_by_key(|(_, n)| *n)?.0.clone();
-        let xauth = found.iter().filter(|(d, _)| *d == best).find_map(|(_, x)| x.clone());
+        let xauth = found
+            .iter()
+            .filter(|(d, _)| *d == best)
+            .find_map(|(_, x)| x.clone());
         Some((best, xauth))
     };
     let in_scope: Vec<_> = procs
@@ -161,7 +171,13 @@ pub fn session_display(procs: &[ProcEnv], session_id: &str, uid: u32) -> Option<
     if !in_scope.is_empty() {
         return pick(in_scope);
     }
-    pick(procs.iter().filter(|p| p.uid == uid).filter_map(local).collect())
+    pick(
+        procs
+            .iter()
+            .filter(|p| p.uid == uid)
+            .filter_map(local)
+            .collect(),
+    )
 }
 
 /// Cookies that may open `display`, best first, without repeats: the X
@@ -180,7 +196,11 @@ pub fn xauth_candidates(
     let mut unnamed = Vec::new();
     for args in xservers {
         if let Some((auth, is_exact)) = xserver_auth(args, display) {
-            if is_exact { exact.push(auth) } else { unnamed.push(auth) }
+            if is_exact {
+                exact.push(auth)
+            } else {
+                unnamed.push(auth)
+            }
         }
     }
     let mut all = exact;
@@ -234,7 +254,12 @@ pub fn helper_env(target: &Target) -> Vec<(&'static str, Option<String>)> {
             ("PULSE_SERVER", None),
             ("PULSE_COOKIE", None),
         ],
-        Target::Desktop { display, xauthority, person, .. } => {
+        Target::Desktop {
+            display,
+            xauthority,
+            person,
+            ..
+        } => {
             let mut env = vec![
                 ("DISPLAY", Some(display.clone())),
                 ("XAUTHORITY", Some(xauthority.display().to_string())),
@@ -243,8 +268,14 @@ pub fn helper_env(target: &Target) -> Vec<(&'static str, Option<String>)> {
                 Some(p) => env.extend([
                     ("FARLINK_SESSION_USER", Some(p.name.clone())),
                     ("FARLINK_SESSION_HOME", Some(p.home.display().to_string())),
-                    ("PULSE_SERVER", Some(format!("unix:/run/user/{}/pulse/native", p.uid))),
-                    ("PULSE_COOKIE", Some(format!("{}/.config/pulse/cookie", p.home.display()))),
+                    (
+                        "PULSE_SERVER",
+                        Some(format!("unix:/run/user/{}/pulse/native", p.uid)),
+                    ),
+                    (
+                        "PULSE_COOKIE",
+                        Some(format!("{}/.config/pulse/cookie", p.home.display())),
+                    ),
                 ]),
                 None => env.extend([
                     ("FARLINK_SESSION_USER", Some(String::new())),
@@ -317,8 +348,14 @@ mod imp {
     const STOP_WAIT: Duration = Duration::from_secs(3);
 
     fn loginctl(args: &[&str]) -> Option<String> {
-        let out = Command::new("loginctl").args(args).stderr(Stdio::null()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        let out = Command::new("loginctl")
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     fn active_session_id() -> Option<String> {
@@ -329,15 +366,40 @@ mod imp {
 
     fn session_info(id: &str) -> Option<SessionInfo> {
         parse_session(&loginctl(&[
-            "show-session", id, "-p", "Id", "-p", "Type", "-p", "Class", "-p", "Display", "-p", "Name",
-            "-p", "User", "-p", "State", "-p", "Remote", "-p", "Leader",
+            "show-session",
+            id,
+            "-p",
+            "Id",
+            "-p",
+            "Type",
+            "-p",
+            "Class",
+            "-p",
+            "Display",
+            "-p",
+            "Name",
+            "-p",
+            "User",
+            "-p",
+            "State",
+            "-p",
+            "Remote",
+            "-p",
+            "Leader",
         ])?)
     }
 
     fn x_servers() -> Vec<Vec<String>> {
-        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
         dir.filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            })
             .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
             .map(|raw| {
                 raw.split(|b| *b == 0)
@@ -351,9 +413,16 @@ mod imp {
 
     fn processes() -> Vec<ProcEnv> {
         use std::os::unix::fs::MetadataExt;
-        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
         dir.filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+            })
             .filter_map(|e| {
                 let p = e.path();
                 Some(ProcEnv {
@@ -367,13 +436,19 @@ mod imp {
 
     /// Fill in the display of an X11 session logind has none for (GDM),
     /// remembered per session so `/proc` is not read every second.
-    fn complete(mut s: SessionInfo, known: &mut Option<(String, String, Option<String>)>) -> SessionInfo {
+    fn complete(
+        mut s: SessionInfo,
+        known: &mut Option<(String, String, Option<String>)>,
+    ) -> SessionInfo {
         if s.kind != "x11" || !s.display.is_empty() {
             return s;
         }
         if known.as_ref().is_none_or(|(id, ..)| *id != s.id) {
             *known = session_display(&processes(), &s.id, s.uid).map(|(d, x)| {
-                log::info!("session {} has no display in logind; its programs use {d}", s.id);
+                log::info!(
+                    "session {} has no display in logind; its programs use {d}",
+                    s.id
+                );
                 (s.id.clone(), d, x)
             });
         }
@@ -392,9 +467,17 @@ mod imp {
         let home = if pw.is_null() {
             PathBuf::from(format!("/home/{}", s.user))
         } else {
-            PathBuf::from(unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_string_lossy().into_owned())
+            PathBuf::from(
+                unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
         };
-        Some(Person { name: s.user.clone(), uid: s.uid, home })
+        Some(Person {
+            name: s.user.clone(),
+            uid: s.uid,
+            home,
+        })
     }
 
     /// Does `farlink-host probe-display` open `display` with this cookie?
@@ -417,7 +500,9 @@ mod imp {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
-                Ok(None) if started.elapsed() < STOP_WAIT => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) if started.elapsed() < STOP_WAIT => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -429,7 +514,9 @@ mod imp {
 
     fn desktop_target(exe: &Path, s: &SessionInfo) -> Option<Target> {
         let person = person(s);
-        let leader_env = (s.leader != 0).then(|| std::fs::read(format!("/proc/{}/environ", s.leader)).ok()).flatten();
+        let leader_env = (s.leader != 0)
+            .then(|| std::fs::read(format!("/proc/{}/environ", s.leader)).ok())
+            .flatten();
         let candidates = xauth_candidates(
             &s.display,
             s.uid,
@@ -439,7 +526,12 @@ mod imp {
             s.xauthority.as_deref(),
         );
         let xauthority = candidates.into_iter().find(|c| opens(exe, &s.display, c))?;
-        Some(Target::Desktop { session: s.id.clone(), display: s.display.clone(), xauthority, person })
+        Some(Target::Desktop {
+            session: s.id.clone(),
+            display: s.display.clone(),
+            xauthority,
+            person,
+        })
     }
 
     struct Running {
@@ -504,13 +596,19 @@ mod imp {
                 log::warn!("the helper stopped ({status}); starting it again");
                 std::thread::sleep(Duration::from_secs(2));
             }
-            let active = active_session_id().and_then(|id| session_info(&id)).map(|s| complete(s, &mut found));
+            let active = active_session_id()
+                .and_then(|id| session_info(&id))
+                .map(|s| complete(s, &mut found));
             let id = active.as_ref().map(|s| s.id.clone());
             if id != last_active {
                 match &active {
                     Some(s) => log::info!(
                         "active session {} ({} {}, display {:?}, {})",
-                        s.id, s.class, s.kind, s.display, s.user
+                        s.id,
+                        s.class,
+                        s.kind,
+                        s.display,
+                        s.user
                     ),
                     None => log::info!("no active session on seat0"),
                 }
@@ -518,8 +616,14 @@ mod imp {
             }
             let show = session_to_show(active.as_ref());
             let wanted = show.map(|s| s.id.as_str()).unwrap_or("");
-            let retry_due = unusable.as_ref().is_none_or(|(id, at)| id != wanted || at.elapsed() >= RETRY_PROBE);
-            let target = match next_step(running.as_ref().map(|r| r.session.as_str()), wanted, retry_due) {
+            let retry_due = unusable
+                .as_ref()
+                .is_none_or(|(id, at)| id != wanted || at.elapsed() >= RETRY_PROBE);
+            let target = match next_step(
+                running.as_ref().map(|r| r.session.as_str()),
+                wanted,
+                retry_due,
+            ) {
                 Next::Keep => None,
                 Next::Replace => {
                     log::info!("the active session changed; stopping the helper");
@@ -529,7 +633,9 @@ mod imp {
                 Next::Start => Some(Target::Headless),
                 Next::TryDesktop => match show.and_then(|s| desktop_target(&exe, s)) {
                     Some(t) => {
-                        log::info!("the desktop of session {wanted} opens now; moving the helper there");
+                        log::info!(
+                            "the desktop of session {wanted} opens now; moving the helper there"
+                        );
                         stop(running.take().unwrap());
                         Some(t)
                     }
@@ -546,7 +652,11 @@ mod imp {
                     match desktop_target(&exe, s) {
                         Some(t) => target = t,
                         None => {
-                            log::warn!("cannot open display {} of session {}; running without a screen", s.display, s.id);
+                            log::warn!(
+                                "cannot open display {} of session {}; running without a screen",
+                                s.display,
+                                s.id
+                            );
                             unusable = Some((s.id.clone(), Instant::now()));
                         }
                     }
@@ -568,14 +678,25 @@ mod imp {
         match start(exe, target) {
             Ok(child) => {
                 match target {
-                    Target::Desktop { display, xauthority, person, .. } => log::info!(
+                    Target::Desktop {
+                        display,
+                        xauthority,
+                        person,
+                        ..
+                    } => log::info!(
                         "helper started on display {display} ({}, cookie {})",
-                        person.as_ref().map(|p| p.name.as_str()).unwrap_or("sign-in screen"),
+                        person
+                            .as_ref()
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("sign-in screen"),
                         xauthority.display()
                     ),
                     Target::Headless => log::info!("helper started without a screen"),
                 }
-                Some(Running { child, session: session.to_string() })
+                Some(Running {
+                    child,
+                    session: session.to_string(),
+                })
             }
             Err(e) => {
                 log::error!("starting the helper: {e:#}");
@@ -610,13 +731,29 @@ mod tests {
 
     #[test]
     fn only_local_x11_sessions_with_a_display_are_shown() {
-        let base = parse_session("Id=2\nType=x11\nClass=greeter\nDisplay=:0\nRemote=no\nUser=127\nName=gdm\n").unwrap();
+        let base = parse_session(
+            "Id=2\nType=x11\nClass=greeter\nDisplay=:0\nRemote=no\nUser=127\nName=gdm\n",
+        )
+        .unwrap();
         assert!(base.shows_x11() && base.is_greeter());
         assert_eq!(session_to_show(Some(&base)), Some(&base));
-        let wayland = SessionInfo { kind: "wayland".into(), ..base.clone() };
-        let tty = SessionInfo { kind: "tty".into(), display: String::new(), ..base.clone() };
-        let starting = SessionInfo { display: String::new(), ..base.clone() };
-        let remote = SessionInfo { remote: true, ..base.clone() };
+        let wayland = SessionInfo {
+            kind: "wayland".into(),
+            ..base.clone()
+        };
+        let tty = SessionInfo {
+            kind: "tty".into(),
+            display: String::new(),
+            ..base.clone()
+        };
+        let starting = SessionInfo {
+            display: String::new(),
+            ..base.clone()
+        };
+        let remote = SessionInfo {
+            remote: true,
+            ..base.clone()
+        };
         for s in [&wayland, &tty, &starting, &remote] {
             assert_eq!(session_to_show(Some(s)), None, "{s:?}");
         }
@@ -625,12 +762,22 @@ mod tests {
 
     #[test]
     fn x_server_cookie_from_its_command_line() {
-        let lightdm = args("/usr/lib/xorg/Xorg -core :0 -seat seat0 -auth /var/run/lightdm/root/:0 -nolisten tcp vt7");
-        assert_eq!(xserver_auth(&lightdm, ":0"), Some(("/var/run/lightdm/root/:0".into(), true)));
+        let lightdm = args(
+            "/usr/lib/xorg/Xorg -core :0 -seat seat0 -auth /var/run/lightdm/root/:0 -nolisten tcp vt7",
+        );
+        assert_eq!(
+            xserver_auth(&lightdm, ":0"),
+            Some(("/var/run/lightdm/root/:0".into(), true))
+        );
         // Another display's server is not this one's.
         assert_eq!(xserver_auth(&lightdm, ":1"), None);
-        let gdm = args("/usr/lib/xorg/Xorg vt1 -displayfd 3 -auth /run/user/127/gdm/Xauthority -nolisten tcp");
-        assert_eq!(xserver_auth(&gdm, ":0"), Some(("/run/user/127/gdm/Xauthority".into(), false)));
+        let gdm = args(
+            "/usr/lib/xorg/Xorg vt1 -displayfd 3 -auth /run/user/127/gdm/Xauthority -nolisten tcp",
+        );
+        assert_eq!(
+            xserver_auth(&gdm, ":0"),
+            Some(("/run/user/127/gdm/Xauthority".into(), false))
+        );
         assert_eq!(xserver_auth(&args("/usr/bin/bash -auth x"), ":0"), None);
         assert_eq!(xserver_auth(&args("/usr/lib/xorg/Xorg :0"), ":0"), None);
     }
@@ -643,7 +790,14 @@ mod tests {
             args("/usr/lib/xorg/Xorg :0 -auth /var/run/lightdm/root/:0"),
         ];
         let env = b"HOME=/home/v\0XAUTHORITY=/home/v/.Xauthority\0DISPLAY=:0\0";
-        let c = xauth_candidates(":0", 1000, Some(Path::new("/home/v")), &servers, Some(env), None);
+        let c = xauth_candidates(
+            ":0",
+            1000,
+            Some(Path::new("/home/v")),
+            &servers,
+            Some(env),
+            None,
+        );
         let c: Vec<String> = c.iter().map(|p| p.display().to_string()).collect();
         assert_eq!(
             c,
@@ -660,7 +814,11 @@ mod tests {
     }
 
     fn proc_env(uid: u32, cgroup: &str, env: &str) -> ProcEnv {
-        ProcEnv { uid, cgroup: cgroup.into(), environ: env.replace(' ', "\0").into_bytes() }
+        ProcEnv {
+            uid,
+            cgroup: cgroup.into(),
+            environ: env.replace(' ', "\0").into_bytes(),
+        }
     }
 
     #[test]
@@ -670,10 +828,14 @@ mod tests {
         let user_unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/org.gnome.Shell@x11.service";
         let procs = vec![
             proc_env(1000, scope, "HOME=/home/velox"), // Xorg itself: no DISPLAY
-            proc_env(1000, scope, "DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority"),
+            proc_env(
+                1000,
+                scope,
+                "DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority",
+            ),
             proc_env(1000, user_unit, "DISPLAY=:0"),
             proc_env(1000, user_unit, "DISPLAY=localhost:10.0"), // ssh -X: not local
-            proc_env(0, scope, "DISPLAY=:5"), // another user's process
+            proc_env(0, scope, "DISPLAY=:5"),                    // another user's process
         ];
         assert_eq!(
             session_display(&procs, "1", 1000),
@@ -685,19 +847,51 @@ mod tests {
             proc_env(1000, user_unit, "DISPLAY=:1 XAUTHORITY=/x"),
             proc_env(1000, user_unit, "DISPLAY=:9"),
         ];
-        assert_eq!(session_display(&procs, "1", 1000), Some((":1".into(), Some("/x".into()))));
+        assert_eq!(
+            session_display(&procs, "1", 1000),
+            Some((":1".into(), Some("/x".into())))
+        );
         // Session 12's scope is not session 1's.
-        let procs = vec![proc_env(1000, "0::/user.slice/user-1000.slice/session-12.scope", "DISPLAY=:2")];
-        assert_eq!(session_display(&procs, "1", 1000), Some((":2".into(), None)));
-        assert_eq!(session_display(&[proc_env(1000, scope, "DISPLAY=localhost:10.0")], "1", 1000), None);
+        let procs = vec![proc_env(
+            1000,
+            "0::/user.slice/user-1000.slice/session-12.scope",
+            "DISPLAY=:2",
+        )];
+        assert_eq!(
+            session_display(&procs, "1", 1000),
+            Some((":2".into(), None))
+        );
+        assert_eq!(
+            session_display(
+                &[proc_env(1000, scope, "DISPLAY=localhost:10.0")],
+                "1",
+                1000
+            ),
+            None
+        );
         assert_eq!(session_display(&[], "1", 1000), None);
     }
 
     #[test]
     fn the_sessions_own_cookie_is_tried_first_after_the_x_server_naming_it() {
-        let gdm = vec![args("/usr/lib/xorg/Xorg vt2 -displayfd 3 -auth /run/user/1000/gdm/Xauthority")];
-        let c = xauth_candidates(":0", 1000, Some(Path::new("/home/velox")), &gdm, None, Some("/run/user/1000/gdm/Xauthority"));
-        assert_eq!(c, [PathBuf::from("/run/user/1000/gdm/Xauthority"), PathBuf::from("/home/velox/.Xauthority")]);
+        let gdm = vec![args(
+            "/usr/lib/xorg/Xorg vt2 -displayfd 3 -auth /run/user/1000/gdm/Xauthority",
+        )];
+        let c = xauth_candidates(
+            ":0",
+            1000,
+            Some(Path::new("/home/velox")),
+            &gdm,
+            None,
+            Some("/run/user/1000/gdm/Xauthority"),
+        );
+        assert_eq!(
+            c,
+            [
+                PathBuf::from("/run/user/1000/gdm/Xauthority"),
+                PathBuf::from("/home/velox/.Xauthority")
+            ]
+        );
     }
 
     #[test]
@@ -714,7 +908,11 @@ mod tests {
 
     #[test]
     fn helper_environment_per_target() {
-        let person = Person { name: "velox".into(), uid: 1000, home: "/home/velox".into() };
+        let person = Person {
+            name: "velox".into(),
+            uid: 1000,
+            home: "/home/velox".into(),
+        };
         let desk = Target::Desktop {
             session: "2".into(),
             display: ":1".into(),
@@ -723,15 +921,29 @@ mod tests {
         };
         let e = env_of(&desk);
         assert_eq!(e["DISPLAY"].as_deref(), Some(":1"));
-        assert_eq!(e["XAUTHORITY"].as_deref(), Some("/run/user/1000/gdm/Xauthority"));
+        assert_eq!(
+            e["XAUTHORITY"].as_deref(),
+            Some("/run/user/1000/gdm/Xauthority")
+        );
         assert_eq!(e["FARLINK_SESSION_USER"].as_deref(), Some("velox"));
         assert_eq!(e["FARLINK_SESSION_HOME"].as_deref(), Some("/home/velox"));
-        assert_eq!(e["PULSE_SERVER"].as_deref(), Some("unix:/run/user/1000/pulse/native"));
-        assert_eq!(e["PULSE_COOKIE"].as_deref(), Some("/home/velox/.config/pulse/cookie"));
+        assert_eq!(
+            e["PULSE_SERVER"].as_deref(),
+            Some("unix:/run/user/1000/pulse/native")
+        );
+        assert_eq!(
+            e["PULSE_COOKIE"].as_deref(),
+            Some("/home/velox/.config/pulse/cookie")
+        );
         // HOME is never pointed at the person's: root would write there.
         assert!(!e.contains_key("HOME"));
 
-        let greeter = Target::Desktop { session: "1".into(), display: ":0".into(), xauthority: "/a".into(), person: None };
+        let greeter = Target::Desktop {
+            session: "1".into(),
+            display: ":0".into(),
+            xauthority: "/a".into(),
+            person: None,
+        };
         let e = env_of(&greeter);
         assert_eq!(e["DISPLAY"].as_deref(), Some(":0"));
         assert_eq!(e["FARLINK_SESSION_USER"].as_deref(), Some(""));
@@ -760,9 +972,17 @@ mod tests {
 
     #[test]
     fn helper_unit_cgroup_is_recognised() {
-        assert!(inside_helper_unit("0::/user.slice/user-1000.slice/user@1000.service/app.slice/farlink-host.service\n"));
-        assert!(inside_helper_unit("0::/system.slice/farlink-host.service\n"));
-        assert!(!inside_helper_unit("0::/user.slice/user-1000.slice/session-c1.scope\n"));
-        assert!(!inside_helper_unit("0::/system.slice/farlink-host.service-extra\n"));
+        assert!(inside_helper_unit(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/farlink-host.service\n"
+        ));
+        assert!(inside_helper_unit(
+            "0::/system.slice/farlink-host.service\n"
+        ));
+        assert!(!inside_helper_unit(
+            "0::/user.slice/user-1000.slice/session-c1.scope\n"
+        ));
+        assert!(!inside_helper_unit(
+            "0::/system.slice/farlink-host.service-extra\n"
+        ));
     }
 }

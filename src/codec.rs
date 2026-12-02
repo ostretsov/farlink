@@ -709,7 +709,11 @@ impl MonitorEncoder {
         }
         let sharp = Quality {
             // After video: text lossless, photos as sharp JPEG (as Auto).
-            codec: if q.codec == Codec::Video { Codec::Auto } else { Codec::Jpeg },
+            codec: if q.codec == Codec::Video {
+                Codec::Auto
+            } else {
+                Codec::Jpeg
+            },
             jpeg_quality: REFINE_JPEG,
             ..q.clamped()
         };

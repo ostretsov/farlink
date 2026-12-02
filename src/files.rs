@@ -394,7 +394,10 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             own_like(&deep, &dir).unwrap();
-            let (a, b) = (std::fs::metadata(&deep).unwrap(), std::fs::metadata(&dir).unwrap());
+            let (a, b) = (
+                std::fs::metadata(&deep).unwrap(),
+                std::fs::metadata(&dir).unwrap(),
+            );
             assert_eq!((a.uid(), a.gid()), (b.uid(), b.gid()));
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -456,7 +459,9 @@ mod tests {
         let mut svc = FileService::default();
         let (tx, _rx) = mpsc::channel(64);
         // 10 pieces of 256 KB: a report after the 4th and the 8th, the end after the 10th.
-        let data: Vec<u8> = (0..FileChunk::SIZE as u32 * 10).map(|i| (i % 253) as u8).collect();
+        let data: Vec<u8> = (0..FileChunk::SIZE as u32 * 10)
+            .map(|i| (i % 253) as u8)
+            .collect();
         let up = SessionMsg::FsUpload {
             req: 4,
             dir: dir.display().to_string(),
@@ -475,8 +480,17 @@ mod tests {
         let mb = FileChunk::PROGRESS_EVERY;
         assert_eq!(answers.len(), 3, "{answers:?}");
         assert_eq!(answers[0], SessionMsg::FsProgress { req: 4, done: mb });
-        assert_eq!(answers[1], SessionMsg::FsProgress { req: 4, done: 2 * mb });
-        let SessionMsg::FsDone { error: None, path, .. } = &answers[2] else {
+        assert_eq!(
+            answers[1],
+            SessionMsg::FsProgress {
+                req: 4,
+                done: 2 * mb
+            }
+        );
+        let SessionMsg::FsDone {
+            error: None, path, ..
+        } = &answers[2]
+        else {
             panic!("{:?}", answers[2])
         };
         assert_eq!(std::fs::read(path).unwrap(), data);

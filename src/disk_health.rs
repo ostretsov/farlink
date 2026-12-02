@@ -106,7 +106,11 @@ pub struct PhysicalDisk {
 impl PhysicalDisk {
     /// Same disk in every reading: its serial number, else model and size.
     pub fn key(&self) -> String {
-        if self.serial.is_empty() { format!("{}|{}", self.model, self.size) } else { self.serial.clone() }
+        if self.serial.is_empty() {
+            format!("{}|{}", self.model, self.size)
+        } else {
+            self.serial.clone()
+        }
     }
 
     /// Errors it could not correct, reads and writes together.
@@ -119,7 +123,12 @@ impl PhysicalDisk {
 
     /// "NVMe SSD", "SATA HDD", "USB", "disk".
     pub fn kind(&self) -> String {
-        let k = [self.bus.as_str(), self.media.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+        let k = [self.bus.as_str(), self.media.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
         if k.is_empty() { "disk".into() } else { k }
     }
 
@@ -238,18 +247,30 @@ pub fn assess(d: &PhysicalDisk, past: &[HealthPoint], now: u64) -> (Level, Vec<S
         } else if let Some(months) = months_left(w, past, now)
             && months < PACE_MONTHS
         {
-            watch.push(format!("{w}% of its rated life is used; at this pace the rest lasts about {}", months_text(months)));
+            watch.push(format!(
+                "{w}% of its rated life is used; at this pace the rest lasts about {}",
+                months_text(months)
+            ));
         }
     }
     if let Some(e) = d.errors().filter(|&e| e > 0) {
         let since = now.saturating_sub(RISING_DAYS * DAY);
-        let before = past.iter().find(|p| p.at >= since && p.errors.is_some()).and_then(|p| Some((p.errors?, p.at)));
+        let before = past
+            .iter()
+            .find(|p| p.at >= since && p.errors.is_some())
+            .and_then(|p| Some((p.errors?, p.at)));
         match before {
             Some((b, at)) if e > b => {
                 let days = now.saturating_sub(at) / DAY;
-                replace.push(format!("errors it could not correct are rising: from {b} to {e} in {}", days_text(days)))
+                replace.push(format!(
+                    "errors it could not correct are rising: from {b} to {e} in {}",
+                    days_text(days)
+                ))
             }
-            _ => watch.push(format!("{e} error{} it could not correct (not rising)", if e == 1 { "" } else { "s" })),
+            _ => watch.push(format!(
+                "{e} error{} it could not correct (not rising)",
+                if e == 1 { "" } else { "s" }
+            )),
         }
     }
     if let Some(t) = d.temp
@@ -265,7 +286,12 @@ pub fn assess(d: &PhysicalDisk, past: &[HealthPoint], now: u64) -> (Level, Vec<S
     } else if d.known() {
         (Level::Ok, Vec::new())
     } else {
-        (Level::Unknown, vec!["Windows gives no health data for this disk (RAID controller or USB case?)".into()])
+        (
+            Level::Unknown,
+            vec![
+                "Windows gives no health data for this disk (RAID controller or USB case?)".into(),
+            ],
+        )
     }
 }
 
@@ -284,7 +310,15 @@ fn months_left(wear: u8, past: &[HealthPoint], now: u64) -> Option<f64> {
 }
 
 fn months_text(m: f64) -> String {
-    if m < 1.0 { "less than a month".into() } else { format!("{:.0} month{}", m.round(), if m.round() == 1.0 { "" } else { "s" }) }
+    if m < 1.0 {
+        "less than a month".into()
+    } else {
+        format!(
+            "{:.0} month{}",
+            m.round(),
+            if m.round() == 1.0 { "" } else { "s" }
+        )
+    }
 }
 
 fn days_text(d: u64) -> String {
@@ -304,7 +338,11 @@ pub fn size_text(bytes: u64) -> String {
     } else {
         (bytes as f64 / 1e6, "MB")
     };
-    let s = if v >= 10.0 { format!("{v:.0}") } else { format!("{v:.1}") };
+    let s = if v >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
     format!("{} {unit}", s.trim_end_matches(".0"))
 }
 
@@ -333,11 +371,18 @@ impl DiskStore {
         let m = self.machines.entry(machine.to_string()).or_default();
         for d in &disks {
             let h = m.history.entry(d.key()).or_default();
-            let point = HealthPoint { at: now, wear: d.wear, errors: d.errors() };
+            let point = HealthPoint {
+                at: now,
+                wear: d.wear,
+                errors: d.errors(),
+            };
             match h.last_mut() {
                 // Still the same day: newest values, the day keeps its start.
                 Some(last) if now.saturating_sub(last.at) < DAY => {
-                    *last = HealthPoint { at: last.at, ..point };
+                    *last = HealthPoint {
+                        at: last.at,
+                        ..point
+                    };
                 }
                 _ => h.push(point),
             }
@@ -363,13 +408,25 @@ impl DiskStore {
             .disks
             .iter()
             .map(|d| {
-                let past = m.history.get(&d.key()).map(Vec::as_slice).unwrap_or_default();
+                let past = m
+                    .history
+                    .get(&d.key())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
                 let (level, reasons) = assess(d, past, now);
-                DiskView { disk: d.clone(), level, reasons }
+                DiskView {
+                    disk: d.clone(),
+                    level,
+                    reasons,
+                }
             })
             .collect();
         let level = disks.iter().map(|d| d.level).max().unwrap_or_default();
-        Some(DiskReport { checked: m.checked, level, disks })
+        Some(DiskReport {
+            checked: m.checked,
+            level,
+            disks,
+        })
     }
 }
 
@@ -390,22 +447,24 @@ impl Watch {
             return w; // nothing to read here yet
         }
         let latest = w.latest.clone();
-        let spawned = std::thread::Builder::new().name("disk-health".into()).spawn(move || {
-            if !demo {
-                std::thread::sleep(FIRST_CHECK_AFTER);
-            }
-            loop {
-                let disks = if demo { Some(demo_disks()) } else { read() };
-                match disks {
-                    Some(d) => {
-                        let mut l = latest.lock().unwrap();
-                        *l = (l.0 + 1, d);
-                    }
-                    None => log::warn!("could not read the disks' health"),
+        let spawned = std::thread::Builder::new()
+            .name("disk-health".into())
+            .spawn(move || {
+                if !demo {
+                    std::thread::sleep(FIRST_CHECK_AFTER);
                 }
-                std::thread::sleep(CHECK_EVERY);
-            }
-        });
+                loop {
+                    let disks = if demo { Some(demo_disks()) } else { read() };
+                    match disks {
+                        Some(d) => {
+                            let mut l = latest.lock().unwrap();
+                            *l = (l.0 + 1, d);
+                        }
+                        None => log::warn!("could not read the disks' health"),
+                    }
+                    std::thread::sleep(CHECK_EVERY);
+                }
+            });
         if let Err(e) = spawned {
             log::warn!("disk health checks not started: {e}");
         }
@@ -492,11 +551,20 @@ pub fn read() -> Option<Vec<PhysicalDisk>> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     let ps = std::env::var_os("SystemRoot")
-        .map(|r| std::path::PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .map(|r| {
+            std::path::PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
         .filter(|p| p.exists())
         .unwrap_or_else(|| "powershell.exe".into());
     let mut child = std::process::Command::new(ps)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+        ])
         .arg(crate::shell::powershell_encoded(SCRIPT))
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdin(std::process::Stdio::null())
@@ -515,7 +583,9 @@ pub fn read() -> Option<Vec<PhysicalDisk>> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < RUN_LIMIT => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) if started.elapsed() < RUN_LIMIT => {
+                std::thread::sleep(Duration::from_millis(200))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -527,7 +597,10 @@ pub fn read() -> Option<Vec<PhysicalDisk>> {
     let out = reader.join().ok()?;
     let disks = parse_windows(&out);
     if disks.is_none() {
-        log::warn!("disk health: PowerShell answered something unexpected: {}", out.chars().take(300).collect::<String>());
+        log::warn!(
+            "disk health: PowerShell answered something unexpected: {}",
+            out.chars().take(300).collect::<String>()
+        );
     }
     disks
 }
@@ -576,11 +649,23 @@ fn parse_windows(json: &str) -> Option<Vec<PhysicalDisk>> {
             Some(2) => Health::Unhealthy,
             _ => Health::Unknown,
         };
-        let status = many(&d["status"]).iter().filter_map(num).filter_map(|n| bad_state(n as u32)).map(String::from).collect();
-        let mut volumes: Vec<String> = many(&d["letters"]).iter().map(text).filter(|l| l.len() == 1).map(|l| format!("{l}:")).collect();
+        let status = many(&d["status"])
+            .iter()
+            .filter_map(num)
+            .filter_map(|n| bad_state(n as u32))
+            .map(String::from)
+            .collect();
+        let mut volumes: Vec<String> = many(&d["letters"])
+            .iter()
+            .map(text)
+            .filter(|l| l.len() == 1)
+            .map(|l| format!("{l}:"))
+            .collect();
         volumes.sort();
         let disk = PhysicalDisk {
-            model: Some(text(&d["model"])).filter(|m| !m.is_empty()).unwrap_or_else(|| "Disk".into()),
+            model: Some(text(&d["model"]))
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "Disk".into()),
             serial: text(&d["serial"]),
             media: media.into(),
             bus: bus_name(bus).into(),
@@ -588,7 +673,9 @@ fn parse_windows(json: &str) -> Option<Vec<PhysicalDisk>> {
             health,
             status,
             volumes,
-            wear: num(&d["wear"]).map(|w| w.min(255.0) as u8).filter(|_| media == "SSD" || bus == 17),
+            wear: num(&d["wear"])
+                .map(|w| w.min(255.0) as u8)
+                .filter(|_| media == "SSD" || bus == 17),
             temp: num(&d["temp"]).filter(|&t| t > 0.0).map(|t| t as u16),
             temp_max: num(&d["temp_max"]).filter(|&t| t > 0.0).map(|t| t as u16),
             hours: num(&d["hours"]).filter(|&h| h > 0.0).map(|h| h as u64),
@@ -648,7 +735,17 @@ mod tests {
     use super::*;
 
     fn ssd(wear: u8) -> PhysicalDisk {
-        PhysicalDisk { model: "SSD".into(), serial: "S1".into(), media: "SSD".into(), bus: "NVMe".into(), health: Health::Healthy, wear: Some(wear), read_errors: Some(0), write_errors: Some(0), ..Default::default() }
+        PhysicalDisk {
+            model: "SSD".into(),
+            serial: "S1".into(),
+            media: "SSD".into(),
+            bus: "NVMe".into(),
+            health: Health::Healthy,
+            wear: Some(wear),
+            read_errors: Some(0),
+            write_errors: Some(0),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -667,7 +764,10 @@ mod tests {
         assert_eq!(d[0].kind(), "NVMe SSD");
         assert_eq!(d[0].serial, "S64ANS0T1234");
         assert_eq!(d[0].volumes, ["C:", "E:"]);
-        assert_eq!((d[0].wear, d[0].temp, d[0].temp_max, d[0].hours), (Some(3), Some(44), None, Some(2210)));
+        assert_eq!(
+            (d[0].wear, d[0].temp, d[0].temp_max, d[0].hours),
+            (Some(3), Some(44), None, Some(2210))
+        );
         assert!(d[0].status.is_empty(), "OK is not a bad state");
         assert_eq!(d[1].kind(), "SATA HDD");
         assert_eq!(d[1].health, Health::Warning);
@@ -678,7 +778,12 @@ mod tests {
         assert_eq!(d[2].health, Health::Unknown);
         assert_eq!(d[2].errors(), None);
         // One disk only: PowerShell may leave out the array.
-        assert_eq!(parse_windows(r#"{"model":"X","bus":17,"media":4,"health":0}"#).unwrap().len(), 1);
+        assert_eq!(
+            parse_windows(r#"{"model":"X","bus":17,"media":4,"health":0}"#)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(parse_windows("\u{feff}[]").unwrap(), Vec::new());
         assert_eq!(parse_windows("Get-CimInstance : Access denied"), None);
     }
@@ -707,11 +812,29 @@ mod tests {
         let (l, why) = assess(&d, &[], now);
         assert_eq!(l, Level::Watch);
         assert_eq!(why, ["4 errors it could not correct (not rising)"]);
-        let past = [HealthPoint { at: now - 60 * DAY, errors: Some(0), ..Default::default() }, HealthPoint { at: now - 10 * DAY, errors: Some(1), ..Default::default() }];
+        let past = [
+            HealthPoint {
+                at: now - 60 * DAY,
+                errors: Some(0),
+                ..Default::default()
+            },
+            HealthPoint {
+                at: now - 10 * DAY,
+                errors: Some(1),
+                ..Default::default()
+            },
+        ];
         let (l, why) = assess(&d, &past, now);
         assert_eq!(l, Level::Replace);
-        assert_eq!(why, ["errors it could not correct are rising: from 1 to 4 in 10 days"]);
-        let steady = [HealthPoint { at: now - 10 * DAY, errors: Some(4), ..Default::default() }];
+        assert_eq!(
+            why,
+            ["errors it could not correct are rising: from 1 to 4 in 10 days"]
+        );
+        let steady = [HealthPoint {
+            at: now - 10 * DAY,
+            errors: Some(4),
+            ..Default::default()
+        }];
         assert_eq!(assess(&d, &steady, now).0, Level::Watch);
 
         // Heat: the disk's own limit, else a sane one per kind.
@@ -720,7 +843,12 @@ mod tests {
         assert_eq!(assess(&hot, &[], now).0, Level::Watch);
         hot.temp_max = Some(85);
         assert_eq!(assess(&hot, &[], now).0, Level::Ok);
-        let hdd = PhysicalDisk { media: "HDD".into(), health: Health::Healthy, temp: Some(56), ..Default::default() };
+        let hdd = PhysicalDisk {
+            media: "HDD".into(),
+            health: Health::Healthy,
+            temp: Some(56),
+            ..Default::default()
+        };
         assert_eq!(assess(&hdd, &[], now).1, ["hot: 56 °C (limit 55 °C)"]);
 
         // Nothing known is not "healthy".
@@ -731,14 +859,29 @@ mod tests {
     fn fast_wear_is_seen_months_ahead() {
         let now = 1_000 * DAY;
         // 40 → 60 % in 60 days: the remaining 40 % last 4 months.
-        let past = [HealthPoint { at: now - 60 * DAY, wear: Some(40), ..Default::default() }];
+        let past = [HealthPoint {
+            at: now - 60 * DAY,
+            wear: Some(40),
+            ..Default::default()
+        }];
         let (l, why) = assess(&ssd(60), &past, now);
         assert_eq!(l, Level::Watch);
-        assert_eq!(why, ["60% of its rated life is used; at this pace the rest lasts about 4 months"]);
+        assert_eq!(
+            why,
+            ["60% of its rated life is used; at this pace the rest lasts about 4 months"]
+        );
         // Slow wear, or too short a history, is fine.
-        let slow = [HealthPoint { at: now - 60 * DAY, wear: Some(58), ..Default::default() }];
+        let slow = [HealthPoint {
+            at: now - 60 * DAY,
+            wear: Some(58),
+            ..Default::default()
+        }];
         assert_eq!(assess(&ssd(60), &slow, now).0, Level::Ok);
-        let short = [HealthPoint { at: now - 10 * DAY, wear: Some(40), ..Default::default() }];
+        let short = [HealthPoint {
+            at: now - 10 * DAY,
+            wear: Some(40),
+            ..Default::default()
+        }];
         assert_eq!(assess(&ssd(60), &short, now).0, Level::Ok);
     }
 
@@ -751,8 +894,15 @@ mod tests {
         s.record("pc", vec![d.clone()], t0);
         s.record("pc", vec![d.clone()], t0 + 6 * 3600);
         s.record("pc", vec![d.clone()], t0 + 18 * 3600);
-        assert_eq!(s.machines["pc"].history["S1"].len(), 1, "readings every 6 h make one point a day");
-        assert_eq!(s.machines["pc"].history["S1"][0].at, t0, "the day keeps its start");
+        assert_eq!(
+            s.machines["pc"].history["S1"].len(),
+            1,
+            "readings every 6 h make one point a day"
+        );
+        assert_eq!(
+            s.machines["pc"].history["S1"][0].at, t0,
+            "the day keeps its start"
+        );
         s.record("pc", vec![d.clone()], t0 + DAY);
         assert_eq!(s.machines["pc"].history["S1"].len(), 2);
 
@@ -767,7 +917,11 @@ mod tests {
 
         // Old days go; a removed computer is forgotten.
         s.record("pc", vec![d.clone()], t0 + (KEEP_DAYS + 2) * DAY);
-        assert_eq!(s.machines["pc"].history["S1"].len(), 2, "only the last {KEEP_DAYS} days");
+        assert_eq!(
+            s.machines["pc"].history["S1"].len(),
+            2,
+            "only the last {KEEP_DAYS} days"
+        );
         s.forget("pc");
         assert!(s.machines.is_empty());
     }
@@ -779,7 +933,10 @@ mod tests {
         let r = s.report("demo", 0).unwrap();
         assert_eq!(r.level, Level::Watch);
         assert_eq!(r.disks[0].level, Level::Ok);
-        assert_eq!(r.problems(), ["WDC WD10EZEX-08WN4A0: 3 errors it could not correct (not rising)"]);
+        assert_eq!(
+            r.problems(),
+            ["WDC WD10EZEX-08WN4A0: 3 errors it could not correct (not rising)"]
+        );
     }
 
     #[test]
@@ -792,7 +949,12 @@ mod tests {
 
     #[test]
     fn levels_order_worst_last() {
-        assert!(Level::Replace > Level::Watch && Level::Watch > Level::Ok && Level::Ok > Level::Unknown);
-        assert_eq!(serde_json::to_string(&Level::Replace).unwrap(), "\"replace\"");
+        assert!(
+            Level::Replace > Level::Watch && Level::Watch > Level::Ok && Level::Ok > Level::Unknown
+        );
+        assert_eq!(
+            serde_json::to_string(&Level::Replace).unwrap(),
+            "\"replace\""
+        );
     }
 }

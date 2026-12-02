@@ -230,7 +230,14 @@ impl VideoEncoder {
                     })
                     .collect();
                 jobs.into_iter()
-                    .map(|(i, n, j)| (i, n, j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("H.264 encoder crashed")))))
+                    .map(|(i, n, j)| {
+                        (
+                            i,
+                            n,
+                            j.join()
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("H.264 encoder crashed"))),
+                        )
+                    })
                     .collect()
             })
         };
@@ -247,7 +254,9 @@ impl VideoEncoder {
             let b = &mut self.bands[*i];
             b.next = b.next.wrapping_add(1).max(1);
         }
-        let mut out = Vec::with_capacity(16 + changed.len() * 8 + streams.iter().map(|s| s.2.len() + 9).sum::<usize>());
+        let mut out = Vec::with_capacity(
+            16 + changed.len() * 8 + streams.iter().map(|s| s.2.len() + 9).sum::<usize>(),
+        );
         let n = changed.len().min(u16::MAX as usize);
         out.extend_from_slice(&(n as u16).to_le_bytes());
         for r in &changed[..n] {
@@ -279,7 +288,12 @@ fn pad_into(f: &Frame, pw: u32, ph: u32, out: &mut Vec<u8>) {
         let src = &f.rgba[sy * w * 4..(sy + 1) * w * 4];
         let dst = &mut out[y * pw * 4..(y + 1) * pw * 4];
         dst[..w * 4].copy_from_slice(src);
-        let last = [src[w * 4 - 4], src[w * 4 - 3], src[w * 4 - 2], src[w * 4 - 1]];
+        let last = [
+            src[w * 4 - 4],
+            src[w * 4 - 3],
+            src[w * 4 - 2],
+            src[w * 4 - 1],
+        ];
         for px in dst[w * 4..].chunks_exact_mut(4) {
             px.copy_from_slice(&last);
         }
@@ -323,7 +337,8 @@ pub fn parse(data: &[u8]) -> Option<Payload<'_>> {
     let band_h = u16_at(at + 1)? as u32;
     let streams = *data.get(at + 3)? as usize;
     at += 4;
-    if band_count == 0 || band_count as u32 > MAX_BANDS || band_h == 0 || !band_h.is_multiple_of(16) {
+    if band_count == 0 || band_count as u32 > MAX_BANDS || band_h == 0 || !band_h.is_multiple_of(16)
+    {
         return None;
     }
     let mut frames = Vec::with_capacity(streams);
@@ -335,7 +350,11 @@ pub fn parse(data: &[u8]) -> Option<Payload<'_>> {
         if index >= band_count {
             return None;
         }
-        frames.push(BandFrame { index, number, h264 });
+        frames.push(BandFrame {
+            index,
+            number,
+            h264,
+        });
         at += 9 + len;
     }
     Some(Payload {
@@ -485,7 +504,13 @@ mod tests {
         for shift in 0..5 {
             let f = screen(w, h, shift * 7);
             let data = enc.encode(&f, &whole(&f)).unwrap().expect("a frame");
-            assert!(parse(&data).unwrap().frames.iter().all(|b| b.number == shift));
+            assert!(
+                parse(&data)
+                    .unwrap()
+                    .frames
+                    .iter()
+                    .all(|b| b.number == shift)
+            );
             let (out, changed) = dec.decode(&data).unwrap();
             assert_eq!(out.width, 304);
             assert!(out.height >= 192);
@@ -545,10 +570,22 @@ mod tests {
         let enc = VideoEncoder::new(1920, 1080, &q(75)).unwrap();
         assert!(enc.suits(1920, 1080, &q(75)) && enc.suits(1912, 1076, &q(75)));
         assert!(!enc.suits(1920, 1080, &q(60)) && !enc.suits(1280, 720, &q(75)));
-        assert!(parse(&[5, 0, 1, 0]).is_none(), "5 parts announced, none there");
-        assert!(parse(&[0, 0, 1, 16, 0, 1, 0, 0, 0, 0, 0, 200, 0, 0, 0]).is_none(), "cut short");
-        assert!(parse(&[0, 0, 1, 16, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0]).is_none(), "no such band");
-        assert!(parse(&[0, 0, 1, 15, 0, 0]).is_none(), "bands of whole blocks");
+        assert!(
+            parse(&[5, 0, 1, 0]).is_none(),
+            "5 parts announced, none there"
+        );
+        assert!(
+            parse(&[0, 0, 1, 16, 0, 1, 0, 0, 0, 0, 0, 200, 0, 0, 0]).is_none(),
+            "cut short"
+        );
+        assert!(
+            parse(&[0, 0, 1, 16, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0]).is_none(),
+            "no such band"
+        );
+        assert!(
+            parse(&[0, 0, 1, 15, 0, 0]).is_none(),
+            "bands of whole blocks"
+        );
         assert_eq!(parse(&[0, 0, 2, 16, 0, 0]).unwrap().frames.len(), 0);
     }
 }

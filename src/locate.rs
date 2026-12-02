@@ -57,7 +57,10 @@ impl LocateIcon {
         #[cfg(not(windows))]
         {
             let _ = &self.clicks;
-            log::debug!("Locate {}: the tray icon is shown on Windows only", if on { "on" } else { "off" });
+            log::debug!(
+                "Locate {}: the tray icon is shown on Windows only",
+                if on { "on" } else { "off" }
+            );
         }
     }
 
@@ -150,7 +153,11 @@ fn sample(u: f64, v: f64) -> Option<Rgb> {
 /// Does a tray entry's `ExecutablePath` (Windows writes known folders as
 /// `{GUID}\…`) name this program?
 pub fn same_program(entry_path: &str, exe_name: &str) -> bool {
-    let entry = entry_path.trim().trim_end_matches('\0').replace('/', "\\").to_lowercase();
+    let entry = entry_path
+        .trim()
+        .trim_end_matches('\0')
+        .replace('/', "\\")
+        .to_lowercase();
     let name = exe_name.to_lowercase();
     !name.is_empty() && (entry == name || entry.ends_with(&format!("\\{name}")))
 }
@@ -236,7 +243,11 @@ mod win {
         }
     }
 
-    unsafe fn run(clicks: UnboundedSender<Instant>, handle: Arc<AtomicIsize>, stop: Arc<AtomicBool>) {
+    unsafe fn run(
+        clicks: UnboundedSender<Instant>,
+        handle: Arc<AtomicIsize>,
+        stop: Arc<AtomicBool>,
+    ) {
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             let class = wide("FarlinkLocate");
@@ -360,14 +371,27 @@ mod win {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
             PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
             cmd as usize == ID_LOCATE
         }
     }
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         unsafe {
             let handled = STATE.with(|s| {
                 let s = s.borrow();
@@ -422,7 +446,13 @@ mod win {
             }
             let mut buf = vec![0u8; 256];
             let mut len = 0u32;
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len);
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut len,
+            );
             CloseHandle(token);
             if ok == 0 {
                 return Err("GetTokenInformation failed".into());
@@ -449,7 +479,10 @@ mod win {
     /// `Ok(false)`: Explorer has not written the icon's settings yet.
     fn promote() -> Result<bool, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let name = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = exe
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         let sid = user_sid()?;
         unsafe {
             let path = wide(&format!(r"{sid}\Control Panel\NotifyIconSettings"));
@@ -462,26 +495,56 @@ mod win {
             loop {
                 let mut sub = [0u16; 256];
                 let mut sub_len = sub.len() as u32;
-                let r = RegEnumKeyExW(root, i, sub.as_mut_ptr(), &mut sub_len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+                let r = RegEnumKeyExW(
+                    root,
+                    i,
+                    sub.as_mut_ptr(),
+                    &mut sub_len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
                 if r != ERROR_SUCCESS {
                     break;
                 }
                 i += 1;
                 let mut key: HKEY = std::ptr::null_mut();
                 let sub_name = &sub[..=sub_len as usize];
-                if RegOpenKeyExW(root, sub_name.as_ptr(), 0, KEY_READ | KEY_SET_VALUE, &mut key) != ERROR_SUCCESS {
+                if RegOpenKeyExW(
+                    root,
+                    sub_name.as_ptr(),
+                    0,
+                    KEY_READ | KEY_SET_VALUE,
+                    &mut key,
+                ) != ERROR_SUCCESS
+                {
                     continue;
                 }
                 let mut data = [0u16; 1024];
                 let mut size = (data.len() * 2) as u32;
                 let value = wide("ExecutablePath");
                 let mut kind = 0u32;
-                let ok = RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), &mut kind, data.as_mut_ptr().cast(), &mut size) == ERROR_SUCCESS;
+                let ok = RegQueryValueExW(
+                    key,
+                    value.as_ptr(),
+                    std::ptr::null(),
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut size,
+                ) == ERROR_SUCCESS;
                 let entry = String::from_utf16_lossy(&data[..(size as usize / 2).min(data.len())]);
                 if ok && same_program(&entry, &name) {
                     let one: u32 = 1;
                     let promoted = wide("IsPromoted");
-                    RegSetValueExW(key, promoted.as_ptr(), 0, REG_DWORD, (&one as *const u32).cast(), 4);
+                    RegSetValueExW(
+                        key,
+                        promoted.as_ptr(),
+                        0,
+                        REG_DWORD,
+                        (&one as *const u32).cast(),
+                        4,
+                    );
                     found = true;
                 }
                 RegCloseKey(key);
@@ -515,17 +578,32 @@ mod tests {
         let img = icon_rgba(size);
         assert_eq!(img.len(), (size * size * 4) as usize);
         assert_eq!(pixel(&img, size, 0, 0)[3], 0, "round: corners are clear");
-        assert_eq!(pixel(&img, size, 24, 24), opaque(WHITE), "dot in the middle");
+        assert_eq!(
+            pixel(&img, size, 24, 24),
+            opaque(WHITE),
+            "dot in the middle"
+        );
         // Walking right from the middle: dot, purple, white circle, purple,
         // fainter circle, purple.
         let row: Vec<[u8; 4]> = (24..47).map(|x| pixel(&img, size, x, 24)).collect();
-        let starts = |c: Rgb| row.windows(2).filter(|w| w[0] != opaque(c) && w[1] == opaque(c)).count();
+        let starts = |c: Rgb| {
+            row.windows(2)
+                .filter(|w| w[0] != opaque(c) && w[1] == opaque(c))
+                .count()
+        };
         assert_eq!(starts(WHITE), 1, "one white circle around the dot: {row:?}");
         assert_eq!(starts(FADED), 1, "and a fainter one further out: {row:?}");
         let first = |c: Rgb| row.iter().position(|p| *p == opaque(c)).unwrap();
         assert!(first(FADED) > first(WHITE) + 3);
-        assert_eq!(pixel(&img, size, 24 + 8, 24), opaque(PURPLE), "purple between dot and circle");
-        assert!(img.chunks(4).any(|p| p[3] > 0 && p[3] < 255), "antialiased edge");
+        assert_eq!(
+            pixel(&img, size, 24 + 8, 24),
+            opaque(PURPLE),
+            "purple between dot and circle"
+        );
+        assert!(
+            img.chunks(4).any(|p| p[3] > 0 && p[3] < 255),
+            "antialiased edge"
+        );
     }
 
     #[test]
@@ -538,8 +616,14 @@ mod tests {
     #[test]
     fn tray_entries_of_this_program_are_recognised() {
         let exe = "farlink-host.exe";
-        assert!(same_program(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Farlink\farlink-host.exe", exe));
-        assert!(same_program(r"C:\Program Files\Farlink\FARLINK-HOST.EXE", exe));
+        assert!(same_program(
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Farlink\farlink-host.exe",
+            exe
+        ));
+        assert!(same_program(
+            r"C:\Program Files\Farlink\FARLINK-HOST.EXE",
+            exe
+        ));
         assert!(same_program("farlink-host.exe\0", exe));
         assert!(!same_program(r"C:\Program Files\Farlink\farlink.exe", exe));
         assert!(!same_program(r"C:\Tools\not-farlink-host.exe", exe));

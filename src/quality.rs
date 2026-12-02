@@ -82,10 +82,14 @@ impl Codec {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Codec::Auto => "Text and windows lossless, photos and video as JPEG, sharpened once they stop moving",
+            Codec::Auto => {
+                "Text and windows lossless, photos and video as JPEG, sharpened once they stop moving"
+            }
             Codec::Jpeg => "Everything as JPEG: small, slightly soft",
             Codec::Png => "Everything lossless: sharpest, needs a fast link",
-            Codec::Video => "H.264 video while things move (scrolling, video, dragging windows): much less data; sharpened lossless once still",
+            Codec::Video => {
+                "H.264 video while things move (scrolling, video, dragging windows): much less data; sharpened lossless once still"
+            }
         }
     }
 }
@@ -113,7 +117,9 @@ impl Preset {
     pub fn hint(self) -> &'static str {
         match self {
             Preset::Fast => "Slow links: smaller picture, JPEG only",
-            Preset::Balanced => "Full size: video while things move (quickest), lossless once still",
+            Preset::Balanced => {
+                "Full size: video while things move (quickest), lossless once still"
+            }
             Preset::Sharp => "Fast networks: everything lossless",
             Preset::Custom => "Your own mix",
         }
@@ -420,7 +426,15 @@ mod tests {
             ..Quality::default()
         };
         assert_eq!(mine.upgraded(), mine, "own settings are kept");
-        assert_eq!(Quality::preset(Preset::Balanced).codec, Codec::Video, "the app starts with video");
-        assert_eq!(Quality::default().codec, Codec::Auto, "anything else gets pictures until it asks");
+        assert_eq!(
+            Quality::preset(Preset::Balanced).codec,
+            Codec::Video,
+            "the app starts with video"
+        );
+        assert_eq!(
+            Quality::default().codec,
+            Codec::Auto,
+            "anything else gets pictures until it asks"
+        );
     }
 }

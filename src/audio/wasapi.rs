@@ -12,7 +12,9 @@ use windows::Win32::Media::Audio::{
     IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
     WAVEFORMATEX, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 
 /// 100-nanosecond units per millisecond.
 const MS: i64 = 10_000;
@@ -45,7 +47,9 @@ fn client(flags: u32, buffer_ms: i64) -> Result<IAudioClient> {
         client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                flags
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 buffer_ms * MS,
                 0,
                 &fmt,
@@ -98,7 +102,8 @@ impl Source for Loopback {
             let mut frames = 0u32;
             let mut flags = 0u32;
             unsafe {
-                self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                self.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                 let n = frames as usize * CHANNELS;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     self.buf.extend(std::iter::repeat_n(0, n));

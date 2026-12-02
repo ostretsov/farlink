@@ -33,7 +33,12 @@ pub struct Machine {
     /// Users (ids, [`Role::User`]) who may reach this computer; administrators
     /// reach every computer. State saved before shared computers existed had
     /// one `owner` instead: it is read into this list.
-    #[serde(default, alias = "owner", deserialize_with = "users_or_old_owner", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        alias = "owner",
+        deserialize_with = "users_or_old_owner",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub users: Vec<String>,
     /// Administrator's notes about this computer (free text).
     #[serde(default)]
@@ -91,7 +96,10 @@ pub const TAG_COLORS: [(&str, [u8; 3]); 10] = [
 
 /// RGB of a tag colour; unknown names (a newer server's) are grey.
 pub fn tag_rgb(color: &str) -> [u8; 3] {
-    TAG_COLORS.iter().find(|(n, _)| *n == color).map_or(TAG_COLORS[0].1, |(_, c)| *c)
+    TAG_COLORS
+        .iter()
+        .find(|(n, _)| *n == color)
+        .map_or(TAG_COLORS[0].1, |(_, c)| *c)
 }
 
 /// Longest tag name, in characters.
@@ -173,7 +181,11 @@ impl Who {
     }
 
     pub fn role(&self) -> Role {
-        if self.is_admin() { Role::Admin } else { Role::User }
+        if self.is_admin() {
+            Role::Admin
+        } else {
+            Role::User
+        }
     }
 }
 
@@ -302,7 +314,9 @@ fn unknown_user_hash() -> &'static str {
 /// Every password set on the server has at least 8 characters.
 fn check_password_length(pw: &str) -> Result<(), StoreError> {
     if pw.chars().count() < 8 {
-        return Err(StoreError::InvalidRequest("password needs at least 8 characters".into()));
+        return Err(StoreError::InvalidRequest(
+            "password needs at least 8 characters".into(),
+        ));
     }
     Ok(())
 }
@@ -337,26 +351,40 @@ impl Store {
 
     /// New password for the built-in "admin" from the web page: it is signed
     /// out everywhere except the session `keep` (the admin changing it).
-    pub fn change_admin_password(&mut self, pw: &str, keep: Option<&str>) -> Result<(), StoreError> {
+    pub fn change_admin_password(
+        &mut self,
+        pw: &str,
+        keep: Option<&str>,
+    ) -> Result<(), StoreError> {
         if self.admin_off {
-            return Err(StoreError::InvalidRequest("the built-in admin is turned off".into()));
+            return Err(StoreError::InvalidRequest(
+                "the built-in admin is turned off".into(),
+            ));
         }
         check_password_length(pw)?;
         self.admin_hash = hash_password(pw);
         let keep = keep.map(|t| sha256_hex(t.as_bytes()));
-        self.admin_sessions.retain(|k, _| keep.as_deref() == Some(k.as_str()));
+        self.admin_sessions
+            .retain(|k, _| keep.as_deref() == Some(k.as_str()));
         Ok(())
     }
 
     /// Accounts with the Administrator role.
     pub fn admin_accounts(&self) -> usize {
-        self.users.values().filter(|u| u.role == Role::Admin).count()
+        self.users
+            .values()
+            .filter(|u| u.role == Role::Admin)
+            .count()
     }
 
     /// Turn the built-in "admin" sign-in off (only while another
     /// administrator exists: someone must be able to sign in) or on again
     /// with a new password. Off signs it out everywhere.
-    pub fn set_admin_off(&mut self, off: bool, new_password: Option<&str>) -> Result<(), StoreError> {
+    pub fn set_admin_off(
+        &mut self,
+        off: bool,
+        new_password: Option<&str>,
+    ) -> Result<(), StoreError> {
         if off {
             if self.admin_accounts() == 0 {
                 return Err(StoreError::InvalidRequest(
@@ -532,7 +560,12 @@ impl Store {
 
     /// Change an account's password: it is signed out everywhere, except
     /// for the session `keep` (someone changing their own password).
-    pub fn set_user_password(&mut self, id: &str, password: &str, keep: Option<&str>) -> Result<(), StoreError> {
+    pub fn set_user_password(
+        &mut self,
+        id: &str,
+        password: &str,
+        keep: Option<&str>,
+    ) -> Result<(), StoreError> {
         check_password_length(password)?;
         let u = self
             .users
@@ -573,9 +606,17 @@ impl Store {
 
     /// Ids of the computers given to an account, sorted by computer name.
     pub fn machines_of(&self, user: &str) -> Vec<String> {
-        let mut ms: Vec<&Machine> =
-            self.machines.values().filter(|m| m.users.iter().any(|u| u == user)).collect();
-        ms.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        let mut ms: Vec<&Machine> = self
+            .machines
+            .values()
+            .filter(|m| m.users.iter().any(|u| u == user))
+            .collect();
+        ms.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
         ms.into_iter().map(|m| m.id.clone()).collect()
     }
 
@@ -605,7 +646,10 @@ impl Store {
         if users.iter().any(|u| !self.users.contains_key(u)) {
             return Err(StoreError::InvalidRequest("no such person".into()));
         }
-        let m = self.machines.get_mut(machine).ok_or(StoreError::UnknownMachine)?;
+        let m = self
+            .machines
+            .get_mut(machine)
+            .ok_or(StoreError::UnknownMachine)?;
         m.users.clear();
         for u in users {
             if !m.users.contains(u) {
@@ -642,7 +686,11 @@ impl Store {
             );
         }
         match self.users.values().find(|u| u.login == login) {
-            Some(u) => (u.password_hash.clone(), Some(self.who_is(u)), u.name.clone()),
+            Some(u) => (
+                u.password_hash.clone(),
+                Some(self.who_is(u)),
+                u.name.clone(),
+            ),
             None => (unknown_user_hash().to_string(), None, String::new()),
         }
     }
@@ -762,23 +810,44 @@ impl Store {
     /// Every tag, sorted by name.
     pub fn sorted_tags(&self) -> Vec<Tag> {
         let mut t: Vec<Tag> = self.tags.values().cloned().collect();
-        t.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        t.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
         t
     }
 
     /// The trimmed name and colour of a tag, if both are allowed and no
     /// other tag (`except`) has that name already.
-    fn check_tag(&self, name: &str, color: &str, except: Option<&str>) -> Result<String, StoreError> {
+    fn check_tag(
+        &self,
+        name: &str,
+        color: &str,
+        except: Option<&str>,
+    ) -> Result<String, StoreError> {
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_TAG_NAME || name.chars().any(char::is_control) {
-            return Err(StoreError::InvalidRequest(format!("a tag name must be 1-{MAX_TAG_NAME} characters")));
+        if name.is_empty()
+            || name.chars().count() > MAX_TAG_NAME
+            || name.chars().any(char::is_control)
+        {
+            return Err(StoreError::InvalidRequest(format!(
+                "a tag name must be 1-{MAX_TAG_NAME} characters"
+            )));
         }
         if !TAG_COLORS.iter().any(|(n, _)| *n == color) {
             return Err(StoreError::InvalidRequest("unknown tag colour".into()));
         }
         let lower = name.to_lowercase();
-        if self.tags.values().any(|t| Some(t.id.as_str()) != except && t.name.to_lowercase() == lower) {
-            return Err(StoreError::InvalidRequest(format!("there is a tag \"{name}\" already")));
+        if self
+            .tags
+            .values()
+            .any(|t| Some(t.id.as_str()) != except && t.name.to_lowercase() == lower)
+        {
+            return Err(StoreError::InvalidRequest(format!(
+                "there is a tag \"{name}\" already"
+            )));
         }
         Ok(name.to_string())
     }
@@ -787,9 +856,15 @@ impl Store {
     pub fn create_tag(&mut self, name: &str, color: &str) -> Result<Tag, StoreError> {
         let name = self.check_tag(name, color, None)?;
         if self.tags.len() >= MAX_TAGS {
-            return Err(StoreError::InvalidRequest(format!("there can be at most {MAX_TAGS} tags")));
+            return Err(StoreError::InvalidRequest(format!(
+                "there can be at most {MAX_TAGS} tags"
+            )));
         }
-        let tag = Tag { id: random_token(6), name, color: color.to_string() };
+        let tag = Tag {
+            id: random_token(6),
+            name,
+            color: color.to_string(),
+        };
         self.tags.insert(tag.id.clone(), tag.clone());
         Ok(tag)
     }
@@ -822,7 +897,10 @@ impl Store {
         if let Some(t) = tags.iter().find(|t| !self.tags.contains_key(*t)) {
             return Err(StoreError::InvalidRequest(format!("unknown tag {t}")));
         }
-        let m = self.machines.get_mut(id).ok_or(StoreError::UnknownMachine)?;
+        let m = self
+            .machines
+            .get_mut(id)
+            .ok_or(StoreError::UnknownMachine)?;
         m.tags.clear();
         for t in tags {
             if !m.tags.contains(t) {
@@ -952,7 +1030,10 @@ mod tests {
         let other = s.login("first-pass", 0).unwrap();
         assert!(s.change_admin_password("short", Some(&mine)).is_err());
         s.change_admin_password("second-pass", Some(&mine)).unwrap();
-        assert!(s.check_admin(&mine, 1), "the one changing it stays signed in");
+        assert!(
+            s.check_admin(&mine, 1),
+            "the one changing it stays signed in"
+        );
         assert!(!s.check_admin(&other, 1), "every other admin sign-in ends");
         assert!(s.login_as("admin", "first-pass", 1).is_none());
         assert!(s.login_as("admin", "second-pass", 1).is_some());
@@ -964,11 +1045,18 @@ mod tests {
         let atok = s.login("admin-pass", 0).unwrap();
         let err = s.set_admin_off(true, None).unwrap_err();
         assert!(err.to_string().contains("another administrator"), "{err}");
-        let person = s.create_user("Anna", "anna", "anna-pass", Role::User, 0).unwrap();
-        assert!(s.set_admin_off(true, None).is_err(), "a user is not an administrator");
+        let person = s
+            .create_user("Anna", "anna", "anna-pass", Role::User, 0)
+            .unwrap();
+        assert!(
+            s.set_admin_off(true, None).is_err(),
+            "a user is not an administrator"
+        );
         assert!(!s.admin_off);
 
-        let me = s.create_user("Artem", "artem", "artem-pass", Role::Admin, 0).unwrap();
+        let me = s
+            .create_user("Artem", "artem", "artem-pass", Role::Admin, 0)
+            .unwrap();
         s.set_admin_off(true, None).unwrap();
         assert!(s.admin_off);
         assert!(!s.check_admin(&atok, 1), "its sign-ins end");
@@ -987,7 +1075,10 @@ mod tests {
         assert!(s.delete_user(&me.id).is_err());
         assert!(s.set_user_role(&person.id, Role::Admin).is_ok());
         s.set_user_role(&me.id, Role::User).unwrap();
-        assert!(s.delete_user(&person.id).is_err(), "now Anna is the last one");
+        assert!(
+            s.delete_user(&person.id).is_err(),
+            "now Anna is the last one"
+        );
         s.set_user_role(&me.id, Role::Admin).unwrap();
         s.delete_user(&person.id).unwrap();
 
@@ -997,17 +1088,24 @@ mod tests {
         assert!(s.admin_off);
         s.set_admin_off(false, Some("fresh-admin-pass")).unwrap();
         assert!(!s.admin_off);
-        assert!(s.login_as("admin", "admin-pass", 1).is_none(), "the old password is gone");
+        assert!(
+            s.login_as("admin", "admin-pass", 1).is_none(),
+            "the old password is gone"
+        );
         assert!(s.login_as("admin", "fresh-admin-pass", 1).is_some());
         s.set_user_role(&me.id, Role::User).unwrap();
-        assert!(s.set_admin_off(false, Some("whatever-pass")).is_ok(), "already on: nothing changes");
+        assert!(
+            s.set_admin_off(false, Some("whatever-pass")).is_ok(),
+            "already on: nothing changes"
+        );
         assert!(s.login_as("admin", "fresh-admin-pass", 1).is_some());
     }
 
     #[test]
     fn set_password_on_the_server_turns_the_built_in_admin_on_again() {
         let mut s = Store::new("admin-pass", 0);
-        s.create_user("Artem", "artem", "artem-pass", Role::Admin, 0).unwrap();
+        s.create_user("Artem", "artem", "artem-pass", Role::Admin, 0)
+            .unwrap();
         s.set_admin_off(true, None).unwrap();
         s.set_password("rescue-pass");
         assert!(!s.admin_off);
@@ -1028,17 +1126,37 @@ mod tests {
         let (pc, _, _) = s.register(Some(&tok), None, None, info("pc"), 0).unwrap();
         let office = s.create_tag("  Office ", "blue").unwrap();
         assert_eq!(office.name, "Office");
-        assert!(s.create_tag("office", "red").is_err(), "names are unique, any case");
+        assert!(
+            s.create_tag("office", "red").is_err(),
+            "names are unique, any case"
+        );
         assert!(s.create_tag("x", "beige").is_err(), "only the palette");
         assert!(s.create_tag("", "red").is_err());
         assert!(s.create_tag(&"x".repeat(MAX_TAG_NAME + 1), "red").is_err());
         let servers = s.create_tag("Servers", "red").unwrap();
-        assert_eq!(s.sorted_tags().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Office", "Servers"]);
-        s.set_machine_tags(&pc, &[servers.id.clone(), office.id.clone(), servers.id.clone()]).unwrap();
-        assert_eq!(s.machines[&pc].tags, [servers.id.clone(), office.id.clone()], "each once");
+        assert_eq!(
+            s.sorted_tags()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Office", "Servers"]
+        );
+        s.set_machine_tags(
+            &pc,
+            &[servers.id.clone(), office.id.clone(), servers.id.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            s.machines[&pc].tags,
+            [servers.id.clone(), office.id.clone()],
+            "each once"
+        );
         assert!(s.set_machine_tags(&pc, &["nope".into()]).is_err());
         assert!(s.set_machine_tags("nope", &[]).is_err());
-        assert!(s.edit_tag(&office.id, "Servers", "blue").is_err(), "taken by the other tag");
+        assert!(
+            s.edit_tag(&office.id, "Servers", "blue").is_err(),
+            "taken by the other tag"
+        );
         s.edit_tag(&office.id, "Front office", "green").unwrap();
         assert_eq!(s.tags[&office.id].color, "green");
         s.edit_tag(&office.id, "front OFFICE", "green").unwrap();
@@ -1140,13 +1258,19 @@ mod tests {
     #[test]
     fn personal_install_link_gives_computer_to_that_person_only() {
         let mut s = Store::new("admin-pw", 0);
-        let anna = s.create_user("Anna", "Anna", "anna-secret", Role::User, 0).unwrap();
+        let anna = s
+            .create_user("Anna", "Anna", "anna-secret", Role::User, 0)
+            .unwrap();
         assert_eq!(anna.login, "anna");
         assert!(
-            s.create_user("Other Anna", "anna", "12345678", Role::User, 0).is_err(),
+            s.create_user("Other Anna", "anna", "12345678", Role::User, 0)
+                .is_err(),
             "sign-in names are unique"
         );
-        assert!(s.create_user("X", "admin", "12345678", Role::Admin, 0).is_err());
+        assert!(
+            s.create_user("X", "admin", "12345678", Role::Admin, 0)
+                .is_err()
+        );
         assert!(s.create_user("X", "x", "short", Role::User, 0).is_err());
 
         let general = s.enroll_token.clone();
@@ -1173,7 +1297,10 @@ mod tests {
         assert!(s.can_access(&who, &pc_office));
         s.delete_user(&anna.id).unwrap();
         assert_eq!(s.who(&tok, 1), None, "her sign-in ends");
-        assert!(s.machines[&pc_anna].users.is_empty(), "computers stay, admin-only");
+        assert!(
+            s.machines[&pc_anna].users.is_empty(),
+            "computers stay, admin-only"
+        );
         assert!(
             s.enroll_owner(&anna.enroll_token).is_none(),
             "her install link stops working"
@@ -1197,13 +1324,21 @@ mod tests {
         let mut s = Store::new("admin-pw", 0);
         let tok = s.enroll_token.clone();
         let (pc, _, _) = s.register(Some(&tok), None, None, info("PC"), 0).unwrap();
-        let bro = s.create_user("Brother", "bro", "bro-secret", Role::Admin, 0).unwrap();
+        let bro = s
+            .create_user("Brother", "bro", "bro-secret", Role::Admin, 0)
+            .unwrap();
         let (t, who, name) = s.login_as("bro", "bro-secret", 0).unwrap();
-        assert_eq!((who.clone(), name.as_str()), (Who::Admin(Some(bro.id.clone())), "Brother"));
+        assert_eq!(
+            (who.clone(), name.as_str()),
+            (Who::Admin(Some(bro.id.clone())), "Brother")
+        );
         assert!(who.is_admin() && who.role() == Role::Admin);
         assert_eq!(who.account(), Some(bro.id.as_str()));
         assert_eq!(Who::BUILT_IN.account(), None);
-        assert!(s.can_access(&who, &pc), "administrators reach every computer");
+        assert!(
+            s.can_access(&who, &pc),
+            "administrators reach every computer"
+        );
         assert_eq!(s.display_name(&who), "Brother");
         assert!(!s.check_admin(&t, 1), "not the built-in admin's session");
 
@@ -1228,11 +1363,20 @@ mod tests {
         let (a, _, _) = s.register(Some(&tok), None, None, info("B-pc"), 0).unwrap();
         let (b, _, _) = s.register(Some(&tok), None, None, info("a-pc"), 0).unwrap();
         let (c, _, _) = s.register(Some(&tok), None, None, info("c-pc"), 0).unwrap();
-        let anna = s.create_user("Anna", "anna", "12345678", Role::User, 0).unwrap();
-        let olga = s.create_user("Olga", "olga", "12345678", Role::User, 0).unwrap();
-        s.set_user_machines(&anna.id, &[a.clone(), b.clone()]).unwrap();
+        let anna = s
+            .create_user("Anna", "anna", "12345678", Role::User, 0)
+            .unwrap();
+        let olga = s
+            .create_user("Olga", "olga", "12345678", Role::User, 0)
+            .unwrap();
+        s.set_user_machines(&anna.id, &[a.clone(), b.clone()])
+            .unwrap();
         s.set_user_machines(&olga.id, &[a.clone()]).unwrap();
-        assert_eq!(s.machines_of(&anna.id), [b.clone(), a.clone()], "sorted by name");
+        assert_eq!(
+            s.machines_of(&anna.id),
+            [b.clone(), a.clone()],
+            "sorted by name"
+        );
         assert_eq!(s.machines[&a].users, [anna.id.clone(), olga.id.clone()]);
         let (ann, olg) = (Who::User(anna.id.clone()), Who::User(olga.id.clone()));
         assert!(s.can_access(&ann, &a) && s.can_access(&olg, &a));
@@ -1243,11 +1387,16 @@ mod tests {
         s.set_user_machines(&anna.id, &[b.clone()]).unwrap();
         assert_eq!(s.machines[&a].users, [olga.id.clone()]);
         assert!(s.set_user_machines(&anna.id, &["ghost".into()]).is_err());
-        assert_eq!(s.machines_of(&anna.id), [b.clone()], "a refused change changes nothing");
+        assert_eq!(
+            s.machines_of(&anna.id),
+            [b.clone()],
+            "a refused change changes nothing"
+        );
         assert!(s.set_user_machines("ghost", &[]).is_err());
 
         // From the computer's side: each once, only real accounts.
-        s.set_machine_users(&c, &[olga.id.clone(), anna.id.clone(), olga.id.clone()]).unwrap();
+        s.set_machine_users(&c, &[olga.id.clone(), anna.id.clone(), olga.id.clone()])
+            .unwrap();
         assert_eq!(s.machines[&c].users, [olga.id.clone(), anna.id.clone()]);
         assert!(s.set_machine_users(&c, &["ghost".into()]).is_err());
         assert!(s.set_machine_users("ghost", &[]).is_err());
@@ -1285,11 +1434,17 @@ mod tests {
     #[test]
     fn own_password_change_keeps_this_sign_in_only() {
         let mut s = Store::new("pw", 0);
-        let bro = s.create_user("Brother", "bro", "old-secret", Role::Admin, 0).unwrap();
+        let bro = s
+            .create_user("Brother", "bro", "old-secret", Role::Admin, 0)
+            .unwrap();
         let (here, _, _) = s.login_as("bro", "old-secret", 0).unwrap();
         let (elsewhere, _, _) = s.login_as("bro", "old-secret", 0).unwrap();
-        s.set_user_password(&bro.id, "new-secret", Some(&here)).unwrap();
-        assert!(s.who(&here, 1).is_some(), "the one changing it stays signed in");
+        s.set_user_password(&bro.id, "new-secret", Some(&here))
+            .unwrap();
+        assert!(
+            s.who(&here, 1).is_some(),
+            "the one changing it stays signed in"
+        );
         assert!(s.who(&elsewhere, 1).is_none());
         s.set_user_password(&bro.id, "newer-secret", None).unwrap();
         assert!(s.who(&here, 1).is_none());

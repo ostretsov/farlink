@@ -44,7 +44,8 @@ pub fn published(server: &str, app: &str, target: &str) -> Result<Option<UpdateI
 
 pub fn download(server: &str, info: &UpdateInfo) -> Result<Vec<u8>> {
     let url = format!("{}{}", server.trim_end_matches('/'), info.path);
-    let bytes = crate::dns::http().get(&url)
+    let bytes = crate::dns::http()
+        .get(&url)
         .call()
         .context("downloading update")?
         .body_mut()
@@ -129,8 +130,18 @@ pub fn starts_and_answers(program: &Path, want: &str) -> Result<()> {
             String::from_utf8_lossy(&text).into_owned()
         })
     };
-    let out_reader = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_reader = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let out_reader = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err_reader = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -146,11 +157,18 @@ pub fn starts_and_answers(program: &Path, want: &str) -> Result<()> {
     let out = out_reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
     if !status.success() {
-        bail!("it stopped at once ({status}){}{}", exit_hint(status.code()), program_output(&out, &err));
+        bail!(
+            "it stopped at once ({status}){}{}",
+            exit_hint(status.code()),
+            program_output(&out, &err)
+        );
     }
     let said = out.trim();
     if said != want {
-        bail!("it says it is version {said:?}, not {want}{}", program_output("", &err));
+        bail!(
+            "it says it is version {said:?}, not {want}{}",
+            program_output("", &err)
+        );
     }
     Ok(())
 }
@@ -182,13 +200,33 @@ fn program_output(out: &str, err: &str) -> String {
 /// The text the helper sends to the relay when an update did not work
 /// (`AgentMsg::UpdateFailed.log`): what was tried, every cause of the error,
 /// and what is in the program's folder.
-pub fn failure_report(server: &str, app: &str, wanted: Option<&str>, forced: bool, error: &anyhow::Error) -> String {
+pub fn failure_report(
+    server: &str,
+    app: &str,
+    wanted: Option<&str>,
+    forced: bool,
+    error: &anyhow::Error,
+) -> String {
     let exe = std::env::current_exe().ok();
     let mut r = String::new();
     r.push_str(&format!("Update of {app} failed\n"));
-    r.push_str(&format!("running:   {} ({})\n", crate::VERSION, crate::util::current_target()));
-    r.push_str(&format!("wanted:    {}\n", wanted.unwrap_or("the published version")));
-    r.push_str(&format!("asked by:  {}\n", if forced { "the administrator (Update)" } else { "automatic update" }));
+    r.push_str(&format!(
+        "running:   {} ({})\n",
+        crate::VERSION,
+        crate::util::current_target()
+    ));
+    r.push_str(&format!(
+        "wanted:    {}\n",
+        wanted.unwrap_or("the published version")
+    ));
+    r.push_str(&format!(
+        "asked by:  {}\n",
+        if forced {
+            "the administrator (Update)"
+        } else {
+            "automatic update"
+        }
+    ));
     r.push_str(&format!("server:    {server}\n"));
     r.push_str(&format!("system:    {}\n", crate::util::os_label()));
     if let Some(exe) = &exe {
@@ -247,12 +285,20 @@ pub fn replace_exe(exe: &Path, new_bytes: &[u8]) -> Result<()> {
 /// running version stays, and tries again when the next one comes.
 pub fn replace_exe_tested(exe: &Path, new_bytes: &[u8], want: &str) -> Result<()> {
     replace_exe_checked(exe, new_bytes, |new| {
-        starts_and_answers(new, want)
-            .with_context(|| format!("version {want} can't run on this computer, keeping {}", crate::VERSION))
+        starts_and_answers(new, want).with_context(|| {
+            format!(
+                "version {want} can't run on this computer, keeping {}",
+                crate::VERSION
+            )
+        })
     })
 }
 
-fn replace_exe_checked(exe: &Path, new_bytes: &[u8], check: impl Fn(&Path) -> Result<()>) -> Result<()> {
+fn replace_exe_checked(
+    exe: &Path,
+    new_bytes: &[u8],
+    check: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
     let new = staged(exe);
     let old = sibling(exe, ".old");
     std::fs::write(&new, new_bytes).with_context(|| format!("writing {}", new.display()))?;
@@ -334,8 +380,17 @@ pub fn installed_from_deb(exe: &Path) -> bool {
 /// program starts this copy instead of itself while the copy is newer
 /// ([`newer_copy`]), so updates never need a password.
 pub fn user_copy() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "farlink.exe" } else { "farlink" };
-    Some(dirs::data_local_dir()?.join("farlink").join("bin").join(name))
+    let name = if cfg!(windows) {
+        "farlink.exe"
+    } else {
+        "farlink"
+    };
+    Some(
+        dirs::data_local_dir()?
+            .join("farlink")
+            .join("bin")
+            .join(name),
+    )
 }
 
 /// Set for the per-user copy by the installed program that started it: its
@@ -378,7 +433,9 @@ pub fn launch_choice(me: &Path, copy: &Path, own: &str, started_by_copy: bool) -
     if newer_copy(copy, own).is_some() {
         Launch::Copy
     } else {
-        Launch::Here { forget: !started_by_copy }
+        Launch::Here {
+            forget: !started_by_copy,
+        }
     }
 }
 
@@ -412,9 +469,15 @@ pub fn can_replace(exe: &Path) -> bool {
     if installed_from_deb(exe) {
         return false;
     }
-    let Some(dir) = exe.parent() else { return false };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
     let probe = dir.join(format!(".farlink-write-test-{}", std::process::id()));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             true
@@ -452,14 +515,24 @@ mod tests {
         let dir = crate::util::unique_temp_dir("farlink-try-run-bad");
         let exe = dir.join("farlink-host");
         for (bad, why) in [
-            (script("echo 'libstdc++-6.dll was not found' >&2; exit 127"), "stopped at once"),
+            (
+                script("echo 'libstdc++-6.dll was not found' >&2; exit 127"),
+                "stopped at once",
+            ),
             (script("echo 9.9.8"), "not 9.9.9"),
             (b"MZ\x90\x00 not a program here".to_vec(), "does not start"),
         ] {
             std::fs::write(&exe, b"old").unwrap();
             let e = format!("{:#}", replace_exe_tested(&exe, &bad, "9.9.9").unwrap_err());
-            assert!(e.contains("can't run on this computer") && e.contains(why), "{e}");
-            assert_eq!(std::fs::read(&exe).unwrap(), b"old", "the working version stays");
+            assert!(
+                e.contains("can't run on this computer") && e.contains(why),
+                "{e}"
+            );
+            assert_eq!(
+                std::fs::read(&exe).unwrap(),
+                b"old",
+                "the working version stays"
+            );
             assert!(!staged(&exe).exists(), "nothing left behind");
             assert!(!dir.join("farlink-host.old").exists());
         }
@@ -473,11 +546,23 @@ mod tests {
         std::fs::write(&exe, b"old").unwrap();
         let bad = script("echo 'error while loading shared libraries: libfoo.so.1' >&2; exit 127");
         let e = format!("{:#}", replace_exe_tested(&exe, &bad, "9.9.9").unwrap_err());
-        assert!(e.contains("errors:\nerror while loading shared libraries: libfoo.so.1"), "{e}");
+        assert!(
+            e.contains("errors:\nerror while loading shared libraries: libfoo.so.1"),
+            "{e}"
+        );
         // Lots of output can't make it hang (pipes are read while it runs).
-        let noisy = script("i=0; while [ $i -lt 4000 ]; do echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done; exit 1");
-        let e = format!("{:#}", replace_exe_tested(&exe, &noisy, "9.9.9").unwrap_err());
-        assert!(e.contains("stopped at once") && e.len() < 4000, "cut short: {} bytes", e.len());
+        let noisy = script(
+            "i=0; while [ $i -lt 4000 ]; do echo 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done; exit 1",
+        );
+        let e = format!(
+            "{:#}",
+            replace_exe_tested(&exe, &noisy, "9.9.9").unwrap_err()
+        );
+        assert!(
+            e.contains("stopped at once") && e.len() < 4000,
+            "cut short: {} bytes",
+            e.len()
+        );
     }
 
     #[test]
@@ -492,12 +577,23 @@ mod tests {
 
     #[test]
     fn failure_report_tells_the_whole_story() {
-        let e = anyhow::anyhow!("it stopped at once (exit status: 127)\nerrors:\nlibfoo.so.1 missing")
-            .context("version 9.9.9 can't run on this computer, keeping 0.1.0");
-        let r = failure_report("https://relay.example", "farlink-host", Some("9.9.9"), false, &e);
+        let e =
+            anyhow::anyhow!("it stopped at once (exit status: 127)\nerrors:\nlibfoo.so.1 missing")
+                .context("version 9.9.9 can't run on this computer, keeping 0.1.0");
+        let r = failure_report(
+            "https://relay.example",
+            "farlink-host",
+            Some("9.9.9"),
+            false,
+            &e,
+        );
         for want in [
             "Update of farlink-host failed\n",
-            &format!("running:   {} ({})", crate::VERSION, crate::util::current_target()),
+            &format!(
+                "running:   {} ({})",
+                crate::VERSION,
+                crate::util::current_target()
+            ),
             "wanted:    9.9.9",
             "asked by:  automatic update",
             "server:    https://relay.example",
@@ -508,7 +604,11 @@ mod tests {
             assert!(r.contains(want), "{want:?} missing from:\n{r}");
         }
         let r = failure_report("s", "farlink-host", None, true, &anyhow::anyhow!("offline"));
-        assert!(r.contains("wanted:    the published version") && r.contains("the administrator (Update)"), "{r}");
+        assert!(
+            r.contains("wanted:    the published version")
+                && r.contains("the administrator (Update)"),
+            "{r}"
+        );
     }
 
     #[test]
@@ -516,7 +616,10 @@ mod tests {
         let dir = crate::util::unique_temp_dir("farlink-listing");
         std::fs::write(dir.join("farlink-host.exe"), b"12345").unwrap();
         std::fs::create_dir(dir.join("logs")).unwrap();
-        assert_eq!(folder_listing(&dir), "  farlink-host.exe  5 bytes\n  logs/\n");
+        assert_eq!(
+            folder_listing(&dir),
+            "  farlink-host.exe  5 bytes\n  logs/\n"
+        );
         assert!(folder_listing(&dir.join("missing")).contains("cannot be read"));
     }
 
@@ -542,7 +645,12 @@ mod tests {
         let dir = crate::util::unique_temp_dir("farlink-user-copy");
         let exe = dir.join("bin").join("farlink");
         assert_eq!(newer_copy(&exe, "1.0.0"), None);
-        install_copy(&exe, &script(r#"[ "$1" = version ] && echo 1.2.0"#), "1.2.0").unwrap();
+        install_copy(
+            &exe,
+            &script(r#"[ "$1" = version ] && echo 1.2.0"#),
+            "1.2.0",
+        )
+        .unwrap();
         assert_eq!(newer_copy(&exe, "1.0.0").as_deref(), Some("1.2.0"));
         assert_eq!(newer_copy(&exe, "1.2.0"), None);
         forget_old_copy(&exe, "1.0.0");
@@ -561,23 +669,49 @@ mod tests {
         std::fs::write(&installed, "").unwrap();
         let copy = dir.join("bin").join("farlink");
         // No copy yet.
-        assert_eq!(launch_choice(&installed, &copy, "0.1.38", false), Launch::Here { forget: true });
-        install_copy(&copy, &script(r#"[ "$1" = version ] && echo 0.1.47"#), "0.1.47").unwrap();
-        assert_eq!(launch_choice(&installed, &copy, "0.1.38", false), Launch::Copy);
+        assert_eq!(
+            launch_choice(&installed, &copy, "0.1.38", false),
+            Launch::Here { forget: true }
+        );
+        install_copy(
+            &copy,
+            &script(r#"[ "$1" = version ] && echo 0.1.47"#),
+            "0.1.47",
+        )
+        .unwrap();
+        assert_eq!(
+            launch_choice(&installed, &copy, "0.1.38", false),
+            Launch::Copy
+        );
         // Restarted by the copy (which used to pass LAUNCHER_ENV on): still the copy.
-        assert_eq!(launch_choice(&installed, &copy, "0.1.38", true), Launch::Copy);
+        assert_eq!(
+            launch_choice(&installed, &copy, "0.1.38", true),
+            Launch::Copy
+        );
         // The copy itself, by its path or through a symlinked folder, runs as it is.
-        assert_eq!(launch_choice(&copy, &copy, "0.1.47", true), Launch::Here { forget: false });
+        assert_eq!(
+            launch_choice(&copy, &copy, "0.1.47", true),
+            Launch::Here { forget: false }
+        );
         #[cfg(unix)]
         {
             let link = dir.join("linked");
             std::os::unix::fs::symlink(dir.join("bin"), &link).unwrap();
-            assert_eq!(launch_choice(&link.join("farlink"), &copy, "0.1.47", true), Launch::Here { forget: false });
+            assert_eq!(
+                launch_choice(&link.join("farlink"), &copy, "0.1.47", true),
+                Launch::Here { forget: false }
+            );
         }
         // A newer package caught up: the copy is removed, but never by a
         // program the copy started (it may be the copy under another path).
-        assert_eq!(launch_choice(&installed, &copy, "0.1.47", false), Launch::Here { forget: true });
-        assert_eq!(launch_choice(&installed, &copy, "0.1.50", true), Launch::Here { forget: false });
+        assert_eq!(
+            launch_choice(&installed, &copy, "0.1.47", false),
+            Launch::Here { forget: true }
+        );
+        assert_eq!(
+            launch_choice(&installed, &copy, "0.1.50", true),
+            Launch::Here { forget: false }
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -597,7 +731,11 @@ mod tests {
         assert!(can_replace(&dir.join("farlink")));
         assert!(!can_replace(Path::new("/usr/bin/farlink")));
         assert!(!can_replace(Path::new("/proc/farlink")));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe is removed");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "the probe is removed"
+        );
     }
 
     #[test]

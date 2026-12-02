@@ -168,7 +168,11 @@ impl Source for DemoSound {
         for i in 0..FRAME {
             let t = (self.pos + i) % period;
             let secs = t as f32 / RATE as f32;
-            let (freq, start) = if secs < 0.25 { (660.0, 0.0) } else { (880.0, 0.25) };
+            let (freq, start) = if secs < 0.25 {
+                (660.0, 0.0)
+            } else {
+                (880.0, 0.25)
+            };
             let age = secs - start;
             let v = if secs < 0.9 {
                 (age * freq * std::f32::consts::TAU).sin() * (-age * 6.0).exp() * 0.15
@@ -234,14 +238,17 @@ impl AudioService {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (stop2, out, demo) = (stop.clone(), out.clone(), self.demo);
-        let started = std::thread::Builder::new().name("sound".into()).spawn(move || {
-            let result = open_source(demo).and_then(|mut s| send_sound(s.as_mut(), &out, &stop2));
-            if let Err(e) = result {
-                log::info!("sound: {e:#}");
-                let text = format!("No sound from this computer: {e:#}");
-                let _ = out.try_send(crate::direct::json(&SessionMsg::Notice { text }));
-            }
-        });
+        let started = std::thread::Builder::new()
+            .name("sound".into())
+            .spawn(move || {
+                let result =
+                    open_source(demo).and_then(|mut s| send_sound(s.as_mut(), &out, &stop2));
+                if let Err(e) = result {
+                    log::info!("sound: {e:#}");
+                    let text = format!("No sound from this computer: {e:#}");
+                    let _ = out.try_send(crate::direct::json(&SessionMsg::Notice { text }));
+                }
+            });
         if started.is_ok() {
             self.running = Some(stop);
         }
@@ -268,24 +275,26 @@ impl Player {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(MAX_QUEUED);
         let error = Arc::new(Mutex::new(None));
         let err2 = error.clone();
-        let _ = std::thread::Builder::new().name("sound".into()).spawn(move || {
-            let result = (|| {
-                let mut sink = open()?;
-                let mut dec = Decoder::new()?;
-                while let Ok(packet) = rx.recv() {
-                    // A broken packet is skipped, not the end of the sound.
-                    match dec.decode(&packet) {
-                        Ok(pcm) => sink.play(&pcm)?,
-                        Err(e) => log::debug!("sound: {e}"),
+        let _ = std::thread::Builder::new()
+            .name("sound".into())
+            .spawn(move || {
+                let result = (|| {
+                    let mut sink = open()?;
+                    let mut dec = Decoder::new()?;
+                    while let Ok(packet) = rx.recv() {
+                        // A broken packet is skipped, not the end of the sound.
+                        match dec.decode(&packet) {
+                            Ok(pcm) => sink.play(&pcm)?,
+                            Err(e) => log::debug!("sound: {e}"),
+                        }
                     }
+                    Ok::<_, anyhow::Error>(())
+                })();
+                if let Err(e) = result {
+                    log::info!("sound: {e:#}");
+                    *err2.lock().unwrap() = Some(format!("{e:#}"));
                 }
-                Ok::<_, anyhow::Error>(())
-            })();
-            if let Err(e) = result {
-                log::info!("sound: {e:#}");
-                *err2.lock().unwrap() = Some(format!("{e:#}"));
-            }
-        });
+            });
         Player { tx, error }
     }
 
@@ -548,6 +557,9 @@ mod tests {
         player.join().unwrap();
         let want = rms(&tone(0.2, 1)[0]);
         println!("loudest recorded piece: rms {loudest:.0} (played {want:.0})");
-        assert!((loudest / want - 1.0).abs() < 0.3, "the tone comes back as loud as played");
+        assert!(
+            (loudest / want - 1.0).abs() < 0.3,
+            "the tone comes back as loud as played"
+        );
     }
 }

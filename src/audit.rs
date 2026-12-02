@@ -268,7 +268,9 @@ impl Filter {
             if !line.contains(m.as_str()) {
                 return false;
             }
-            let Ok(e) = serde_json::from_str::<Entry>(line) else { return false };
+            let Ok(e) = serde_json::from_str::<Entry>(line) else {
+                return false;
+            };
             if &e.machine != m {
                 return false;
             }
@@ -341,7 +343,11 @@ impl AuditLog {
         }
         // A very busy day is closed and continued, so the size limit can
         // still remove its older part.
-        if st.open.as_ref().is_some_and(|o| o.size + line.len() as u64 > self.max_bytes() / 4) {
+        if st
+            .open
+            .as_ref()
+            .is_some_and(|o| o.size + line.len() as u64 > self.max_bytes() / 4)
+        {
             st.open = None;
             let live = self.dir.join(format!("{day}.jsonl"));
             let part = (1..1000)
@@ -413,7 +419,9 @@ impl AuditLog {
 
     /// Every file, oldest first.
     pub fn files(&self) -> Vec<FileInfo> {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
         let mut out: Vec<FileInfo> = rd
             .flatten()
             .filter_map(|e| {
@@ -440,7 +448,9 @@ impl AuditLog {
 
     /// One file's lines as text (compressed ones unpacked).
     fn text_of(&self, f: &FileInfo) -> String {
-        let Some(data) = self.read_file(&f.name) else { return String::new() };
+        let Some(data) = self.read_file(&f.name) else {
+            return String::new();
+        };
         if !f.compressed {
             return String::from_utf8_lossy(&data).into_owned();
         }
@@ -477,7 +487,9 @@ impl AuditLog {
 
 /// `2026-11-30` / `2026-11-30-01` part of a log file's name.
 fn file_day(name: &str) -> Option<String> {
-    let stem = name.strip_suffix(".jsonl.gz").or_else(|| name.strip_suffix(".jsonl"))?;
+    let stem = name
+        .strip_suffix(".jsonl.gz")
+        .or_else(|| name.strip_suffix(".jsonl"))?;
     let (day, part) = (stem.get(..10)?, &stem[10.min(stem.len())..]);
     let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
     let ok_day = day.len() == 10
@@ -486,8 +498,8 @@ fn file_day(name: &str) -> Option<String> {
         && digits(&day[5..7])
         && &day[7..8] == "-"
         && digits(&day[8..]);
-    let ok_part = part.is_empty()
-        || (part.len() >= 3 && part.starts_with('-') && digits(&part[1..]));
+    let ok_part =
+        part.is_empty() || (part.len() >= 3 && part.starts_with('-') && digits(&part[1..]));
     (ok_day && ok_part).then(|| day.to_string())
 }
 
@@ -633,7 +645,13 @@ mod tests {
     use super::*;
 
     fn log_in(dir: &Path, max_mb: u64) -> AuditLog {
-        AuditLog::new(dir.join("audit"), AuditSettings { max_mb, keep_days: 0 })
+        AuditLog::new(
+            dir.join("audit"),
+            AuditSettings {
+                max_mb,
+                keep_days: 0,
+            },
+        )
     }
 
     fn entry(ts: &str, event: &str, machine: &str) -> Entry {
@@ -657,8 +675,17 @@ mod tests {
 
     #[test]
     fn lines_are_flat_json_with_time_first() {
-        let a = Actor { role: "admin", name: "admin".into(), client: "mcp", ip: "203.0.113.5".into() };
-        let mut e = Entry::new("connect").by(&a).on("m1", "PC-1").session("s1").with("mode", "control");
+        let a = Actor {
+            role: "admin",
+            name: "admin".into(),
+            client: "mcp",
+            ip: "203.0.113.5".into(),
+        };
+        let mut e = Entry::new("connect")
+            .by(&a)
+            .on("m1", "PC-1")
+            .session("s1")
+            .with("mode", "control");
         e.ts = "2026-11-30T14:02:11Z".into();
         let line = serde_json::to_string(&e).unwrap();
         assert!(line.starts_with(r#"{"ts":"2026-11-30T14:02:11Z","event":"connect","machine":"m1","computer":"PC-1","session":"s1","role":"admin","user":"admin","client":"mcp","ip":"203.0.113.5""#), "{line}");
@@ -672,17 +699,32 @@ mod tests {
 
     #[test]
     fn helper_actions_become_details() {
-        let a = Action::Command { req: 3, command: "whoami".into(), shell: "sh".into(), cwd: "/root".into() };
+        let a = Action::Command {
+            req: 3,
+            command: "whoami".into(),
+            shell: "sh".into(),
+            cwd: "/root".into(),
+        };
         assert_eq!(a.event(), "command");
         let d = a.details();
         assert_eq!(d["command"], "whoami");
         assert!(!d.contains_key("a"));
-        let long = Action::Command { req: 1, command: "é".repeat(MAX_FIELD), shell: "sh".into(), cwd: String::new() };
+        let long = Action::Command {
+            req: 1,
+            command: "é".repeat(MAX_FIELD),
+            shell: "sh".into(),
+            cwd: String::new(),
+        };
         let d = long.details();
         assert!(d["command"].as_str().unwrap().len() <= MAX_FIELD + 3);
         // The wire form.
-        let msg = crate::proto::SessionMsg::Audit { action: Action::CtrlAltDel };
-        assert_eq!(serde_json::to_string(&msg).unwrap(), r#"{"t":"audit","action":{"a":"ctrl_alt_del"}}"#);
+        let msg = crate::proto::SessionMsg::Audit {
+            action: Action::CtrlAltDel,
+        };
+        assert_eq!(
+            serde_json::to_string(&msg).unwrap(),
+            r#"{"t":"audit","action":{"a":"ctrl_alt_del"}}"#
+        );
     }
 
     #[test]
@@ -694,7 +736,14 @@ mod tests {
         log.record(entry("2026-11-29T09:00:00Z", "connect", "m2"));
         log.record(entry("2026-11-30T08:00:00Z", "connect", "m1"));
         let names: Vec<String> = log.files().into_iter().map(|f| f.name).collect();
-        assert_eq!(names, ["2026-11-28.jsonl.gz", "2026-11-29.jsonl.gz", "2026-11-30.jsonl"]);
+        assert_eq!(
+            names,
+            [
+                "2026-11-28.jsonl.gz",
+                "2026-11-29.jsonl.gz",
+                "2026-11-30.jsonl"
+            ]
+        );
         // Compressed days read back.
         let (lines, more) = log.search(&Filter::default(), 100);
         assert!(!more);
@@ -702,13 +751,18 @@ mod tests {
         assert!(lines[0].contains("2026-11-28T10:00:00Z") && lines[3].contains("2026-11-30"));
         let gz = log.read_file("2026-11-28.jsonl.gz").unwrap();
         let mut s = String::new();
-        flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut s).unwrap();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut s)
+            .unwrap();
         assert_eq!(s.lines().count(), 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for f in log.files() {
-                let mode = std::fs::metadata(log.dir().join(&f.name)).unwrap().permissions().mode();
+                let mode = std::fs::metadata(log.dir().join(&f.name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
                 assert_eq!(mode & 0o777, 0o600, "{}", f.name);
             }
         }
@@ -719,20 +773,39 @@ mod tests {
     fn search_filters_and_keeps_the_newest() {
         let dir = crate::util::unique_temp_dir("farlink-audit-search");
         let log = log_in(&dir, 50);
-        for (i, day) in ["2026-11-28", "2026-11-29", "2026-11-30"].iter().enumerate() {
+        for (i, day) in ["2026-11-28", "2026-11-29", "2026-11-30"]
+            .iter()
+            .enumerate()
+        {
             log.record(entry(&format!("{day}T10:00:00Z"), "connect", "m1"));
-            log.record(entry(&format!("{day}T10:00:0{i}Z"), "command", "m22").with("command", "Get-Process"));
+            log.record(
+                entry(&format!("{day}T10:00:0{i}Z"), "command", "m22")
+                    .with("command", "Get-Process"),
+            );
         }
-        let m1 = Filter { machine: Some("m1".into()), ..Default::default() };
+        let m1 = Filter {
+            machine: Some("m1".into()),
+            ..Default::default()
+        };
         let (lines, more) = log.search(&m1, 100);
         assert_eq!(lines.len(), 3, "m22 is another computer: {lines:?}");
         assert!(!more);
         let (lines, more) = log.search(&m1, 2);
         assert!(more);
-        assert!(lines[0].contains("2026-11-29") && lines[1].contains("2026-11-30"), "newest kept, in order");
-        let days = Filter { from: Some("2026-11-29".into()), to: Some("2026-11-29".into()), ..Default::default() };
+        assert!(
+            lines[0].contains("2026-11-29") && lines[1].contains("2026-11-30"),
+            "newest kept, in order"
+        );
+        let days = Filter {
+            from: Some("2026-11-29".into()),
+            to: Some("2026-11-29".into()),
+            ..Default::default()
+        };
         assert_eq!(log.search(&days, 100).0.len(), 2);
-        let text = Filter { text: Some("get-process".into()), ..Default::default() };
+        let text = Filter {
+            text: Some("get-process".into()),
+            ..Default::default()
+        };
         assert_eq!(log.search(&text, 100).0.len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -757,16 +830,29 @@ mod tests {
         for day in 1..=9 {
             for _ in 0..800 {
                 n += 1;
-                log.record(entry(&format!("2026-11-{day:02}T10:00:00Z"), "input", "m1").with("x", noise(n)));
+                log.record(
+                    entry(&format!("2026-11-{day:02}T10:00:00Z"), "input", "m1")
+                        .with("x", noise(n)),
+                );
             }
         }
         let files = log.files();
         let total: u64 = files.iter().map(|f| f.size).sum();
         assert!(total <= 1024 * 1024, "{total} {files:?}");
-        assert!(!files.iter().any(|f| f.day == "2026-11-01"), "oldest removed: {files:?}");
-        assert_eq!(files.last().unwrap().name, "2026-11-09.jsonl", "today's file stays");
+        assert!(
+            !files.iter().any(|f| f.day == "2026-11-01"),
+            "oldest removed: {files:?}"
+        );
+        assert_eq!(
+            files.last().unwrap().name,
+            "2026-11-09.jsonl",
+            "today's file stays"
+        );
         // A busy day was cut into parts that sort before the open file.
-        assert!(files.iter().any(|f| f.name.starts_with("2026-11-09-01")), "{files:?}");
+        assert!(
+            files.iter().any(|f| f.name.starts_with("2026-11-09-01")),
+            "{files:?}"
+        );
         let (lines, _) = log.search(&Filter::default(), 1_000_000);
         assert!(lines.last().unwrap().contains("2026-11-09"));
         let _ = std::fs::remove_dir_all(dir);
@@ -775,7 +861,13 @@ mod tests {
     #[test]
     fn keep_days_removes_old_days() {
         let dir = crate::util::unique_temp_dir("farlink-audit-keep");
-        let log = AuditLog::new(dir.join("audit"), AuditSettings { max_mb: 50, keep_days: 30 });
+        let log = AuditLog::new(
+            dir.join("audit"),
+            AuditSettings {
+                max_mb: 50,
+                keep_days: 30,
+            },
+        );
         log.record(entry("2001-01-01T00:00:00Z", "connect", "m1"));
         log.record(Entry::new("connect"));
         let files = log.files();
@@ -795,7 +887,10 @@ mod tests {
         assert!(log.read_file("../state.json").is_none());
         assert!(log.read_file("2026-11-30-01/../../x.jsonl").is_none());
         assert_eq!(log.files().len(), 1);
-        assert_eq!(file_day("2026-11-30-01.jsonl.gz").as_deref(), Some("2026-11-30"));
+        assert_eq!(
+            file_day("2026-11-30-01.jsonl.gz").as_deref(),
+            Some("2026-11-30")
+        );
         assert_eq!(sort_key("2026-11-30-02.jsonl.gz").1, 2);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -804,15 +899,41 @@ mod tests {
     /// so it can't be forgotten here).
     pub fn every_action() -> Vec<Action> {
         let all = vec![
-            Action::Upload { path: "/x".into(), size: 1, error: None },
-            Action::Download { path: "/x".into(), size: Some(1), error: None },
-            Action::Mkdir { path: "/x".into(), error: None },
-            Action::Command { req: 1, command: "ls".into(), shell: "sh".into(), cwd: "/".into() },
-            Action::CommandDone { req: 1, code: Some(0), error: None, secs: 0 },
+            Action::Upload {
+                path: "/x".into(),
+                size: 1,
+                error: None,
+            },
+            Action::Download {
+                path: "/x".into(),
+                size: Some(1),
+                error: None,
+            },
+            Action::Mkdir {
+                path: "/x".into(),
+                error: None,
+            },
+            Action::Command {
+                req: 1,
+                command: "ls".into(),
+                shell: "sh".into(),
+                cwd: "/".into(),
+            },
+            Action::CommandDone {
+                req: 1,
+                code: Some(0),
+                error: None,
+                secs: 0,
+            },
             Action::ClipboardIn { chars: 1 },
             Action::ClipboardOut { chars: 1 },
             Action::CtrlAltDel,
-            Action::Input { keys: 1, clicks: 0, chars: 0, scrolls: 0 },
+            Action::Input {
+                keys: 1,
+                clicks: 0,
+                chars: 0,
+                scrolls: 0,
+            },
         ];
         for a in &all {
             match a {
@@ -834,10 +955,18 @@ mod tests {
     fn the_audit_page_describes_every_helper_action() {
         let js = include_str!("web/audit.js");
         for a in every_action() {
-            assert!(js.contains(&format!("case '{}':", a.event())), "web/audit.js has no words for {}", a.event());
+            assert!(
+                js.contains(&format!("case '{}':", a.event())),
+                "web/audit.js has no words for {}",
+                a.event()
+            );
             // The fields it reads are the ones the line has.
             for key in a.details().keys() {
-                assert!(js.contains(&format!("e.{key}")) || key == "req", "web/audit.js never shows {key} of {}", a.event());
+                assert!(
+                    js.contains(&format!("e.{key}")) || key == "req",
+                    "web/audit.js never shows {key} of {}",
+                    a.event()
+                );
             }
         }
     }
@@ -847,13 +976,45 @@ mod tests {
         use crate::proto::{InputEvent, MouseButton};
         let mut t = InputTally::default();
         assert_eq!(t.take(), None);
-        t.count(&InputEvent::Text { text: "pässword".into() });
-        t.count(&InputEvent::Key { key: "Return".into(), down: true });
-        t.count(&InputEvent::Key { key: "Return".into(), down: false });
-        t.count(&InputEvent::MouseButton { mon: 0, x: 0.1, y: 0.1, button: MouseButton::Left, down: true });
-        t.count(&InputEvent::MouseButton { mon: 0, x: 0.1, y: 0.1, button: MouseButton::Left, down: false });
-        t.count(&InputEvent::MouseMove { mon: 0, x: 0.2, y: 0.2 });
-        assert_eq!(t.take(), Some(Action::Input { keys: 1, clicks: 1, chars: 8, scrolls: 0 }));
+        t.count(&InputEvent::Text {
+            text: "pässword".into(),
+        });
+        t.count(&InputEvent::Key {
+            key: "Return".into(),
+            down: true,
+        });
+        t.count(&InputEvent::Key {
+            key: "Return".into(),
+            down: false,
+        });
+        t.count(&InputEvent::MouseButton {
+            mon: 0,
+            x: 0.1,
+            y: 0.1,
+            button: MouseButton::Left,
+            down: true,
+        });
+        t.count(&InputEvent::MouseButton {
+            mon: 0,
+            x: 0.1,
+            y: 0.1,
+            button: MouseButton::Left,
+            down: false,
+        });
+        t.count(&InputEvent::MouseMove {
+            mon: 0,
+            x: 0.2,
+            y: 0.2,
+        });
+        assert_eq!(
+            t.take(),
+            Some(Action::Input {
+                keys: 1,
+                clicks: 1,
+                chars: 8,
+                scrolls: 0
+            })
+        );
         assert_eq!(t.take(), None);
     }
 }

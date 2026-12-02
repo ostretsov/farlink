@@ -17,7 +17,9 @@
 //! (no screens watched, so nothing is captured until a screenshot is asked
 //! for: those come from the helper at full size, like "Take screenshot").
 
-use crate::net::{Api, ConnState, SessionHandle, SessionShared, ShellText, Target, Transfer, TransferState};
+use crate::net::{
+    Api, ConnState, SessionHandle, SessionShared, ShellText, Target, Transfer, TransferState,
+};
 use crate::proto::{FsEntry, InputEvent, MonitorInfo, MouseButton, SessionMsg};
 use crate::server::{MachineView, Overview};
 use anyhow::{Context, Result, anyhow, bail};
@@ -266,12 +268,19 @@ impl Mcp {
         }
         if name == "audit_log" || name == "download_audit_logs" {
             let filter = self.audit_filter(&a, name == "audit_log")?;
-            return if name == "audit_log" { self.audit_log(&a, &filter) } else { self.download_audit_logs(&a, &filter) };
+            return if name == "audit_log" {
+                self.audit_log(&a, &filter)
+            } else {
+                self.download_audit_logs(&a, &filter)
+            };
         }
         let machine = self.machine(a.str("computer")?)?;
         if name == "wake_computer" {
             if machine.online {
-                return Ok(vec![text(&format!("{} is already online.", machine.machine.name))]);
+                return Ok(vec![text(&format!(
+                    "{} is already online.",
+                    machine.machine.name
+                ))]);
             }
             let via = self.api.wake(&machine.machine.id)?;
             return Ok(vec![text(&format!(
@@ -419,7 +428,10 @@ impl Mcp {
         );
         match waited {
             Some(Still::Stopped(t)) => {
-                about += &format!(" The screen stopped changing after {:.1} s.", t.as_secs_f32())
+                about += &format!(
+                    " The screen stopped changing after {:.1} s.",
+                    t.as_secs_f32()
+                )
             }
             Some(Still::KeptChanging(t)) => {
                 about += &format!(
@@ -718,7 +730,10 @@ impl Mcp {
         let entry = self.remote_file(m, path)?;
         if !local_dir.is_dir() {
             std::fs::create_dir_all(&local_dir).with_context(|| {
-                format!("Cannot make the folder {} on this computer", local_dir.display())
+                format!(
+                    "Cannot make the folder {} on this computer",
+                    local_dir.display()
+                )
             })?;
         }
         let local = self.fetch(m, &entry, local_dir)?;
@@ -733,7 +748,9 @@ impl Mcp {
     fn audit_filter(&mut self, a: &ArgList, with_computer: bool) -> Result<crate::audit::Filter> {
         let now = crate::util::now_secs();
         let day = |k: &str| -> Result<Option<String>> {
-            let Some(d) = a.opt_str(k).map(str::trim).filter(|d| !d.is_empty()) else { return Ok(None) };
+            let Some(d) = a.opt_str(k).map(str::trim).filter(|d| !d.is_empty()) else {
+                return Ok(None);
+            };
             let d = match d {
                 "today" => crate::audit::day_of(now),
                 "yesterday" => crate::audit::day_of(now.saturating_sub(86_400)),
@@ -747,9 +764,14 @@ impl Mcp {
         if from.is_none()
             && let Some(n) = a.num("last_days").filter(|n| *n >= 1.0)
         {
-            from = Some(crate::audit::day_of(now.saturating_sub((n as u64 - 1) * 86_400)));
+            from = Some(crate::audit::day_of(
+                now.saturating_sub((n as u64 - 1) * 86_400),
+            ));
         }
-        let machine = match a.opt_str("computer").filter(|c| with_computer && !c.trim().is_empty()) {
+        let machine = match a
+            .opt_str("computer")
+            .filter(|c| with_computer && !c.trim().is_empty())
+        {
             // A removed computer is still in old lines: its id works too.
             Some(c) => Some(match self.machine(c) {
                 Ok(m) => m.machine.id,
@@ -762,7 +784,10 @@ impl Mcp {
             machine,
             from,
             to,
-            text: a.opt_str("search").map(str::to_string).filter(|t| !t.is_empty()),
+            text: a
+                .opt_str("search")
+                .map(str::to_string)
+                .filter(|t| !t.is_empty()),
         })
     }
 
@@ -789,7 +814,11 @@ impl Mcp {
         Ok(vec![text(&out)])
     }
 
-    fn download_audit_logs(&mut self, a: &ArgList, filter: &crate::audit::Filter) -> Result<Vec<Value>> {
+    fn download_audit_logs(
+        &mut self,
+        a: &ArgList,
+        filter: &crate::audit::Filter,
+    ) -> Result<Vec<Value>> {
         let dir = match a.opt_str("local_folder").filter(|d| !d.trim().is_empty()) {
             Some(d) => PathBuf::from(d),
             None => dirs::download_dir()
@@ -808,13 +837,15 @@ impl Mcp {
         if files.is_empty() {
             return Ok(vec![text("The audit log has no files for those days.")]);
         }
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("Cannot make the folder {} on this computer", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| {
+            format!("Cannot make the folder {} on this computer", dir.display())
+        })?;
         let mut saved = Vec::new();
         for f in &files {
             let data = self.api.audit_file(&f.name)?;
             let path = dir.join(&f.name);
-            std::fs::write(&path, &data).with_context(|| format!("Cannot write {}", path.display()))?;
+            std::fs::write(&path, &data)
+                .with_context(|| format!("Cannot write {}", path.display()))?;
             // A day finished on the relay since an earlier download: the
             // open file it was is now the .gz, so drop the stale copy.
             if let Some(stem) = f.name.strip_suffix(".gz") {
@@ -941,8 +972,12 @@ fn go_back_to(h: &SessionHandle, dir: &str) {
         s.shell.windows()
     };
     h.shell_run(&cd_command(dir, windows));
-    let Some(req) = h.shared.lock().unwrap().shell.running else { return };
-    let _ = wait(h, 15.0, "folder", |s| s.shell.done.clone().filter(|d| d.0 == req));
+    let Some(req) = h.shared.lock().unwrap().shell.running else {
+        return;
+    };
+    let _ = wait(h, 15.0, "folder", |s| {
+        s.shell.done.clone().filter(|d| d.0 == req)
+    });
 }
 
 /// The command that changes to `dir`: PowerShell on Windows, sh elsewhere.
@@ -1298,7 +1333,10 @@ struct StallWatch {
 
 impl StallWatch {
     fn new(now: Instant) -> StallWatch {
-        StallWatch { seen: (0, None), since: now }
+        StallWatch {
+            seen: (0, None),
+            since: now,
+        }
     }
 
     /// `Some(limit)` once `t` has not moved for longer than its limit.
@@ -1427,7 +1465,11 @@ pub fn find_machine<'a>(machines: &'a [MachineView], query: &str) -> Result<&'a 
 /// The computers as text for the model, online ones first.
 /// Names of a computer's tags (the administrator's only), sorted.
 fn tag_names<'a>(ov: &'a Overview, m: &crate::server::MachineSummary) -> Vec<&'a str> {
-    ov.tags.iter().filter(|t| m.tags.contains(&t.id)).map(|t| t.name.as_str()).collect()
+    ov.tags
+        .iter()
+        .filter(|t| m.tags.contains(&t.id))
+        .map(|t| t.name.as_str())
+        .collect()
 }
 
 pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
@@ -1450,9 +1492,15 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
                 .map(|s| s.addrs().collect())
                 .unwrap_or_default();
             let tags = tag_names(ov, &m.machine).join(" ");
-            [&m.machine.name, &m.machine.hostname, &m.machine.os, &user, &tags]
-                .iter()
-                .any(|f| f.to_lowercase().contains(q))
+            [
+                &m.machine.name,
+                &m.machine.hostname,
+                &m.machine.os,
+                &user,
+                &tags,
+            ]
+            .iter()
+            .any(|f| f.to_lowercase().contains(q))
                 || addrs.iter().any(|a| a.contains(q.as_str()))
         })
         .collect();
@@ -1473,9 +1521,19 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         } else {
             format!(
                 "{}, last seen {} ago{}",
-                if m.waking { "waking up" } else if m.asleep { "asleep" } else { "offline" },
+                if m.waking {
+                    "waking up"
+                } else if m.asleep {
+                    "asleep"
+                } else {
+                    "offline"
+                },
                 crate::util::human_duration(ov.now.saturating_sub(mc.last_seen)),
-                if m.can_wake { " (wake_computer can wake it)" } else { "" }
+                if m.can_wake {
+                    " (wake_computer can wake it)"
+                } else {
+                    ""
+                }
             )
         };
         out.push_str(&format!("- {} — {state}\n  id: {}", mc.name, mc.id));
@@ -1520,12 +1578,22 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
             out.push_str(&format!("  open connections: {}\n", m.sessions));
         }
         if !m.user_names.is_empty() {
-            out.push_str(&format!("  users who may use it: {}\n", m.user_names.join(", ")));
+            out.push_str(&format!(
+                "  users who may use it: {}\n",
+                m.user_names.join(", ")
+            ));
         }
         if let Some(r) = &m.disk_health {
             let problems = r.problems();
-            let what = if problems.is_empty() { r.level.label().to_string() } else { format!("{} — {}", r.level.label(), problems.join("; ")) };
-            out.push_str(&format!("  disk health: {what} (checked {} ago)\n", crate::util::human_duration(ov.now.saturating_sub(r.checked))));
+            let what = if problems.is_empty() {
+                r.level.label().to_string()
+            } else {
+                format!("{} — {}", r.level.label(), problems.join("; "))
+            };
+            out.push_str(&format!(
+                "  disk health: {what} (checked {} ago)\n",
+                crate::util::human_duration(ov.now.saturating_sub(r.checked))
+            ));
         }
         let tags = tag_names(ov, mc);
         if !tags.is_empty() {
@@ -1542,8 +1610,17 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
 /// The disks' health of one computer (`only`) or of all, worst first.
 pub fn disk_health(ov: &Overview, only: Option<&str>) -> String {
     use crate::disk_health::Level;
-    let mut list: Vec<&MachineView> = ov.machines.iter().filter(|m| only.is_none_or(|id| m.machine.id == id)).collect();
-    list.sort_by_key(|m| (std::cmp::Reverse(m.disk_health.as_ref().map(|r| r.level)), m.machine.name.to_lowercase()));
+    let mut list: Vec<&MachineView> = ov
+        .machines
+        .iter()
+        .filter(|m| only.is_none_or(|id| m.machine.id == id))
+        .collect();
+    list.sort_by_key(|m| {
+        (
+            std::cmp::Reverse(m.disk_health.as_ref().map(|r| r.level)),
+            m.machine.name.to_lowercase(),
+        )
+    });
     let mut out = String::new();
     let mut unknown = Vec::new();
     for m in list {
@@ -1566,7 +1643,12 @@ pub fn disk_health(ov: &Overview, only: Option<&str>) -> String {
             if !disk.serial.is_empty() {
                 facts.push(format!("serial {}", disk.serial));
             }
-            out.push_str(&format!("  * {} ({}) — {}\n", disk.model, facts.join(", "), d.level.label()));
+            out.push_str(&format!(
+                "  * {} ({}) — {}\n",
+                disk.model,
+                facts.join(", "),
+                d.level.label()
+            ));
             let mut nums = Vec::new();
             if let Some(w) = disk.wear {
                 nums.push(format!("wear {w}% of rated life"));
@@ -1587,7 +1669,14 @@ pub fn disk_health(ov: &Overview, only: Option<&str>) -> String {
                 out.push_str(&format!("    {}\n", nums.join(" · ")));
             }
             for why in &d.reasons {
-                out.push_str(&format!("    {}: {why}\n", if d.level >= Level::Watch { "why" } else { "note" }));
+                out.push_str(&format!(
+                    "    {}: {why}\n",
+                    if d.level >= Level::Watch {
+                        "why"
+                    } else {
+                        "note"
+                    }
+                ));
             }
         }
     }
@@ -1598,7 +1687,10 @@ pub fn disk_health(ov: &Overview, only: Option<&str>) -> String {
                 unknown[0]
             ));
         } else {
-            out.push_str(&format!("No disk health (yet) for: {}.\n", unknown.join(", ")));
+            out.push_str(&format!(
+                "No disk health (yet) for: {}.\n",
+                unknown.join(", ")
+            ));
         }
     }
     if out.is_empty() {
@@ -1872,7 +1964,11 @@ mod tests {
         // most of it may still be in buffers on a slow link.
         let sent = transfer(true, 13_100_000, None);
         assert_eq!(w.stuck(&sent, at(0)), None);
-        assert_eq!(w.stuck(&sent, at(61)), None, "the old 60 s limit gave up here");
+        assert_eq!(
+            w.stuck(&sent, at(61)),
+            None,
+            "the old 60 s limit gave up here"
+        );
         let limit = stall_limit(&sent);
         assert_eq!(limit, STALL + Duration::from_secs(13_100_000 / SLOW_LINK));
         assert_eq!(w.stuck(&sent, at(limit.as_secs())), None);
@@ -1901,7 +1997,10 @@ mod tests {
         assert_eq!(w.stuck(&t, at(161)), Some(STALL));
         let m = stalled_message(&t, STALL);
         assert!(m.contains("3145728 of 13100000 bytes written there"), "{m}");
-        assert!(m.contains("list the folder before uploading it again"), "{m}");
+        assert!(
+            m.contains("list the folder before uploading it again"),
+            "{m}"
+        );
     }
 
     #[test]
@@ -1973,11 +2072,7 @@ mod tests {
         // The latest picture comes back.
         assert_eq!(f.rgba, screen_with_block(n % 1000, 100).rgba);
         // A failed look ends it.
-        let err = wait_until_still(
-            || bail!("offline"),
-            Duration::ZERO,
-            Duration::from_secs(1),
-        );
+        let err = wait_until_still(|| bail!("offline"), Duration::ZERO, Duration::from_secs(1));
         assert!(err.is_err());
     }
 
@@ -2026,8 +2121,14 @@ mod tests {
 
     #[test]
     fn going_back_to_a_folder_survives_quotes() {
-        assert_eq!(cd_command("/home/o'neil/x y", false), r"cd -- '/home/o'\''neil/x y'");
-        assert_eq!(cd_command(r"C:\Users\O'Neil", true), r"Set-Location -LiteralPath 'C:\Users\O''Neil'");
+        assert_eq!(
+            cd_command("/home/o'neil/x y", false),
+            r"cd -- '/home/o'\''neil/x y'"
+        );
+        assert_eq!(
+            cd_command(r"C:\Users\O'Neil", true),
+            r"Set-Location -LiteralPath 'C:\Users\O''Neil'"
+        );
         // Both are recognised as a change of folder by the helper.
         use crate::shell::{Shell, is_cd};
         assert!(is_cd(&cd_command("/tmp/a b", false), Shell::Sh));
@@ -2177,8 +2278,16 @@ mod tests {
         let mut pc = machine("m1", "Office PC", "DESKTOP-1", true);
         pc.machine.notes = "Reception\nfront desk".into();
         ov.tags = vec![
-            crate::grants::Tag { id: "t1".into(), name: "Office".into(), color: "blue".into() },
-            crate::grants::Tag { id: "t2".into(), name: "WoL".into(), color: "teal".into() },
+            crate::grants::Tag {
+                id: "t1".into(),
+                name: "Office".into(),
+                color: "blue".into(),
+            },
+            crate::grants::Tag {
+                id: "t2".into(),
+                name: "WoL".into(),
+                color: "teal".into(),
+            },
         ];
         pc.machine.tags = vec!["t2".into(), "t1".into()];
         pc.stats = Some(crate::sysstat::SystemStats {
@@ -2219,7 +2328,10 @@ mod tests {
             "{only}"
         );
         let wol = list_computers(&ov, Some("wol"));
-        assert!(wol.contains("Office PC") && !wol.contains("Attic"), "by tag: {wol}");
+        assert!(
+            wol.contains("Office PC") && !wol.contains("Attic"),
+            "by tag: {wol}"
+        );
         assert_eq!(list_computers(&ov, Some("zzz")), "No computer matches.");
 
         // Disk health: a line in the list, the details from disk_health.
@@ -2231,7 +2343,10 @@ mod tests {
             t.contains("disk health: watch — WDC WD10EZEX-08WN4A0: 3 errors it could not correct (not rising) (checked 2 h ago)"),
             "{t}"
         );
-        assert!(!t.contains("disk health: healthy"), "Office PC never reported: {t}");
+        assert!(
+            !t.contains("disk health: healthy"),
+            "Office PC never reported: {t}"
+        );
         let all = disk_health(&ov, None);
         for want in [
             "- Attic — watch (checked 2 h ago)",

@@ -38,10 +38,16 @@ impl Notice {
         let title = match by {
             ConnectedBy::Unknown => "Someone connected".to_string(),
             ConnectedBy::Admin { assistant: false } => "Your administrator connected".to_string(),
-            ConnectedBy::Admin { assistant: true } => "Your administrator's AI assistant connected".to_string(),
-            ConnectedBy::Person { name } if name.trim().is_empty() => "Someone connected".to_string(),
+            ConnectedBy::Admin { assistant: true } => {
+                "Your administrator's AI assistant connected".to_string()
+            }
+            ConnectedBy::Person { name } if name.trim().is_empty() => {
+                "Someone connected".to_string()
+            }
             ConnectedBy::Person { name } => format!("{} connected", name.trim()),
-            ConnectedBy::Link { label } if label.trim().is_empty() => "Someone with a temporary link connected".to_string(),
+            ConnectedBy::Link { label } if label.trim().is_empty() => {
+                "Someone with a temporary link connected".to_string()
+            }
             ConnectedBy::Link { label } => format!("{} connected (temporary link)", label.trim()),
         };
         let text = if view_only {
@@ -90,7 +96,8 @@ impl Notices {
             log::info!("no notice: the administrator's AI assistant connected");
             return None;
         }
-        self.last.retain(|_, at| now.saturating_duration_since(*at) < REPEAT_AFTER);
+        self.last
+            .retain(|_, at| now.saturating_duration_since(*at) < REPEAT_AFTER);
         let key = (by.clone(), view_only);
         if self.last.contains_key(&key) {
             return None;
@@ -223,14 +230,24 @@ mod win {
         }
     }
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         unsafe {
             match msg {
                 WM_TIMER => {
                     remove(hwnd);
                     0
                 }
-                WM_TRAY if matches!((lparam & 0xffff) as u32, NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK) => {
+                WM_TRAY
+                    if matches!(
+                        (lparam & 0xffff) as u32,
+                        NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK
+                    ) =>
+                {
                     remove(hwnd);
                     0
                 }
@@ -256,11 +273,30 @@ mod tests {
     fn the_notice_says_who_connected() {
         let title = |by: ConnectedBy| Notice::connected(&by, false).title;
         assert_eq!(title(admin()), "Your administrator connected");
-        assert_eq!(title(ConnectedBy::Admin { assistant: true }), "Your administrator's AI assistant connected");
-        assert_eq!(title(ConnectedBy::Person { name: " Anna ".into() }), "Anna connected");
-        assert_eq!(title(ConnectedBy::Person { name: "".into() }), "Someone connected");
-        assert_eq!(title(ConnectedBy::Link { label: "".into() }), "Someone with a temporary link connected");
-        assert_eq!(title(ConnectedBy::Link { label: "IT support".into() }), "IT support connected (temporary link)");
+        assert_eq!(
+            title(ConnectedBy::Admin { assistant: true }),
+            "Your administrator's AI assistant connected"
+        );
+        assert_eq!(
+            title(ConnectedBy::Person {
+                name: " Anna ".into()
+            }),
+            "Anna connected"
+        );
+        assert_eq!(
+            title(ConnectedBy::Person { name: "".into() }),
+            "Someone connected"
+        );
+        assert_eq!(
+            title(ConnectedBy::Link { label: "".into() }),
+            "Someone with a temporary link connected"
+        );
+        assert_eq!(
+            title(ConnectedBy::Link {
+                label: "IT support".into()
+            }),
+            "IT support connected (temporary link)"
+        );
         assert_eq!(title(ConnectedBy::Unknown), "Someone connected");
     }
 
@@ -268,7 +304,10 @@ mod tests {
     fn the_notice_says_whether_they_can_use_the_computer() {
         let watch = Notice::connected(&admin(), true).text;
         let control = Notice::connected(&admin(), false).text;
-        assert!(watch.contains("see your screen") && !watch.contains("mouse"), "{watch}");
+        assert!(
+            watch.contains("see your screen") && !watch.contains("mouse"),
+            "{watch}"
+        );
         assert!(control.contains("mouse and keyboard"), "{control}");
     }
 
@@ -280,8 +319,12 @@ mod tests {
             admin(),
             ConnectedBy::Admin { assistant: true },
             ConnectedBy::Person { name: long.clone() },
-            ConnectedBy::Link { label: long.clone() },
-            ConnectedBy::Link { label: "😀".repeat(100) },
+            ConnectedBy::Link {
+                label: long.clone(),
+            },
+            ConnectedBy::Link {
+                label: "😀".repeat(100),
+            },
         ] {
             for view_only in [false, true] {
                 let n = Notice::connected(&by, view_only);
@@ -308,9 +351,20 @@ mod tests {
         let mut n = Notices::default();
         let t = Instant::now();
         assert!(n.opened(&admin(), false, t).is_some(), "first session");
-        assert!(n.opened(&admin(), false, t + Duration::from_secs(5)).is_none(), "a second window right after");
-        assert!(n.opened(&admin(), false, t + Duration::from_secs(9 * 60)).is_none());
-        assert!(n.opened(&admin(), false, t + REPEAT_AFTER + Duration::from_secs(1)).is_some(), "later again");
+        assert!(
+            n.opened(&admin(), false, t + Duration::from_secs(5))
+                .is_none(),
+            "a second window right after"
+        );
+        assert!(
+            n.opened(&admin(), false, t + Duration::from_secs(9 * 60))
+                .is_none()
+        );
+        assert!(
+            n.opened(&admin(), false, t + REPEAT_AFTER + Duration::from_secs(1))
+                .is_some(),
+            "later again"
+        );
     }
 
     #[test]
@@ -318,10 +372,23 @@ mod tests {
         let mut n = Notices::default();
         let t = Instant::now();
         assert!(n.opened(&admin(), true, t).is_some());
-        assert!(n.opened(&admin(), false, t).is_some(), "now with mouse and keyboard");
-        assert!(n.opened(&ConnectedBy::Link { label: "x".into() }, false, t).is_some());
-        assert!(n.opened(&ConnectedBy::Link { label: "y".into() }, false, t).is_some(), "another link");
-        assert!(n.opened(&ConnectedBy::Link { label: "y".into() }, false, t).is_none());
+        assert!(
+            n.opened(&admin(), false, t).is_some(),
+            "now with mouse and keyboard"
+        );
+        assert!(
+            n.opened(&ConnectedBy::Link { label: "x".into() }, false, t)
+                .is_some()
+        );
+        assert!(
+            n.opened(&ConnectedBy::Link { label: "y".into() }, false, t)
+                .is_some(),
+            "another link"
+        );
+        assert!(
+            n.opened(&ConnectedBy::Link { label: "y".into() }, false, t)
+                .is_none()
+        );
     }
 
     #[test]
@@ -332,7 +399,10 @@ mod tests {
         assert!(n.opened(&assistant, false, t).is_none());
         assert!(n.opened(&assistant, true, t).is_none());
         assert!(n.opened(&assistant, false, t + REPEAT_AFTER * 2).is_none());
-        assert!(n.opened(&admin(), false, t).is_some(), "the administrator themselves still is");
+        assert!(
+            n.opened(&admin(), false, t).is_some(),
+            "the administrator themselves still is"
+        );
     }
 
     #[test]
@@ -340,7 +410,13 @@ mod tests {
         let mut n = Notices::default();
         let t = Instant::now();
         for i in 0..50 {
-            n.opened(&ConnectedBy::Person { name: format!("p{i}") }, false, t);
+            n.opened(
+                &ConnectedBy::Person {
+                    name: format!("p{i}"),
+                },
+                false,
+                t,
+            );
         }
         n.opened(&admin(), false, t + REPEAT_AFTER * 2);
         assert_eq!(n.last.len(), 1);

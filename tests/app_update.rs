@@ -14,12 +14,18 @@ struct Home {
 
 impl Home {
     fn new(name: &str) -> Home {
-        Home { dir: farlink::util::unique_temp_dir(name) }
+        Home {
+            dir: farlink::util::unique_temp_dir(name),
+        }
     }
 
     /// Where `update::user_copy` is for this home.
     fn copy(&self) -> PathBuf {
-        self.dir.join("data").join("farlink").join("bin").join("farlink")
+        self.dir
+            .join("data")
+            .join("farlink")
+            .join("bin")
+            .join("farlink")
     }
 
     fn ran(&self) -> PathBuf {
@@ -31,7 +37,10 @@ impl Home {
         use std::os::unix::fs::PermissionsExt;
         let copy = self.copy();
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        let script = format!("#!/bin/sh\necho \"$FARLINK_LAUNCHER|$*\" > '{}'\n", self.ran().display());
+        let script = format!(
+            "#!/bin/sh\necho \"$FARLINK_LAUNCHER|$*\" > '{}'\n",
+            self.ran().display()
+        );
         std::fs::write(&copy, script).unwrap();
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(copy.with_file_name("version.txt"), version).unwrap();
@@ -86,7 +95,11 @@ fn the_installed_app_runs_a_newer_copy() {
     home.put_copy("99.0.0");
     assert!(home.start_installed(None).success());
     let ran = std::fs::read_to_string(home.ran()).expect("the copy was started");
-    assert_eq!(ran.trim(), format!("{}|mcp", installed()), "the copy learns who started it");
+    assert_eq!(
+        ran.trim(),
+        format!("{}|mcp", installed()),
+        "the copy learns who started it"
+    );
 }
 
 /// What "Restart" after an update did: the copy started the installed
@@ -96,8 +109,12 @@ fn the_installed_app_runs_a_newer_copy() {
 fn a_restart_from_the_copy_still_ends_in_the_newer_copy() {
     let home = Home::new("farlink-app-restart");
     home.put_copy("99.0.0");
-    assert!(home.start_installed(Some(Path::new(&installed()))).success());
-    let ran = std::fs::read_to_string(home.ran()).expect("the newer copy was started, not the installed one");
+    assert!(
+        home.start_installed(Some(Path::new(&installed())))
+            .success()
+    );
+    let ran = std::fs::read_to_string(home.ran())
+        .expect("the newer copy was started, not the installed one");
     assert_eq!(ran.trim(), format!("{}|mcp", installed()));
 }
 
@@ -117,5 +134,8 @@ fn a_program_started_by_the_copy_never_removes_it() {
     home.put_copy("0.0.1");
     home.start_installed(Some(&home.copy()));
     assert!(!home.ran().exists());
-    assert!(home.copy().exists(), "kept: it may be the copy itself under another path");
+    assert!(
+        home.copy().exists(),
+        "kept: it may be the copy itself under another path"
+    );
 }

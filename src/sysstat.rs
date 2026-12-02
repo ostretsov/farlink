@@ -121,7 +121,13 @@ fn useful_addr(ip: &std::net::IpAddr) -> bool {
 /// before IPv6 ones, unwanted interfaces and addresses left out.
 fn group_ifaces(list: impl IntoIterator<Item = IfAddr>) -> Vec<NetIface> {
     let mut out: Vec<(NetIface, Vec<std::net::IpAddr>)> = Vec::new();
-    for IfAddr { name, ip, prefix, mac } in list {
+    for IfAddr {
+        name,
+        ip,
+        prefix,
+        mac,
+    } in list
+    {
         if container_link(&name) || !useful_addr(&ip) {
             continue;
         }
@@ -177,7 +183,10 @@ type NetCounters = (u64, u64);
 /// (a network card disappeared) counts as nothing.
 fn rate_between(prev: Option<NetCounters>, now: Option<NetCounters>, secs: f64) -> Option<NetRate> {
     let ((rx0, tx0), (rx1, tx1)) = (prev?, now?);
-    (secs > 0.0).then(|| NetRate { rx: rx1.saturating_sub(rx0) as f64 / secs, tx: tx1.saturating_sub(tx0) as f64 / secs })
+    (secs > 0.0).then(|| NetRate {
+        rx: rx1.saturating_sub(rx0) as f64 / secs,
+        tx: tx1.saturating_sub(tx0) as f64 / secs,
+    })
 }
 
 /// Where a Windows computer belongs (JSON: `{"kind":"domain","name":"corp.example.com"}`).
@@ -232,7 +241,9 @@ impl Sampler {
         self.prev = now.or(self.prev);
         let net_now = net_counters().map(|c| (std::time::Instant::now(), c));
         let net = match (self.prev_net, net_now) {
-            (Some((t0, c0)), Some((t1, c1))) => rate_between(Some(c0), Some(c1), t1.duration_since(t0).as_secs_f64()),
+            (Some((t0, c0)), Some((t1, c1))) => {
+                rate_between(Some(c0), Some(c1), t1.duration_since(t0).as_secs_f64())
+            }
             _ => None,
         };
         self.prev_net = net_now.or(self.prev_net);
@@ -304,7 +315,12 @@ pub struct LoadHistory(std::collections::VecDeque<LoadPoint>);
 impl LoadHistory {
     pub fn push(&mut self, now: u64, s: &SystemStats) {
         let mem = (s.mem_used as f64 * 100.0 / s.mem_total.max(1) as f64) as f32;
-        self.0.push_back(LoadPoint { t: now, cpu: s.cpu.clamp(0.0, 100.0), mem: mem.clamp(0.0, 100.0), net: s.net });
+        self.0.push_back(LoadPoint {
+            t: now,
+            cpu: s.cpu.clamp(0.0, 100.0),
+            mem: mem.clamp(0.0, 100.0),
+            net: s.net,
+        });
         self.prune(now);
     }
 
@@ -316,7 +332,11 @@ impl LoadHistory {
 
     /// Points of the last [`LOAD_WINDOW`] seconds, oldest first.
     pub fn recent(&self, now: u64) -> Vec<LoadPoint> {
-        self.0.iter().filter(|p| p.t + LOAD_WINDOW >= now).copied().collect()
+        self.0
+            .iter()
+            .filter(|p| p.t + LOAD_WINDOW >= now)
+            .copied()
+            .collect()
     }
 }
 
@@ -331,10 +351,22 @@ pub fn demo_load(now: u64, cpu: f32, mem: f32, seed: u32) -> Vec<LoadPoint> {
             let base = 40_000.0 + 25_000.0 * f64::from(w);
             LoadPoint {
                 t: now - u64::from(20 - i) * 30,
-                cpu: if i == 20 { cpu } else { (cpu + w * 18.0 + spike).clamp(1.0, 100.0) },
-                mem: if i == 20 { mem } else { (mem + w * 4.0 - (20 - i) as f32 * 0.2).clamp(1.0, 100.0) },
+                cpu: if i == 20 {
+                    cpu
+                } else {
+                    (cpu + w * 18.0 + spike).clamp(1.0, 100.0)
+                },
+                mem: if i == 20 {
+                    mem
+                } else {
+                    (mem + w * 4.0 - (20 - i) as f32 * 0.2).clamp(1.0, 100.0)
+                },
                 net: Some(NetRate {
-                    rx: if busy { 2_400_000.0 + 600_000.0 * f64::from(w) } else { base * 3.0 },
+                    rx: if busy {
+                        2_400_000.0 + 600_000.0 * f64::from(w)
+                    } else {
+                        base * 3.0
+                    },
                     tx: if busy { 90_000.0 } else { base },
                 }),
             }
@@ -350,10 +382,17 @@ pub fn demo_stats() -> SystemStats {
         cores: 8,
         mem_total: 16 * G,
         mem_used: 6 * G,
-        disks: vec![DiskStat { name: "/".into(), total: 512 * G, free: 201 * G }],
+        disks: vec![DiskStat {
+            name: "/".into(),
+            total: 512 * G,
+            free: 201 * G,
+        }],
         user: Some("demo".into()),
         joined: None,
-        net: Some(NetRate { rx: 120_000.0, tx: 40_000.0 }),
+        net: Some(NetRate {
+            rx: 120_000.0,
+            tx: 40_000.0,
+        }),
         ifaces: vec![NetIface {
             name: "eth0".into(),
             addrs: vec!["192.168.1.20".into(), "2001:db8::20".into()],
@@ -377,7 +416,11 @@ pub fn human_bytes(n: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    if v >= 100.0 || u == 0 { format!("{v:.0} {}", UNITS[u]) } else { format!("{v:.1} {}", UNITS[u]) }
+    if v >= 100.0 || u == 0 {
+        format!("{v:.0} {}", UNITS[u])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
 }
 
 // ------------------------------------------------------------------ Linux
@@ -392,7 +435,11 @@ fn cpu_times() -> Option<(u64, u64)> {
 #[cfg_attr(windows, allow(dead_code))]
 fn parse_proc_stat(s: &str) -> Option<(u64, u64)> {
     let line = s.lines().find(|l| l.starts_with("cpu "))?;
-    let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    let v: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse().ok())
+        .collect();
     if v.len() < 4 {
         return None;
     }
@@ -408,7 +455,11 @@ fn parse_proc_stat(s: &str) -> Option<(u64, u64)> {
 #[cfg(not(windows))]
 fn net_counters() -> Option<NetCounters> {
     let s = std::fs::read_to_string("/proc/net/dev").ok()?;
-    parse_net_dev(&s, |name| std::path::Path::new("/sys/devices/virtual/net").join(name).exists())
+    parse_net_dev(&s, |name| {
+        std::path::Path::new("/sys/devices/virtual/net")
+            .join(name)
+            .exists()
+    })
 }
 
 /// Sum of `/proc/net/dev` over the interfaces `virtual_if` does not reject.
@@ -416,13 +467,18 @@ fn net_counters() -> Option<NetCounters> {
 fn parse_net_dev(s: &str, virtual_if: impl Fn(&str) -> bool) -> Option<NetCounters> {
     let mut total: Option<NetCounters> = None;
     for line in s.lines() {
-        let Some((name, rest)) = line.split_once(':') else { continue };
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
         let name = name.trim();
         if name.is_empty() || name == "lo" || virtual_if(name) {
             continue;
         }
         // Receive: bytes packets errs drop fifo frame compressed multicast; then transmit: bytes …
-        let v: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        let v: Vec<u64> = rest
+            .split_whitespace()
+            .filter_map(|x| x.parse().ok())
+            .collect();
         if v.len() < 9 {
             continue;
         }
@@ -458,7 +514,10 @@ fn interface_addrs() -> Vec<IfAddr> {
                         let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
                         u32::from_be(m.sin_addr.s_addr).count_ones() as u8
                     };
-                    (std::net::IpAddr::from(u32::from_be(a.sin_addr.s_addr).to_be_bytes()), prefix)
+                    (
+                        std::net::IpAddr::from(u32::from_be(a.sin_addr.s_addr).to_be_bytes()),
+                        prefix,
+                    )
                 }
                 libc::AF_INET6 => {
                     let a = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
@@ -475,7 +534,12 @@ fn interface_addrs() -> Vec<IfAddr> {
             .ok()
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        out.push(IfAddr { name, ip, prefix, mac });
+        out.push(IfAddr {
+            name,
+            ip,
+            prefix,
+            mac,
+        });
     }
     unsafe { libc::freeifaddrs(list) };
     out
@@ -491,7 +555,11 @@ fn memory() -> Option<(u64, u64)> {
 fn parse_meminfo(s: &str) -> Option<(u64, u64)> {
     let field = |name: &str| {
         s.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':').map(|r| r.split_whitespace().next()?.parse::<u64>().ok()))
+            .find_map(|l| {
+                l.strip_prefix(name)?
+                    .strip_prefix(':')
+                    .map(|r| r.split_whitespace().next()?.parse::<u64>().ok())
+            })
             .flatten()
             .map(|kb| kb * 1024)
     };
@@ -502,14 +570,18 @@ fn parse_meminfo(s: &str) -> Option<(u64, u64)> {
 
 #[cfg(not(windows))]
 fn disks() -> Vec<DiskStat> {
-    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return Vec::new() };
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (dev, dir) in real_mounts(&mounts) {
         if !seen.insert(dev) {
             continue; // same device mounted twice (bind mounts)
         }
-        let Ok(c) = std::ffi::CString::new(dir.as_bytes()) else { continue };
+        let Ok(c) = std::ffi::CString::new(dir.as_bytes()) else {
+            continue;
+        };
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
             continue;
@@ -519,7 +591,11 @@ fn disks() -> Vec<DiskStat> {
         if total == 0 {
             continue;
         }
-        out.push(DiskStat { name: dir, total, free: st.f_bavail as u64 * bs });
+        out.push(DiskStat {
+            name: dir,
+            total,
+            free: st.f_bavail as u64 * bs,
+        });
     }
     out
 }
@@ -535,7 +611,9 @@ fn real_mounts(mounts: &str) -> Vec<(String, String)> {
             let dir = dir.replace("\\040", " ");
             let real = dev.starts_with("/dev/") && !dev.starts_with("/dev/loop");
             let skip_fs = matches!(fs, "squashfs" | "iso9660" | "udf");
-            let skip_dir = dir.starts_with("/snap/") || dir.starts_with("/boot") || dir.starts_with("/var/snap");
+            let skip_dir = dir.starts_with("/snap/")
+                || dir.starts_with("/boot")
+                || dir.starts_with("/var/snap");
             (real && !skip_fs && !skip_dir).then(|| (dev.to_string(), dir))
         })
         .collect()
@@ -551,7 +629,9 @@ fn signed_in_user() -> Option<String> {
     }
     let pw = unsafe { libc::getpwuid(libc::geteuid()) };
     if !pw.is_null() {
-        let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned();
+        let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
+            .to_string_lossy()
+            .into_owned();
         if !name.is_empty() {
             return Some(name);
         }
@@ -575,7 +655,11 @@ fn signed_in_user() -> Option<String> {
     let query = |session: u32, class: WTS_INFO_CLASS| -> Option<String> {
         let mut buf: windows_sys::core::PWSTR = std::ptr::null_mut();
         let mut len = 0u32;
-        if unsafe { WTSQuerySessionInformationW(std::ptr::null_mut(), session, class, &mut buf, &mut len) } == 0 || buf.is_null() {
+        if unsafe {
+            WTSQuerySessionInformationW(std::ptr::null_mut(), session, class, &mut buf, &mut len)
+        } == 0
+            || buf.is_null()
+        {
             return None;
         }
         let text = unsafe { wide_to_string(buf) };
@@ -585,7 +669,11 @@ fn signed_in_user() -> Option<String> {
     let user_of = |session: u32| -> Option<String> {
         let user = query(session, WTSUserName)?;
         let domain = query(session, WTSDomainName);
-        Some(account_label(&user, domain.as_deref(), &crate::util::hostname()))
+        Some(account_label(
+            &user,
+            domain.as_deref(),
+            &crate::util::hostname(),
+        ))
     };
     let console = unsafe { WTSGetActiveConsoleSessionId() };
     if console != u32::MAX
@@ -595,11 +683,16 @@ fn signed_in_user() -> Option<String> {
     }
     let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
     let mut count = 0u32;
-    if unsafe { WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut list, &mut count) } == 0 || list.is_null() {
+    if unsafe { WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut list, &mut count) } == 0
+        || list.is_null()
+    {
         return None;
     }
     let sessions = unsafe { std::slice::from_raw_parts(list, count as usize) };
-    let found = sessions.iter().filter(|s| s.State == WTSActive).find_map(|s| user_of(s.SessionId));
+    let found = sessions
+        .iter()
+        .filter(|s| s.State == WTSActive)
+        .find_map(|s| user_of(s.SessionId));
     unsafe { WTSFreeMemory(list.cast()) };
     found
 }
@@ -609,10 +702,14 @@ fn signed_in_user() -> Option<String> {
 #[cfg(windows)]
 fn joined() -> Option<Joined> {
     use windows_sys::Win32::NetworkManagement::NetManagement::*;
-    use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsDomain, GetComputerNameExW};
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsDomain, GetComputerNameExW,
+    };
     let mut buf: windows_sys::core::PWSTR = std::ptr::null_mut();
     let mut status: NETSETUP_JOIN_STATUS = 0;
-    if unsafe { NetGetJoinInformation(std::ptr::null(), &mut buf, &mut status) } != 0 || buf.is_null() {
+    if unsafe { NetGetJoinInformation(std::ptr::null(), &mut buf, &mut status) } != 0
+        || buf.is_null()
+    {
         return None;
     }
     let name = unsafe { wide_to_string(buf) };
@@ -622,9 +719,11 @@ fn joined() -> Option<Joined> {
         s if s == NetSetupDomainName => {
             let mut dns = [0u16; 256];
             let mut len = dns.len() as u32;
-            let dns = (unsafe { GetComputerNameExW(ComputerNameDnsDomain, dns.as_mut_ptr(), &mut len) } != 0)
-                .then(|| String::from_utf16_lossy(&dns[..len as usize]))
-                .filter(|d| !d.is_empty());
+            let dns =
+                (unsafe { GetComputerNameExW(ComputerNameDnsDomain, dns.as_mut_ptr(), &mut len) }
+                    != 0)
+                    .then(|| String::from_utf16_lossy(&dns[..len as usize]))
+                    .filter(|d| !d.is_empty());
             Some(Joined::Domain(dns.unwrap_or(name)))
         }
         _ => None,
@@ -645,7 +744,10 @@ unsafe fn wide_to_string(p: *const u16) -> String {
 /// "CORP\\olga" for a domain account.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn account_label(user: &str, domain: Option<&str>, computer: &str) -> String {
-    match domain.map(str::trim).filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(computer)) {
+    match domain
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(computer))
+    {
         Some(d) => format!("{d}\\{user}"),
         None => user.to_string(),
     }
@@ -655,7 +757,10 @@ fn account_label(user: &str, domain: Option<&str>, computer: &str) -> String {
 fn cpu_times() -> Option<(u64, u64)> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::GetSystemTimes;
-    let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let z = || FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
     let (mut idle, mut kernel, mut user) = (z(), z(), z());
     if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
         return None;
@@ -669,7 +774,9 @@ fn cpu_times() -> Option<(u64, u64)> {
 /// not the filter layers Windows lists for each card, which would count twice).
 #[cfg(windows)]
 fn net_counters() -> Option<NetCounters> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
+    };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
@@ -683,7 +790,11 @@ fn net_counters() -> Option<NetCounters> {
             let flags = r.InterfaceAndOperStatusFlags._bitfield;
             let hardware = flags & 1 != 0;
             let filter = flags & 2 != 0;
-            if !hardware || filter || r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.OperStatus != IfOperStatusUp {
+            if !hardware
+                || filter
+                || r.Type == IF_TYPE_SOFTWARE_LOOPBACK
+                || r.OperStatus != IfOperStatusUp
+            {
                 continue;
             }
             let t = total.get_or_insert((0, 0));
@@ -781,12 +892,17 @@ fn memory() -> Option<(u64, u64)> {
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
         return None;
     }
-    Some((m.ullTotalPhys, m.ullTotalPhys.saturating_sub(m.ullAvailPhys)))
+    Some((
+        m.ullTotalPhys,
+        m.ullTotalPhys.saturating_sub(m.ullAvailPhys),
+    ))
 }
 
 #[cfg(windows)]
 fn disks() -> Vec<DiskStat> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    };
     const DRIVE_FIXED: u32 = 3;
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
@@ -800,8 +916,16 @@ fn disks() -> Vec<DiskStat> {
             continue;
         }
         let (mut free, mut total) = (0u64, 0u64);
-        if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) } != 0 && total > 0 {
-            out.push(DiskStat { name: format!("{letter}:"), total, free });
+        if unsafe {
+            GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut())
+        } != 0
+            && total > 0
+        {
+            out.push(DiskStat {
+                name: format!("{letter}:"),
+                total,
+                free,
+            });
         }
     }
     out
@@ -812,12 +936,23 @@ fn disks() -> Vec<DiskStat> {
 pub fn os_version() -> String {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let read = |name: &str| -> Option<String> {
-        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion".encode_utf16().chain([0]).collect();
+        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let val: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut buf = [0u16; 256];
         let mut len = (buf.len() * 2) as u32;
         let rc = unsafe {
-            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len)
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
         };
         if rc != 0 {
             return None;
@@ -825,14 +960,26 @@ pub fn os_version() -> String {
         let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..n])).filter(|s| !s.trim().is_empty())
     };
-    windows_label(read("ProductName"), read("DisplayVersion").or_else(|| read("ReleaseId")), read("CurrentBuild"))
+    windows_label(
+        read("ProductName"),
+        read("DisplayVersion").or_else(|| read("ReleaseId")),
+        read("CurrentBuild"),
+    )
 }
 
 /// Windows 11 still calls itself "Windows 10" in `ProductName`; the build tells.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_label(product: Option<String>, release: Option<String>, build: Option<String>) -> String {
+fn windows_label(
+    product: Option<String>,
+    release: Option<String>,
+    build: Option<String>,
+) -> String {
     let mut name = product.unwrap_or_else(|| "Windows".into());
-    if build.as_deref().and_then(|b| b.parse::<u32>().ok()).is_some_and(|b| b >= 22000) {
+    if build
+        .as_deref()
+        .and_then(|b| b.parse::<u32>().ok())
+        .is_some_and(|b| b >= 22000)
+    {
         name = name.replace("Windows 10", "Windows 11");
     }
     if let Some(r) = release {
@@ -849,7 +996,12 @@ fn windows_label(product: Option<String>, release: Option<String>, build: Option
 pub fn os_version() -> String {
     std::fs::read_to_string("/etc/os-release")
         .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("PRETTY_NAME=")
+                    .map(|v| v.trim_matches('"').to_string())
+            })
+        })
         .unwrap_or_else(|| "Linux".into())
 }
 
@@ -860,10 +1012,21 @@ mod tests {
     #[test]
     fn busy_share_between_two_readings() {
         // 100 ticks passed, 25 of them idle: 75 % busy.
-        assert_eq!(busy_between(Some((1000, 4000)), Some((1025, 4100))), Some(75.0));
+        assert_eq!(
+            busy_between(Some((1000, 4000)), Some((1025, 4100))),
+            Some(75.0)
+        );
         assert_eq!(busy_between(None, Some((1, 2))), None, "first reading");
-        assert_eq!(busy_between(Some((5, 10)), Some((5, 10))), None, "no time passed");
-        assert_eq!(busy_between(Some((0, 0)), Some((500, 100))), Some(0.0), "odd counters stay in range");
+        assert_eq!(
+            busy_between(Some((5, 10)), Some((5, 10))),
+            None,
+            "no time passed"
+        );
+        assert_eq!(
+            busy_between(Some((0, 0)), Some((500, 100))),
+            Some(0.0),
+            "odd counters stay in range"
+        );
     }
 
     #[test]
@@ -888,17 +1051,27 @@ mod tests {
                       /dev/sda1 /boot/efi vfat rw 0 0\n/dev/sdb1 /media/My\\040Disk ext4 rw 0 0\n";
         assert_eq!(
             real_mounts(mounts),
-            vec![("/dev/sda2".into(), "/".into()), ("/dev/sdb1".into(), "/media/My Disk".into())]
+            vec![
+                ("/dev/sda2".into(), "/".into()),
+                ("/dev/sdb1".into(), "/media/My Disk".into())
+            ]
         );
     }
 
     #[test]
     fn names_windows_11_by_its_build() {
         assert_eq!(
-            windows_label(Some("Windows 10 Pro".into()), Some("23H2".into()), Some("22631".into())),
+            windows_label(
+                Some("Windows 10 Pro".into()),
+                Some("23H2".into()),
+                Some("22631".into())
+            ),
             "Windows 11 Pro 23H2 (build 22631)"
         );
-        assert_eq!(windows_label(Some("Windows 10 Pro".into()), None, Some("19045".into())), "Windows 10 Pro (build 19045)");
+        assert_eq!(
+            windows_label(Some("Windows 10 Pro".into()), None, Some("19045".into())),
+            "Windows 10 Pro (build 19045)"
+        );
     }
 
     #[test]
@@ -909,16 +1082,24 @@ mod tests {
         let mut s = demo_stats();
         s.user = Some("CORP\\olga".into());
         s.joined = Some(Joined::Domain("corp.example.com".into()));
-        assert_eq!(user_line(&s).as_deref(), Some("CORP\\olga · Domain corp.example.com"));
+        assert_eq!(
+            user_line(&s).as_deref(),
+            Some("CORP\\olga · Domain corp.example.com")
+        );
         s.user = None;
         s.joined = Some(Joined::Workgroup("WORKGROUP".into()));
-        assert_eq!(user_line(&s).as_deref(), Some("Nobody signed in · Workgroup WORKGROUP"));
+        assert_eq!(
+            user_line(&s).as_deref(),
+            Some("Nobody signed in · Workgroup WORKGROUP")
+        );
         s.joined = None;
         assert_eq!(user_line(&s), None, "older helpers tell neither");
         let json = serde_json::to_string(&Joined::Domain("corp".into())).unwrap();
         assert_eq!(json, r#"{"kind":"domain","name":"corp"}"#);
         // Stats from older helpers still read.
-        let old: SystemStats = serde_json::from_str(r#"{"cpu":1,"cores":2,"mem_total":3,"mem_used":1,"disks":[]}"#).unwrap();
+        let old: SystemStats =
+            serde_json::from_str(r#"{"cpu":1,"cores":2,"mem_total":3,"mem_used":1,"disks":[]}"#)
+                .unwrap();
         assert_eq!((old.user, old.joined), (None, None));
     }
 
@@ -930,14 +1111,43 @@ mod tests {
              eth0: 1000 10 0 0 0 0 0 0 300 3 0 0 0 0 0 0\n\
              wlan0:200 2 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n\
              docker0: 7777 7 0 0 0 0 0 0 7777 7 0 0 0 0 0 0\n";
-        assert_eq!(parse_net_dev(dev, |n| n == "docker0"), Some((1200, 400)), "no loopback, no virtual bridge; `wlan0:200` has no space");
-        assert_eq!(parse_net_dev(dev, |_| true), None, "only virtual interfaces: nothing to tell");
-        assert_eq!(parse_net_dev("garbage\nno: numbers here\n", |_| false), None);
+        assert_eq!(
+            parse_net_dev(dev, |n| n == "docker0"),
+            Some((1200, 400)),
+            "no loopback, no virtual bridge; `wlan0:200` has no space"
+        );
+        assert_eq!(
+            parse_net_dev(dev, |_| true),
+            None,
+            "only virtual interfaces: nothing to tell"
+        );
+        assert_eq!(
+            parse_net_dev("garbage\nno: numbers here\n", |_| false),
+            None
+        );
 
-        assert_eq!(rate_between(Some((1000, 500)), Some((4000, 1100)), 30.0), Some(NetRate { rx: 100.0, tx: 20.0 }));
-        assert_eq!(rate_between(Some((9000, 900)), Some((100, 1000)), 10.0), Some(NetRate { rx: 0.0, tx: 10.0 }), "a card went away");
-        assert_eq!(rate_between(None, Some((1, 1)), 30.0), None, "first reading");
-        assert_eq!(rate_between(Some((1, 1)), Some((2, 2)), 0.0), None, "no time passed");
+        assert_eq!(
+            rate_between(Some((1000, 500)), Some((4000, 1100)), 30.0),
+            Some(NetRate {
+                rx: 100.0,
+                tx: 20.0
+            })
+        );
+        assert_eq!(
+            rate_between(Some((9000, 900)), Some((100, 1000)), 10.0),
+            Some(NetRate { rx: 0.0, tx: 10.0 }),
+            "a card went away"
+        );
+        assert_eq!(
+            rate_between(None, Some((1, 1)), 30.0),
+            None,
+            "first reading"
+        );
+        assert_eq!(
+            rate_between(Some((1, 1)), Some((2, 2)), 0.0),
+            None,
+            "no time passed"
+        );
 
         assert_eq!(human_rate(0.0), "0 B/s");
         assert_eq!(human_rate(850.4), "850 B/s");

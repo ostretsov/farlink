@@ -76,12 +76,32 @@ fn power_command(action: PowerAction, windows: bool) -> (String, Vec<String>) {
         let exe = std::env::var("SystemRoot")
             .map(|r| format!(r"{r}\System32\shutdown.exe"))
             .unwrap_or_else(|_| "shutdown.exe".into());
-        let what = if action == PowerAction::Restart { "/r" } else { "/s" };
-        let args = [what, "/f", "/t", &WINDOWS_DELAY_SECS.to_string(), "/d", "p:0:0", "/c", "Farlink: asked by the administrator"];
+        let what = if action == PowerAction::Restart {
+            "/r"
+        } else {
+            "/s"
+        };
+        let args = [
+            what,
+            "/f",
+            "/t",
+            &WINDOWS_DELAY_SECS.to_string(),
+            "/d",
+            "p:0:0",
+            "/c",
+            "Farlink: asked by the administrator",
+        ];
         (exe, args.iter().map(|a| a.to_string()).collect())
     } else {
-        let what = if action == PowerAction::Restart { "reboot" } else { "poweroff" };
-        ("systemctl".into(), vec!["--no-ask-password".into(), what.into()])
+        let what = if action == PowerAction::Restart {
+            "reboot"
+        } else {
+            "poweroff"
+        };
+        (
+            "systemctl".into(),
+            vec!["--no-ask-password".into(), what.into()],
+        )
     }
 }
 
@@ -93,7 +113,11 @@ pub fn perform(action: PowerAction, demo: bool) -> Result<(), String> {
         log::info!("demo: would run {program} {}", args.join(" "));
         return Ok(());
     }
-    log::warn!("{} asked by the administrator: {program} {}", action.name(), args.join(" "));
+    log::warn!(
+        "{} asked by the administrator: {program} {}",
+        action.name(),
+        args.join(" ")
+    );
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args).stdin(std::process::Stdio::null());
     #[cfg(windows)]
@@ -101,13 +125,23 @@ pub fn perform(action: PowerAction, demo: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd.output().map_err(|e| format!("{program} did not start: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{program} did not start: {e}"))?;
     if out.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let said = if said.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { said };
-    Err(if said.is_empty() { format!("{program} failed ({})", out.status) } else { said })
+    let said = if said.is_empty() {
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else {
+        said
+    };
+    Err(if said.is_empty() {
+        format!("{program} failed ({})", out.status)
+    } else {
+        said
+    })
 }
 
 #[cfg(windows)]
@@ -151,7 +185,11 @@ mod win {
                 &mut handle,
             )
         };
-        if err == 0 { Ok(()) } else { Err(format!("error {err}")) }
+        if err == 0 {
+            Ok(())
+        } else {
+            Err(format!("error {err}"))
+        }
     }
 }
 
@@ -170,11 +208,16 @@ mod tests {
             deliver(&tx, 10); // a battery broadcast: nothing
             waited
         });
-        let Some(PowerEvent::Suspend(done)) = rx.blocking_recv() else { panic!("no suspend") };
+        let Some(PowerEvent::Suspend(done)) = rx.blocking_recv() else {
+            panic!("no suspend")
+        };
         std::thread::sleep(Duration::from_millis(50));
         done.send(()).unwrap();
         let waited = t.join().unwrap();
-        assert!(waited >= Duration::from_millis(50) && waited < GOODBYE_WAIT, "{waited:?}");
+        assert!(
+            waited >= Duration::from_millis(50) && waited < GOODBYE_WAIT,
+            "{waited:?}"
+        );
         assert!(matches!(rx.blocking_recv(), Some(PowerEvent::Resume)));
         assert!(rx.try_recv().is_err());
     }
@@ -182,7 +225,10 @@ mod tests {
     #[test]
     fn restart_and_shutdown_commands() {
         let (p, a) = power_command(PowerAction::Restart, false);
-        assert_eq!((p.as_str(), a.join(" ").as_str()), ("systemctl", "--no-ask-password reboot"));
+        assert_eq!(
+            (p.as_str(), a.join(" ").as_str()),
+            ("systemctl", "--no-ask-password reboot")
+        );
         let (_, a) = power_command(PowerAction::Shutdown, false);
         assert_eq!(a.last().unwrap(), "poweroff");
         let (p, a) = power_command(PowerAction::Restart, true);

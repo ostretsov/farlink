@@ -8,7 +8,7 @@
 body { margin: 0; background: var(--bg); color: var(--text); font-size: 17.5px; }
 a { color: var(--accent); }
 header.top { min-height: 71px; display: flex; flex-wrap: wrap; align-items: center; gap: 12.5px 17.5px; padding: 15px 27.5px; background: var(--panel); border-bottom: 1px solid var(--line); }
-.logo { display: flex; align-items: center; gap: 12.5px; font-weight: 700; letter-spacing: .4px; font-size: 20px; }
+.logo { color: inherit; text-decoration: none; display: flex; align-items: center; gap: 12.5px; font-weight: 700; letter-spacing: .4px; font-size: 20px; }
 .logo i { width: 27.5px; height: 27.5px; background: url(/assets/icon.svg) center / contain no-repeat; display: inline-block; }
 .spacer { flex: 1; }
 /* Pages of the web admin, in the top bar */
@@ -51,7 +51,7 @@ tr:last-child td { border-bottom: 0; }
 .copybox code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .login { max-width: 450px; margin: 12vh auto; }
 .login input { width: 100%; margin: 10px 0 17.5px; }
-.hidden { display: none !important; }
+.hidden, .offpage { display: none !important; }
 .hero { display: flex; align-items: center; gap: 22.5px; }
 .hero h1 { margin: 0 0 5px; font-size: 32px; letter-spacing: .4px; }
 .hero-icon { width: 80px; height: 80px; flex: none; background: url(/assets/icon.svg) center / contain no-repeat; display: inline-block; }

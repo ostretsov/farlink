@@ -6,8 +6,8 @@ use crate::clipboard::ClipboardSync;
 use crate::codec::{Frame, MonitorEncoder, prepare};
 use crate::config::{HostConfig, save_json};
 use crate::desktop::{Desktop, TestPattern, open_desktop};
-use crate::proto::{AgentMsg, MonitorInfo, PREVIEW_MAX, PreviewShot, SessionMsg};
 use crate::power::PowerEvent;
+use crate::proto::{AgentMsg, MonitorInfo, PREVIEW_MAX, PreviewShot, SessionMsg};
 use crate::quality::{Codec, Quality};
 use crate::update::EXIT_UPDATED;
 use crate::util::{current_target, hostname, os_label, url_encode, ws_url};
@@ -72,8 +72,23 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     // "Someone connected" notices (each viewer once in a while).
     let mut notices = crate::notice::Notices::default();
     loop {
-        let mut agent = Agent { locate: &mut locate, locate_clicks: &mut locate_clicks, power: &mut power, activity: &activity, disks: &disks, notices: &mut notices };
-        match agent_connection(&cfg_path, &mut cfg, &opts, &mut last_update_check, &mut agent).await {
+        let mut agent = Agent {
+            locate: &mut locate,
+            locate_clicks: &mut locate_clicks,
+            power: &mut power,
+            activity: &activity,
+            disks: &disks,
+            notices: &mut notices,
+        };
+        match agent_connection(
+            &cfg_path,
+            &mut cfg,
+            &opts,
+            &mut last_update_check,
+            &mut agent,
+        )
+        .await
+        {
             Ok(Some(code)) => return Ok(code),
             Ok(None) => backoff = Duration::from_secs(2),
             Err(e) => log::warn!("relay connection: {e:#}"),
@@ -435,8 +450,18 @@ pub struct UpdateError {
 
 impl UpdateError {
     fn new(version: Option<String>, error: String, log: String) -> UpdateError {
-        log::warn!("update{} failed: {error}", version.as_deref().map(|v| format!(" to {v}")).unwrap_or_default());
-        UpdateError { version, error, log }
+        log::warn!(
+            "update{} failed: {error}",
+            version
+                .as_deref()
+                .map(|v| format!(" to {v}"))
+                .unwrap_or_default()
+        );
+        UpdateError {
+            version,
+            error,
+            log,
+        }
     }
 
     /// [`AgentMsg::UpdateFailed`]; `asked` = the version the relay asked for.
@@ -674,7 +699,11 @@ pub async fn run_session(
     let mut last: Vec<_> = std::iter::from_fn(|| audit_rx.try_recv().ok()).collect();
     last.extend(tap.take_input());
     for action in last {
-        if sink.send(crate::direct::json(&SessionMsg::Audit { action })).await.is_err() {
+        if sink
+            .send(crate::direct::json(&SessionMsg::Audit { action }))
+            .await
+            .is_err()
+        {
             break;
         }
     }
@@ -721,21 +750,34 @@ impl AuditTap {
         use crate::audit::Action;
         match m {
             SessionMsg::FsUpload { req, size, .. } => {
-                self.files.lock().unwrap().insert(*req, FileAsked::Upload { size: *size });
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(*req, FileAsked::Upload { size: *size });
             }
             SessionMsg::FsDownload { req, path } => {
-                self.files.lock().unwrap().insert(*req, FileAsked::Download { path: path.clone() });
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(*req, FileAsked::Download { path: path.clone() });
             }
             SessionMsg::FsMkdir { req, .. } => {
                 self.files.lock().unwrap().insert(*req, FileAsked::Mkdir);
             }
-            SessionMsg::ShellRun { req, command, powershell } if shell.allowed() && !command.trim().is_empty() => {
+            SessionMsg::ShellRun {
+                req,
+                command,
+                powershell,
+            } if shell.allowed() && !command.trim().is_empty() => {
                 let kind = match crate::shell::Shell::here(*powershell) {
                     crate::shell::Shell::Sh => "sh",
                     crate::shell::Shell::Cmd => "cmd",
                     crate::shell::Shell::PowerShell => "powershell",
                 };
-                self.commands.lock().unwrap().insert(*req, std::time::Instant::now());
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .insert(*req, std::time::Instant::now());
                 self.report(Action::Command {
                     req: *req,
                     command: command.clone(),
@@ -743,7 +785,9 @@ impl AuditTap {
                     cwd: shell.cwd(),
                 });
             }
-            SessionMsg::Clipboard { text } => self.report(Action::ClipboardIn { chars: text.chars().count() }),
+            SessionMsg::Clipboard { text } => self.report(Action::ClipboardIn {
+                chars: text.chars().count(),
+            }),
             SessionMsg::Input { event } => {
                 if matches!(event, crate::proto::InputEvent::CtrlAltDel) {
                     self.report(Action::CtrlAltDel);
@@ -759,28 +803,55 @@ impl AuditTap {
         use crate::audit::Action;
         let Message::Text(t) = m else { return };
         let t = t.as_str();
-        let wanted = [r#"{"t":"fs_done""#, r#"{"t":"fs_begin""#, r#"{"t":"shell_done""#, r#"{"t":"clipboard""#];
+        let wanted = [
+            r#"{"t":"fs_done""#,
+            r#"{"t":"fs_begin""#,
+            r#"{"t":"shell_done""#,
+            r#"{"t":"clipboard""#,
+        ];
         if !wanted.iter().any(|w| t.starts_with(w)) {
             return;
         }
         match serde_json::from_str::<SessionMsg>(t) {
-            Ok(SessionMsg::FsDone { req, path, error }) => match self.files.lock().unwrap().remove(&req) {
-                Some(FileAsked::Upload { size }) => self.report(Action::Upload { path, size, error }),
-                Some(FileAsked::Download { path }) => self.report(Action::Download { path, size: None, error }),
-                Some(FileAsked::Mkdir) => self.report(Action::Mkdir { path, error }),
-                None => {}
-            },
+            Ok(SessionMsg::FsDone { req, path, error }) => {
+                match self.files.lock().unwrap().remove(&req) {
+                    Some(FileAsked::Upload { size }) => {
+                        self.report(Action::Upload { path, size, error })
+                    }
+                    Some(FileAsked::Download { path }) => self.report(Action::Download {
+                        path,
+                        size: None,
+                        error,
+                    }),
+                    Some(FileAsked::Mkdir) => self.report(Action::Mkdir { path, error }),
+                    None => {}
+                }
+            }
             Ok(SessionMsg::FsBegin { req, size, .. }) => {
-                if let Some(FileAsked::Download { path }) = self.files.lock().unwrap().remove(&req) {
-                    self.report(Action::Download { path, size: Some(size), error: None });
+                if let Some(FileAsked::Download { path }) = self.files.lock().unwrap().remove(&req)
+                {
+                    self.report(Action::Download {
+                        path,
+                        size: Some(size),
+                        error: None,
+                    });
                 }
             }
-            Ok(SessionMsg::ShellDone { req, code, error, .. }) => {
+            Ok(SessionMsg::ShellDone {
+                req, code, error, ..
+            }) => {
                 if let Some(t0) = self.commands.lock().unwrap().remove(&req) {
-                    self.report(Action::CommandDone { req, code, error, secs: t0.elapsed().as_secs() });
+                    self.report(Action::CommandDone {
+                        req,
+                        code,
+                        error,
+                        secs: t0.elapsed().as_secs(),
+                    });
                 }
             }
-            Ok(SessionMsg::Clipboard { text }) => self.report(Action::ClipboardOut { chars: text.chars().count() }),
+            Ok(SessionMsg::Clipboard { text }) => self.report(Action::ClipboardOut {
+                chars: text.chars().count(),
+            }),
             _ => {}
         }
     }
@@ -2121,7 +2192,10 @@ pub mod service {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             ) == 0
             {
-                log::warn!("helper job: SetInformationJobObject failed ({})", GetLastError());
+                log::warn!(
+                    "helper job: SetInformationJobObject failed ({})",
+                    GetLastError()
+                );
                 CloseHandle(job);
                 return null_mut();
             }
@@ -2243,8 +2317,16 @@ mod tests {
     fn without_a_screen_the_session_still_goes_live_for_the_shell_and_files() {
         let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(8);
-        let no_desktop = || -> Result<Box<dyn Desktop>> { anyhow::bail!("no desktop is running on this computer") };
-        run_screen(&no_desktop, false, cmd_rx, out_tx, Arc::new(AtomicBool::new(false)));
+        let no_desktop = || -> Result<Box<dyn Desktop>> {
+            anyhow::bail!("no desktop is running on this computer")
+        };
+        run_screen(
+            &no_desktop,
+            false,
+            cmd_rx,
+            out_tx,
+            Arc::new(AtomicBool::new(false)),
+        );
         let mut got = Vec::new();
         while let Ok(Message::Text(t)) = out_rx.try_recv() {
             got.push(serde_json::from_str::<SessionMsg>(&t).unwrap());

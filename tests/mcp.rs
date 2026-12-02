@@ -595,9 +595,15 @@ async fn a_person_gets_their_own_computers_and_no_shell() {
         assert!(!names.contains(&"audit_log".to_string()), "{names:?}");
         let (t, err, _) = call(&mut anna, "audit_log", json!({}));
         assert!(err && t.contains("administrator"), "{t}");
-        let mut api = farlink::net::Api { server: base.clone(), token: String::new() };
+        let mut api = farlink::net::Api {
+            server: base.clone(),
+            token: String::new(),
+        };
         api.token = farlink::net::Api::login(&base, "anna", "anna-pass-1").unwrap();
-        assert!(api.audit(&Default::default(), 10).is_err(), "people can't read the audit log");
+        assert!(
+            api.audit(&Default::default(), 10).is_err(),
+            "people can't read the audit log"
+        );
         assert!(api.audit_files().is_err());
 
         let bad = Login {

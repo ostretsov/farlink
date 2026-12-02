@@ -81,7 +81,12 @@ impl Step {
                     if *ignore_failure { "  (may fail)" } else { "" }
                 )
             }
-            Step::SetIni { path, section, key, value } => {
+            Step::SetIni {
+                path,
+                section,
+                key,
+                value,
+            } => {
                 format!("set {key}={value} in [{section}] of {}", path.display())
             }
             Step::Note(n) => format!("note: {n}"),
@@ -365,7 +370,12 @@ pub fn linux_host_config(
 /// system service that follows the active graphical session, sign-in screen
 /// included (`linux_service`); a helper installed before as the desktop
 /// user's service is stopped and removed, keeping the computer's identity.
-pub fn host_linux_plan(server: &str, token: &str, install_id: Option<&str>, here: &LinuxHost) -> Vec<Step> {
+pub fn host_linux_plan(
+    server: &str,
+    token: &str,
+    install_id: Option<&str>,
+    here: &LinuxHost,
+) -> Vec<Step> {
     let exe = PathBuf::from(LINUX_HOST_DIR).join("farlink-host");
     let cfg = linux_host_config(server, token, install_id, &here.previous);
     let keeps = cfg.is_enrolled();
@@ -386,17 +396,32 @@ pub fn host_linux_plan(server: &str, token: &str, install_id: Option<&str>, here
         Step::try_run("rm", &["-rf", "/etc/farlink"]),
     ];
     // The helper as the desktop user's service (before the system service).
-    steps.push(Step::try_run("systemctl", &["--global", "disable", "farlink-host.service"]));
+    steps.push(Step::try_run(
+        "systemctl",
+        &["--global", "disable", "farlink-host.service"],
+    ));
     if let Some(u) = &here.old_user {
         let runtime = format!("XDG_RUNTIME_DIR=/run/user/{}", u.uid);
         let bus = format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{}/bus", u.uid);
         let user_ctl = |what: &[&str]| {
-            let mut a = vec!["-u", &u.name, "--", "env", &runtime, &bus, "systemctl", "--user"];
+            let mut a = vec![
+                "-u",
+                &u.name,
+                "--",
+                "env",
+                &runtime,
+                &bus,
+                "systemctl",
+                "--user",
+            ];
             a.extend_from_slice(what);
             Step::try_run("runuser", &a)
         };
         steps.push(user_ctl(&["stop", "farlink-host.service"]));
-        steps.push(Step::try_run("pkill", &["-u", &u.name, "-x", "farlink-host"]));
+        steps.push(Step::try_run(
+            "pkill",
+            &["-u", &u.name, "-x", "farlink-host"],
+        ));
         steps.push(Step::try_run("rm", &["-f", LINUX_USER_UNIT]));
         steps.push(user_ctl(&["daemon-reload"]));
         let old_cfg = format!("{}/.config/farlink/host.json", u.home.display());
@@ -443,10 +468,16 @@ pub fn host_linux_uninstall_plan() -> Vec<Step> {
         Step::try_run("systemctl", &["disable", "--now", "farlink-host.service"]),
         Step::try_run("rm", &["-f", LINUX_SYSTEM_UNIT]),
         Step::try_run("systemctl", &["daemon-reload"]),
-        Step::try_run("systemctl", &["--global", "disable", "farlink-host.service"]),
+        Step::try_run(
+            "systemctl",
+            &["--global", "disable", "farlink-host.service"],
+        ),
         Step::try_run("rm", &["-f", LINUX_USER_UNIT]),
         Step::try_run("pkill", &["-x", "farlink-host"]),
-        Step::try_run("rm", &["-rf", LINUX_HOST_DIR, LINUX_HOST_DATA, "/etc/farlink"]),
+        Step::try_run(
+            "rm",
+            &["-rf", LINUX_HOST_DIR, LINUX_HOST_DATA, "/etc/farlink"],
+        ),
         Step::Note(format!(
             "Removed. {GDM_CONF} keeps WaylandEnable=false if the installer set it (remove that line for Wayland)."
         )),
@@ -765,18 +796,29 @@ fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Res
                 match status {
                     Ok(s) if s.success() => {}
                     Ok(s) if *ignore_failure => say(&format!("    (failed: {s}, not needed)")),
-                    Err(e) if *ignore_failure => say(&format!("    (could not start: {e}, not needed)")),
+                    Err(e) if *ignore_failure => {
+                        say(&format!("    (could not start: {e}, not needed)"))
+                    }
                     Ok(s) => bail!("`{}` failed ({s})", step.describe()),
                     Err(e) => bail!("`{}` could not start: {e}", step.describe()),
                 }
             }
-            Step::SetIni { path, section, key, value } => {
+            Step::SetIni {
+                path,
+                section,
+                key,
+                value,
+            } => {
                 if let Ok(current) = std::fs::read_to_string(path) {
                     if let Some(updated) = with_ini_value(&current, section, key, value) {
-                        std::fs::write(path, updated).with_context(|| format!("writing {}", path.display()))?;
+                        std::fs::write(path, updated)
+                            .with_context(|| format!("writing {}", path.display()))?;
                     }
                 } else {
-                    say(&format!("    ({} is not there, not needed)", path.display()));
+                    say(&format!(
+                        "    ({} is not there, not needed)",
+                        path.display()
+                    ));
                 }
             }
             Step::Note(n) => say(&format!("    {n}")),
@@ -824,7 +866,9 @@ pub fn send_install_log(
             .build(),
     );
     agent
-        .post(&install_log_url(server, token, install_id, "helper", outcome))
+        .post(&install_log_url(
+            server, token, install_id, "helper", outcome,
+        ))
         .header("Content-Type", "text/plain; charset=utf-8")
         .send(text.as_bytes())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1055,14 +1099,20 @@ mod tests {
     }
 
     fn old_user() -> OldLinuxUser {
-        OldLinuxUser { name: "ana".into(), uid: 1000, home: "/home/ana".into() }
+        OldLinuxUser {
+            name: "ana".into(),
+            uid: 1000,
+            home: "/home/ana".into(),
+        }
     }
 
     fn written_host_config(steps: &[Step]) -> crate::config::HostConfig {
         let json = steps
             .iter()
             .find_map(|s| match s {
-                Step::WriteFile { path, contents, .. } if path.ends_with("host.json") => Some(contents.clone()),
+                Step::WriteFile { path, contents, .. } if path.ends_with("host.json") => {
+                    Some(contents.clone())
+                }
                 _ => None,
             })
             .unwrap();
@@ -1071,24 +1121,41 @@ mod tests {
 
     #[test]
     fn linux_plan_installs_a_root_system_service() {
-        let here = LinuxHost { gdm: true, ..Default::default() };
+        let here = LinuxHost {
+            gdm: true,
+            ..Default::default()
+        };
         let steps = host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), &here);
         let cmds = runs(&steps);
-        assert!(cmds.contains(&"chown -R root:root /opt/farlink".to_string()), "nobody else may change the program");
+        assert!(
+            cmds.contains(&"chown -R root:root /opt/farlink".to_string()),
+            "nobody else may change the program"
+        );
         assert!(cmds.contains(&"systemctl enable farlink-host.service".to_string()));
         assert!(cmds.contains(&"systemctl restart farlink-host.service".to_string()));
-        assert!(steps.iter().any(|s| matches!(s, Step::WriteFile { path, mode: Some(0o600), .. }
-            if path == Path::new("/var/lib/farlink/host.json"))));
-        assert!(steps.iter().any(|s| matches!(s, Step::SetIni { path, key, value, .. }
-            if path == Path::new(GDM_CONF) && key == "WaylandEnable" && value == "false")));
+        assert!(steps.iter().any(
+            |s| matches!(s, Step::WriteFile { path, mode: Some(0o600), .. }
+            if path == Path::new("/var/lib/farlink/host.json"))
+        ));
+        assert!(
+            steps
+                .iter()
+                .any(|s| matches!(s, Step::SetIni { path, key, value, .. }
+            if path == Path::new(GDM_CONF) && key == "WaylandEnable" && value == "false"))
+        );
         let unit = linux_system_unit();
         assert!(unit.contains("ExecStart=/opt/farlink/farlink-host service"));
         assert!(unit.contains("Environment=FARLINK_HOST_CONFIG=/var/lib/farlink/host.json"));
         assert!(unit.contains("Restart=always"));
-        assert!(unit.contains("WantedBy=multi-user.target"), "runs without anyone signed in");
+        assert!(
+            unit.contains("WantedBy=multi-user.target"),
+            "runs without anyone signed in"
+        );
         // The unit is written before it is enabled and started.
         let pos = |f: &dyn Fn(&Step) -> bool| steps.iter().position(f).unwrap();
-        let unit_at = pos(&|s| matches!(s, Step::WriteFile { path, .. } if path == Path::new(LINUX_SYSTEM_UNIT)));
+        let unit_at = pos(
+            &|s| matches!(s, Step::WriteFile { path, .. } if path == Path::new(LINUX_SYSTEM_UNIT)),
+        );
         let start_at = pos(&|s| s.describe().contains("restart farlink-host.service"));
         assert!(unit_at < start_at);
         // No GDM: nothing to switch.
@@ -1105,13 +1172,29 @@ mod tests {
             secret: Some("s-1".into()),
             install_id: None,
         };
-        let here = LinuxHost { previous: vec![enrolled.clone()], old_user: Some(old_user()), gdm: false };
+        let here = LinuxHost {
+            previous: vec![enrolled.clone()],
+            old_user: Some(old_user()),
+            gdm: false,
+        };
         let steps = host_linux_plan("https://rd.example.com", "tok", Some("inst-2"), &here);
         let cmds = runs(&steps);
-        let stop = cmds.iter().position(|c| c.contains("/run/user/1000") && c.ends_with("stop farlink-host.service")).unwrap();
-        let kill = cmds.iter().position(|c| c == "pkill -u ana -x farlink-host").unwrap();
-        let start = cmds.iter().position(|c| c == "systemctl restart farlink-host.service").unwrap();
-        assert!(stop < kill && kill < start, "the old helper is gone before the new one starts");
+        let stop = cmds
+            .iter()
+            .position(|c| c.contains("/run/user/1000") && c.ends_with("stop farlink-host.service"))
+            .unwrap();
+        let kill = cmds
+            .iter()
+            .position(|c| c == "pkill -u ana -x farlink-host")
+            .unwrap();
+        let start = cmds
+            .iter()
+            .position(|c| c == "systemctl restart farlink-host.service")
+            .unwrap();
+        assert!(
+            stop < kill && kill < start,
+            "the old helper is gone before the new one starts"
+        );
         assert!(cmds.contains(&"systemctl --global disable farlink-host.service".to_string()));
         assert!(cmds.contains(&format!("rm -f {LINUX_USER_UNIT}")));
         assert!(cmds.contains(&"rm -f /home/ana/.config/farlink/host.json".to_string()));
@@ -1119,11 +1202,19 @@ mod tests {
         assert_eq!(cfg.machine_id.as_deref(), Some("m-1"));
         assert_eq!(cfg.secret.as_deref(), Some("s-1"));
         // Another server: a new computer there.
-        let cfg = linux_host_config("https://other.example.com", "tok", None, &[enrolled.clone()]);
+        let cfg = linux_host_config(
+            "https://other.example.com",
+            "tok",
+            None,
+            &[enrolled.clone()],
+        );
         assert!(!cfg.is_enrolled());
         assert_eq!(cfg.enroll_token.as_deref(), Some("tok"));
         // Not enrolled yet: nothing to keep.
-        let fresh = crate::config::HostConfig { machine_id: None, ..enrolled };
+        let fresh = crate::config::HostConfig {
+            machine_id: None,
+            ..enrolled
+        };
         assert!(!linux_host_config("https://rd.example.com", "tok", None, &[fresh]).is_enrolled());
     }
 
@@ -1132,7 +1223,10 @@ mod tests {
         let cmds = runs(&host_linux_uninstall_plan());
         assert!(cmds.contains(&"systemctl disable --now farlink-host.service".to_string()));
         assert!(cmds.contains(&"systemctl --global disable farlink-host.service".to_string()));
-        assert!(cmds.iter().any(|c| c.starts_with("rm -rf /opt/farlink /var/lib/farlink")));
+        assert!(
+            cmds.iter()
+                .any(|c| c.starts_with("rm -rf /opt/farlink /var/lib/farlink"))
+        );
     }
 
     #[test]
@@ -1141,19 +1235,50 @@ mod tests {
         let out = with_ini_value(gdm, "daemon", "WaylandEnable", "false").unwrap();
         assert!(out.contains("[daemon]\n# Uncomment the line below to force the login screen to use Xorg\nWaylandEnable=false\n"));
         assert!(out.contains("AutomaticLogin = velox"));
-        assert_eq!(with_ini_value(&out, "daemon", "WaylandEnable", "false"), None, "already set");
+        assert_eq!(
+            with_ini_value(&out, "daemon", "WaylandEnable", "false"),
+            None,
+            "already set"
+        );
         // Another value of it, a later duplicate, a missing key, a missing section.
-        let out = with_ini_value("[daemon]\nWaylandEnable=true\n", "daemon", "WaylandEnable", "false").unwrap();
+        let out = with_ini_value(
+            "[daemon]\nWaylandEnable=true\n",
+            "daemon",
+            "WaylandEnable",
+            "false",
+        )
+        .unwrap();
         assert_eq!(out, "[daemon]\nWaylandEnable=false\n");
-        let out = with_ini_value("[daemon]\n#WaylandEnable=false\nWaylandEnable=true\n[x]\n", "daemon", "WaylandEnable", "false").unwrap();
+        let out = with_ini_value(
+            "[daemon]\n#WaylandEnable=false\nWaylandEnable=true\n[x]\n",
+            "daemon",
+            "WaylandEnable",
+            "false",
+        )
+        .unwrap();
         assert_eq!(out, "[daemon]\nWaylandEnable=false\n[x]\n");
-        let out = with_ini_value("[daemon]\nA=1\n[security]\n", "daemon", "WaylandEnable", "false").unwrap();
+        let out = with_ini_value(
+            "[daemon]\nA=1\n[security]\n",
+            "daemon",
+            "WaylandEnable",
+            "false",
+        )
+        .unwrap();
         assert_eq!(out, "[daemon]\nA=1\nWaylandEnable=false\n[security]\n");
         let out = with_ini_value("[security]\n", "daemon", "WaylandEnable", "false").unwrap();
         assert_eq!(out, "[security]\n\n[daemon]\nWaylandEnable=false\n");
         // Another section's key of the same name is left alone.
-        let out = with_ini_value("[debug]\nWaylandEnable=true\n[daemon]\n", "daemon", "WaylandEnable", "false").unwrap();
-        assert_eq!(out, "[debug]\nWaylandEnable=true\n[daemon]\nWaylandEnable=false\n");
+        let out = with_ini_value(
+            "[debug]\nWaylandEnable=true\n[daemon]\n",
+            "daemon",
+            "WaylandEnable",
+            "false",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "[debug]\nWaylandEnable=true\n[daemon]\nWaylandEnable=false\n"
+        );
     }
 
     #[test]
@@ -1168,7 +1293,10 @@ mod tests {
             value: "false".into(),
         };
         execute(&[step(&conf), step(&dir.join("missing.conf"))], false).unwrap();
-        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "[daemon]\nWaylandEnable=false\n");
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            "[daemon]\nWaylandEnable=false\n"
+        );
         assert!(!dir.join("missing.conf").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1324,7 +1452,10 @@ mod tests {
         ];
         let mut log = String::new();
         assert!(execute_logged(&steps, false, &mut log).is_err());
-        assert!(log.contains("[1/6] create folder") || log.contains("[1/6]"), "{log}");
+        assert!(
+            log.contains("[1/6] create folder") || log.contains("[1/6]"),
+            "{log}"
+        );
         assert!(log.contains("    out-line\n"), "{log}");
         assert!(log.contains("    err-line\n"), "{log}");
         assert!(log.contains("not needed"), "ignored failure noted: {log}");
@@ -1342,13 +1473,25 @@ mod tests {
 
     #[test]
     fn log_header_hides_the_token() {
-        let args: Vec<String> = ["install", "--server", "https://x.y", "--token", "SECRET1", "--user", "ana", "--token=SECRET2"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let args: Vec<String> = [
+            "install",
+            "--server",
+            "https://x.y",
+            "--token",
+            "SECRET1",
+            "--user",
+            "ana",
+            "--token=SECRET2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let h = install_log_header(&args, true);
         assert!(!h.contains("SECRET"), "{h}");
-        assert!(h.contains("--token <install-token> --user ana --token=<install-token>"), "{h}");
+        assert!(
+            h.contains("--token <install-token> --user ana --token=<install-token>"),
+            "{h}"
+        );
         assert!(h.contains("Dry run"));
         assert!(h.contains(crate::VERSION));
     }
@@ -1356,13 +1499,23 @@ mod tests {
     #[test]
     fn log_url_is_encoded() {
         let u = install_log_url("https://x.y/", "t o", "id-1234", "helper", "ok");
-        assert!(u.starts_with("https://x.y/install/t%20o/log?id=id-1234&source=helper&outcome=ok&host="), "{u}");
+        assert!(
+            u.starts_with(
+                "https://x.y/install/t%20o/log?id=id-1234&source=helper&outcome=ok&host="
+            ),
+            "{u}"
+        );
     }
 
     #[test]
     fn host_config_written_by_the_installer_carries_the_install_id() {
         for steps in [
-            host_linux_plan("https://rd.example.com", "tok", Some("inst-1234"), &LinuxHost::default()),
+            host_linux_plan(
+                "https://rd.example.com",
+                "tok",
+                Some("inst-1234"),
+                &LinuxHost::default(),
+            ),
             host_windows_plan(
                 "https://rd.example.com",
                 "tok",
@@ -1374,7 +1527,9 @@ mod tests {
             let json = steps
                 .iter()
                 .find_map(|s| match s {
-                    Step::WriteFile { path, contents, .. } if path.ends_with("host.json") => Some(contents.clone()),
+                    Step::WriteFile { path, contents, .. } if path.ends_with("host.json") => {
+                        Some(contents.clone())
+                    }
                     _ => None,
                 })
                 .unwrap();
@@ -1392,7 +1547,10 @@ mod tests {
         assert_eq!(uid_of("ana", passwd), Some(1000));
         assert_eq!(uid_of("root", passwd), Some(0));
         assert_eq!(uid_of("bob", passwd), None);
-        assert_eq!(passwd_entry("ana", passwd), Some((1000, PathBuf::from("/home/ana"))));
+        assert_eq!(
+            passwd_entry("ana", passwd),
+            Some((1000, PathBuf::from("/home/ana")))
+        );
         assert_eq!(passwd_entry("bob", passwd), None);
     }
 }

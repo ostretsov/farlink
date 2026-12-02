@@ -59,9 +59,11 @@ pub fn start_folder() -> PathBuf {
     let session_home = std::env::var_os("FARLINK_SESSION_HOME").map(PathBuf::from);
     let home = session_home.or_else(dirs::home_dir).filter(|h| h.is_dir());
     if cfg!(windows) {
-        let system = home
-            .as_ref()
-            .is_none_or(|h| h.to_string_lossy().to_ascii_lowercase().contains("systemprofile"));
+        let system = home.as_ref().is_none_or(|h| {
+            h.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("systemprofile")
+        });
         if system {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
             return PathBuf::from(format!("{drive}\\"));
@@ -163,7 +165,11 @@ fn command(script: &str, shell: Shell, cwd: &Path, prev: Option<&Path>) -> std::
     let mut c = {
         use std::os::unix::process::CommandExt;
         let _ = shell; // always the POSIX shell here
-        let sh = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
+        let sh = if Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
         let mut c = std::process::Command::new(sh);
         c.arg("-c").arg(script);
         // Its own process group: "Stop" ends everything it started.
@@ -176,7 +182,14 @@ fn command(script: &str, shell: Shell, cwd: &Path, prev: Option<&Path>) -> std::
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = if shell == Shell::PowerShell {
             let mut c = std::process::Command::new("powershell.exe");
-            c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]);
+            c.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+            ]);
             c.arg(powershell_encoded(script));
             c
         } else {
@@ -322,7 +335,11 @@ impl ShellService {
     /// Handle a shell request (see [`SessionMsg::is_shell_request`]).
     pub async fn handle(&mut self, m: SessionMsg, out: &mpsc::Sender<Message>) {
         match m {
-            SessionMsg::ShellRun { req, command, powershell } => {
+            SessionMsg::ShellRun {
+                req,
+                command,
+                powershell,
+            } => {
                 if let Some(reply) = self.run(req, &command, Shell::here(powershell), out) {
                     let _ = out.send(json(&reply)).await;
                 }
@@ -345,14 +362,24 @@ impl ShellService {
     /// Stop the running command (only if it is `req`, when given).
     pub fn stop(&self, req: Option<u32>) {
         let st = self.state.lock().unwrap();
-        if let Some(r) = st.running.as_ref().filter(|r| req.is_none_or(|q| q == r.req)) {
+        if let Some(r) = st
+            .running
+            .as_ref()
+            .filter(|r| req.is_none_or(|q| q == r.req))
+        {
             kill_tree(r.pid);
         }
     }
 
     /// Start a command; the answer when it can't start (or is only a question
     /// for the folder).
-    fn run(&mut self, req: u32, line: &str, shell: Shell, out: &mpsc::Sender<Message>) -> Option<SessionMsg> {
+    fn run(
+        &mut self,
+        req: u32,
+        line: &str,
+        shell: Shell,
+        out: &mpsc::Sender<Message>,
+    ) -> Option<SessionMsg> {
         let mut st = self.state.lock().unwrap();
         let cwd = st.cwd.display().to_string();
         let done = |error: Option<&str>| SessionMsg::ShellDone {
@@ -375,17 +402,23 @@ impl ShellService {
             st.cwd = start_folder();
         }
         let cd = is_cd(line, shell);
-        let mut child = match command(&script(line, cd, shell), shell, &st.cwd, st.prev.as_deref()).spawn() {
-            Ok(c) => c,
-            Err(e) => return Some(done(Some(&format!("cannot start the shell: {e}")))),
-        };
+        let mut child =
+            match command(&script(line, cd, shell), shell, &st.cwd, st.prev.as_deref()).spawn() {
+                Ok(c) => c,
+                Err(e) => return Some(done(Some(&format!("cannot start the shell: {e}")))),
+            };
         log::debug!("shell: command {req} started");
-        let (stdout, stderr, stdin) = (child.stdout.take(), child.stderr.take(), child.stdin.take());
+        let (stdout, stderr, stdin) =
+            (child.stdout.take(), child.stderr.take(), child.stdin.take());
         let (in_tx, in_rx) = std::sync::mpsc::channel::<String>();
         if let Some(mut stdin) = stdin {
             std::thread::spawn(move || {
                 for text in in_rx {
-                    if stdin.write_all(text.as_bytes()).and_then(|_| stdin.flush()).is_err() {
+                    if stdin
+                        .write_all(text.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -404,7 +437,11 @@ impl ShellService {
             (stderr.map(|p| Box::new(p) as Box<dyn Read + Send>), true),
         ] {
             let Some(pipe) = pipe else { continue };
-            let (out, keep, ended) = (out.clone(), if err { None } else { kept.clone() }, ended_tx.clone());
+            let (out, keep, ended) = (
+                out.clone(),
+                if err { None } else { kept.clone() },
+                ended_tx.clone(),
+            );
             std::thread::spawn(move || {
                 pump(pipe, req, err, out, keep);
                 let _ = ended.send(());
@@ -433,7 +470,11 @@ impl ShellService {
                 && let Some(kept) = kept
             {
                 let printed = kept.lock().unwrap().clone();
-                let to = printed.lines().map(str::trim).rfind(|l| !l.is_empty()).map(PathBuf::from);
+                let to = printed
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|l| !l.is_empty())
+                    .map(PathBuf::from);
                 if let Some(to) = to.filter(|p| p.is_dir()) {
                     let from = std::mem::replace(&mut st.cwd, to);
                     st.prev = Some(from);
@@ -442,7 +483,12 @@ impl ShellService {
             let cwd = st.cwd.display().to_string();
             drop(st);
             log::debug!("shell: command {req} ended");
-            let _ = out.blocking_send(json(&SessionMsg::ShellDone { req, code, cwd, error }));
+            let _ = out.blocking_send(json(&SessionMsg::ShellDone {
+                req,
+                code,
+                cwd,
+                error,
+            }));
         });
         None
     }
@@ -475,7 +521,10 @@ mod tests {
         assert!(is_cd("chdir ..", Shell::Cmd));
         assert!(is_cd("cd..", Shell::Cmd));
         assert!(is_cd("D:", Shell::Cmd));
-        assert!(!is_cd("cd", Shell::Cmd), "Windows' bare cd only prints the folder");
+        assert!(
+            !is_cd("cd", Shell::Cmd),
+            "Windows' bare cd only prints the folder"
+        );
         assert!(!is_cd("cd x & dir", Shell::Cmd));
         assert!(!is_cd("cdx", Shell::Cmd));
 
@@ -498,7 +547,10 @@ mod tests {
         assert!(run.contains("exit $LASTEXITCODE"));
         let cd = script("cd C:\\Temp", true, Shell::PowerShell);
         assert!(cd.contains("\ncd C:\\Temp\nif ($?) { (Get-Location).ProviderPath }"));
-        assert_eq!(script("cd /tmp", true, Shell::Sh), "cd /tmp >/dev/null && pwd");
+        assert_eq!(
+            script("cd /tmp", true, Shell::Sh),
+            "cd /tmp >/dev/null && pwd"
+        );
         assert_eq!(script("cd /d D:\\x", true, Shell::Cmd), "cd /d D:\\x && cd");
         assert_eq!(script("dir", false, Shell::Cmd), "dir");
     }
@@ -506,10 +558,16 @@ mod tests {
     #[test]
     fn powershell_commands_go_encoded_as_utf16() {
         // What `[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('dir "a b"'))` gives.
-        assert_eq!(powershell_encoded("dir \"a b\""), "ZABpAHIAIAAiAGEAIABiACIA");
+        assert_eq!(
+            powershell_encoded("dir \"a b\""),
+            "ZABpAHIAIAAiAGEAIABiACIA"
+        );
         let text = "Write-Output 'Привет'";
         let bytes = crate::util::base64_decode(&powershell_encoded(text)).unwrap();
-        let units: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         assert_eq!(String::from_utf16(&units).unwrap(), text);
     }
 
@@ -526,15 +584,32 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn run_to_end(sh: &mut ShellService, req: u32, line: &str) -> (String, String, SessionMsg) {
+    async fn run_to_end(
+        sh: &mut ShellService,
+        req: u32,
+        line: &str,
+    ) -> (String, String, SessionMsg) {
         let (tx, mut rx) = mpsc::channel(32);
-        sh.handle(SessionMsg::ShellRun { req, command: line.into(), powershell: false }, &tx).await;
+        sh.handle(
+            SessionMsg::ShellRun {
+                req,
+                command: line.into(),
+                powershell: false,
+            },
+            &tx,
+        )
+        .await;
         let (mut out, mut err) = (String::new(), String::new());
         loop {
-            let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("answer").unwrap();
+            let m = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("answer")
+                .unwrap();
             let Message::Text(t) = m else { continue };
             match serde_json::from_str::<SessionMsg>(&t).unwrap() {
-                SessionMsg::ShellOutput { text, err: true, .. } => err.push_str(&text),
+                SessionMsg::ShellOutput {
+                    text, err: true, ..
+                } => err.push_str(&text),
                 SessionMsg::ShellOutput { text, .. } => out.push_str(&text),
                 done => return (out, err, done),
             }
@@ -551,35 +626,74 @@ mod tests {
 
         let (out, _, done) = run_to_end(&mut sh, 1, "echo hello; echo oops >&2; exit 3").await;
         assert_eq!(out, "hello\n");
-        let SessionMsg::ShellDone { code, cwd, .. } = done else { panic!("{done:?}") };
+        let SessionMsg::ShellDone { code, cwd, .. } = done else {
+            panic!("{done:?}")
+        };
         assert_eq!(code, Some(3));
         assert_eq!(cwd, dir.display().to_string());
 
         let (out, _, done) = run_to_end(&mut sh, 2, "cd 'sub dir'").await;
         assert_eq!(out, "", "the folder change prints nothing");
-        let SessionMsg::ShellDone { code: Some(0), cwd, .. } = done else { panic!("{done:?}") };
+        let SessionMsg::ShellDone {
+            code: Some(0), cwd, ..
+        } = done
+        else {
+            panic!("{done:?}")
+        };
         assert_eq!(cwd, dir.join("sub dir").display().to_string());
         let (out, _, _) = run_to_end(&mut sh, 3, "pwd").await;
         assert_eq!(out.trim(), dir.join("sub dir").display().to_string());
 
         let (_, _, done) = run_to_end(&mut sh, 4, "cd -").await;
-        let SessionMsg::ShellDone { cwd, .. } = done else { panic!() };
+        let SessionMsg::ShellDone { cwd, .. } = done else {
+            panic!()
+        };
         assert_eq!(cwd, dir.display().to_string(), "cd - goes back");
 
         let (_, err, done) = run_to_end(&mut sh, 5, "cd /no/such/folder").await;
         assert!(!err.is_empty());
-        let SessionMsg::ShellDone { code, cwd, .. } = done else { panic!() };
+        let SessionMsg::ShellDone { code, cwd, .. } = done else {
+            panic!()
+        };
         assert_ne!(code, Some(0));
         assert_eq!(cwd, dir.display().to_string(), "a failed cd stays put");
 
         // Standard input reaches the command; empty input ends it.
         let (tx, mut rx) = mpsc::channel(32);
-        sh.handle(SessionMsg::ShellRun { req: 6, command: "read a; echo got $a; cat".into(), powershell: false }, &tx).await;
-        sh.handle(SessionMsg::ShellInput { req: 6, text: "x\n".into() }, &tx).await;
-        sh.handle(SessionMsg::ShellInput { req: 6, text: String::new() }, &tx).await;
+        sh.handle(
+            SessionMsg::ShellRun {
+                req: 6,
+                command: "read a; echo got $a; cat".into(),
+                powershell: false,
+            },
+            &tx,
+        )
+        .await;
+        sh.handle(
+            SessionMsg::ShellInput {
+                req: 6,
+                text: "x\n".into(),
+            },
+            &tx,
+        )
+        .await;
+        sh.handle(
+            SessionMsg::ShellInput {
+                req: 6,
+                text: String::new(),
+            },
+            &tx,
+        )
+        .await;
         let mut out = String::new();
         loop {
-            let Message::Text(t) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() else { continue };
+            let Message::Text(t) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                continue;
+            };
             match serde_json::from_str::<SessionMsg>(&t).unwrap() {
                 SessionMsg::ShellOutput { text, .. } => out.push_str(&text),
                 SessionMsg::ShellDone { code, .. } => {
@@ -597,24 +711,82 @@ mod tests {
     async fn a_running_command_can_be_stopped_and_one_runs_at_a_time() {
         let mut sh = ShellService::starting_in(true, std::env::temp_dir());
         let (tx, mut rx) = mpsc::channel(32);
-        sh.handle(SessionMsg::ShellRun { req: 1, command: "sleep 30 & sleep 30".into(), powershell: false }, &tx).await;
+        sh.handle(
+            SessionMsg::ShellRun {
+                req: 1,
+                command: "sleep 30 & sleep 30".into(),
+                powershell: false,
+            },
+            &tx,
+        )
+        .await;
         let (_, _, busy) = run_to_end(&mut sh, 2, "echo second").await;
-        assert!(matches!(busy, SessionMsg::ShellDone { req: 2, error: Some(_), .. }), "{busy:?}");
+        assert!(
+            matches!(
+                busy,
+                SessionMsg::ShellDone {
+                    req: 2,
+                    error: Some(_),
+                    ..
+                }
+            ),
+            "{busy:?}"
+        );
         let started = std::time::Instant::now();
         sh.handle(SessionMsg::ShellStop { req: 1 }, &tx).await;
-        let Message::Text(t) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap() else { panic!() };
+        let Message::Text(t) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
         let done: SessionMsg = serde_json::from_str(&t).unwrap();
-        assert!(matches!(done, SessionMsg::ShellDone { req: 1, code: None, error: Some(_), .. }), "{done:?}");
-        assert!(started.elapsed() < Duration::from_secs(4), "background children stop too (pipe closed)");
+        assert!(
+            matches!(
+                done,
+                SessionMsg::ShellDone {
+                    req: 1,
+                    code: None,
+                    error: Some(_),
+                    ..
+                }
+            ),
+            "{done:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "background children stop too (pipe closed)"
+        );
     }
 
     #[tokio::test]
     async fn only_the_administrator_gets_a_shell() {
         let mut sh = ShellService::starting_in(false, std::env::temp_dir());
         let (tx, mut rx) = mpsc::channel(4);
-        sh.handle(SessionMsg::ShellRun { req: 1, command: "echo hi".into(), powershell: false }, &tx).await;
-        let Message::Text(t) = rx.recv().await.unwrap() else { panic!() };
+        sh.handle(
+            SessionMsg::ShellRun {
+                req: 1,
+                command: "echo hi".into(),
+                powershell: false,
+            },
+            &tx,
+        )
+        .await;
+        let Message::Text(t) = rx.recv().await.unwrap() else {
+            panic!()
+        };
         let m: SessionMsg = serde_json::from_str(&t).unwrap();
-        assert!(matches!(m, SessionMsg::ShellDone { code: None, error: Some(_), .. }), "{m:?}");
+        assert!(
+            matches!(
+                m,
+                SessionMsg::ShellDone {
+                    code: None,
+                    error: Some(_),
+                    ..
+                }
+            ),
+            "{m:?}"
+        );
     }
 }

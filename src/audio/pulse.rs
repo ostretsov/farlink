@@ -111,16 +111,30 @@ fn lib() -> Result<&'static Lib> {
             read: std::mem::transmute::<*mut c_void, ReadFn>(sym(c"pa_simple_read")?),
             strerror: std::mem::transmute::<*mut c_void, StrErrorFn>(sym(c"pa_strerror")?),
             mainloop_new: std::mem::transmute::<*mut c_void, PtrFn>(sym(c"pa_mainloop_new")?),
-            mainloop_get_api: std::mem::transmute::<*mut c_void, PtrPtrFn>(sym(c"pa_mainloop_get_api")?),
-            mainloop_iterate: std::mem::transmute::<*mut c_void, IterateFn>(sym(c"pa_mainloop_iterate")?),
+            mainloop_get_api: std::mem::transmute::<*mut c_void, PtrPtrFn>(sym(
+                c"pa_mainloop_get_api",
+            )?),
+            mainloop_iterate: std::mem::transmute::<*mut c_void, IterateFn>(sym(
+                c"pa_mainloop_iterate",
+            )?),
             mainloop_free: std::mem::transmute::<*mut c_void, VoidFn>(sym(c"pa_mainloop_free")?),
             context_new: std::mem::transmute::<*mut c_void, ContextNewFn>(sym(c"pa_context_new")?),
-            context_connect: std::mem::transmute::<*mut c_void, ConnectFn>(sym(c"pa_context_connect")?),
-            context_get_state: std::mem::transmute::<*mut c_void, IntFn>(sym(c"pa_context_get_state")?),
-            context_get_server_info: std::mem::transmute::<*mut c_void, ServerInfoFn>(sym(c"pa_context_get_server_info")?),
-            context_disconnect: std::mem::transmute::<*mut c_void, VoidFn>(sym(c"pa_context_disconnect")?),
+            context_connect: std::mem::transmute::<*mut c_void, ConnectFn>(sym(
+                c"pa_context_connect",
+            )?),
+            context_get_state: std::mem::transmute::<*mut c_void, IntFn>(sym(
+                c"pa_context_get_state",
+            )?),
+            context_get_server_info: std::mem::transmute::<*mut c_void, ServerInfoFn>(sym(
+                c"pa_context_get_server_info",
+            )?),
+            context_disconnect: std::mem::transmute::<*mut c_void, VoidFn>(sym(
+                c"pa_context_disconnect",
+            )?),
             context_unref: std::mem::transmute::<*mut c_void, VoidFn>(sym(c"pa_context_unref")?),
-            operation_unref: std::mem::transmute::<*mut c_void, VoidFn>(sym(c"pa_operation_unref")?),
+            operation_unref: std::mem::transmute::<*mut c_void, VoidFn>(sym(
+                c"pa_operation_unref",
+            )?),
         })
     })
     .as_ref()
@@ -157,7 +171,9 @@ fn default_output(lib: &Lib) -> Result<String> {
         let ctx = (lib.context_new)((lib.mainloop_get_api)(ml), c"Farlink".as_ptr());
         let mut answer: Option<String> = None;
         let result = (|| {
-            if ctx.is_null() || (lib.context_connect)(ctx, std::ptr::null(), 0, std::ptr::null()) < 0 {
+            if ctx.is_null()
+                || (lib.context_connect)(ctx, std::ptr::null(), 0, std::ptr::null()) < 0
+            {
                 bail!("PulseAudio: cannot reach the sound server");
             }
             // Never waits more than about 2 s (the server may hang).
@@ -166,9 +182,15 @@ fn default_output(lib: &Lib) -> Result<String> {
                 (lib.mainloop_iterate)(ml, 0, std::ptr::null_mut());
                 match (lib.context_get_state)(ctx) {
                     PA_CONTEXT_READY if op.is_null() => {
-                        op = (lib.context_get_server_info)(ctx, got, (&mut answer as *mut Option<String>).cast());
+                        op = (lib.context_get_server_info)(
+                            ctx,
+                            got,
+                            (&mut answer as *mut Option<String>).cast(),
+                        );
                     }
-                    PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => bail!("PulseAudio: cannot reach the sound server"),
+                    PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => {
+                        bail!("PulseAudio: cannot reach the sound server")
+                    }
                     _ => {}
                 }
                 if answer.is_some() {
@@ -243,7 +265,12 @@ impl Stream {
             minreq: u32::MAX,
             fragsize: 20 * MS,
         };
-        Stream::open(PA_STREAM_RECORD, Some(&monitor), "Sound for Farlink viewers", attr)
+        Stream::open(
+            PA_STREAM_RECORD,
+            Some(&monitor),
+            "Sound for Farlink viewers",
+            attr,
+        )
     }
 
     /// Play on the default output, about 60 ms buffered.
@@ -272,9 +299,8 @@ impl Source for Stream {
     fn next(&mut self) -> Result<Option<Vec<i16>>> {
         let mut pcm = vec![0i16; FRAME_SAMPLES];
         let mut err: c_int = 0;
-        let r = unsafe {
-            (self.lib.read)(self.s, pcm.as_mut_ptr().cast(), pcm.len() * 2, &mut err)
-        };
+        let r =
+            unsafe { (self.lib.read)(self.s, pcm.as_mut_ptr().cast(), pcm.len() * 2, &mut err) };
         if r < 0 {
             bail!("PulseAudio: {}", error_text(self.lib, err));
         }
