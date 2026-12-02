@@ -3033,7 +3033,7 @@ async fn the_audit_page_and_api_are_for_the_administrator() {
         let r = agent.get(&format!("{base}/audit")).call().unwrap();
         assert!(r.headers().get("content-security-policy").is_some(), "the usual protections");
         let (_, admin_html, _) = get_as(&format!("{base}/"), "");
-        assert!(String::from_utf8_lossy(&admin_html).contains("location.href='/audit'"));
+        assert!(String::from_utf8_lossy(&admin_html).contains("<a href=\"/audit\""), "the top bar links to it");
         let (_, admin_js, _) = get_as(&format!("{base}/assets/admin.js"), "");
         assert!(String::from_utf8_lossy(&admin_js).contains("'/audit#machine='"), "each computer's menu links to its log");
 

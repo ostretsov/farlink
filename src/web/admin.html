@@ -10,6 +10,11 @@
 <header class="top">
   <div class="logo"><i></i>Farlink</div>
   <span class="muted" id="ver"></span>
+  <nav class="tabs admin-only hidden" id="nav">
+    <a href="/" class="active" aria-current="page" title="Every computer, users and temporary links">Computers</a>
+    <a href="/logs" title="What the installer and helper updates showed on each computer">Installation logs</a>
+    <a href="/audit" title="Who connected to which computer and what they did there">Audit log</a>
+  </nav>
   <div class="spacer"></div>
   <span class="muted" id="me"></span>
   <button id="logout" class="hidden" onclick="logout()">Sign out</button>
@@ -34,8 +39,6 @@
       <small class="muted" id="installAge"></small>
       <button class="small" onclick="copyText(document.getElementById('installUrl').textContent)">Copy</button>
       <button class="small" onclick="rotate()" title="Old install links stop working">New link</button></div>
-    <button class="small" onclick="location.href='/logs'" title="What the installer showed on each computer">Installation logs</button>
-    <button class="small" onclick="location.href='/audit'" title="Who connected to which computer and what they did there">Audit log</button>
   </div>
 
   <div class="card">

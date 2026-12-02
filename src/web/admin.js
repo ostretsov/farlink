@@ -64,6 +64,7 @@ function copyText(s) { navigator.clipboard.writeText(s); toast('Copied'); }
 
 function showLogin() {
   $('login').classList.remove('hidden'); $('dash').classList.add('hidden'); $('logout').classList.add('hidden');
+  $('nav').classList.add('hidden');
   $('me').textContent = '';
 }
 async function login(e) {
