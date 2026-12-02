@@ -12,6 +12,7 @@ pub mod announce;
 pub mod audio;
 pub mod audit;
 pub mod autostart;
+pub mod claude_desktop;
 pub mod clipboard;
 pub mod codec;
 pub mod config;

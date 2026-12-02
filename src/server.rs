@@ -1143,8 +1143,39 @@ pub fn router(relay: Shared) -> Router {
         .route("/ws/host-session/{session}", get(ws_host_session))
         .route("/ws/view/{machine}", get(ws_view))
         .route("/ws/guest/{token}", get(ws_guest))
+        .layer(axum::middleware::from_fn_with_state(
+            relay.clone(),
+            no_mcp_for_people,
+        ))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(relay)
+}
+
+/// What a person signed in through `farlink mcp` is told.
+pub const MCP_ADMINS_ONLY: &str =
+    "Farlink for AI assistants (MCP) is for administrators only";
+
+/// `farlink mcp` is for administrators only: an API call that says it comes
+/// from it (`net::CLIENT_HEADER`) with a person's sign-in is refused. The
+/// sign-in itself (`api_login`) and screen connections (`ws_view`,
+/// `client=mcp`) check the same. Like every label this stops the real
+/// `farlink mcp`, not a person writing their own program against the API:
+/// that one can still do only what the person may do in the app.
+async fn no_mcp_for_people(
+    State(r): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if client_kind(req.headers()) == "mcp"
+        && matches!(who(&r, req.headers()), Some(Who::User(_)))
+    {
+        return mcp_refused();
+    }
+    next.run(req).await
+}
+
+fn mcp_refused() -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({"error": MCP_ADMINS_ONLY}))).into_response()
 }
 
 /// Browser protections on every answer: no framing (clickjacking), scripts
@@ -2087,6 +2118,10 @@ async fn api_login(
             .await
             .unwrap_or(false);
         match who {
+            // Right password, but a person through `farlink mcp`: no sign-in.
+            Some(Who::User(_)) if right && client_kind(&headers) == "mcp" => {
+                return mcp_refused();
+            }
             Some(who) if right => r
                 .with_store(|s| s.start_session(&who, now_secs()))
                 .map(|t| (t, who, name)),
@@ -3792,8 +3827,11 @@ async fn ws_view(
     let admin = who.is_admin();
     let user = who.account().map(str::to_string);
     let view_only = q.get("view_only").is_some_and(|v| v == "1" || v == "true");
-    // Only a label for the session list: it grants nothing.
+    // A label for the session list, and `farlink mcp` is administrators' only.
     let mcp = q.get("client").is_some_and(|c| c == "mcp");
+    if mcp && !admin {
+        return (StatusCode::FORBIDDEN, MCP_ADMINS_ONLY).into_response();
+    }
     actor.client = if mcp {
         "mcp"
     } else if actor.client == "browser" {

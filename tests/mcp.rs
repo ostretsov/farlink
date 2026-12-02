@@ -1,5 +1,5 @@
 //! The MCP server against a real relay: a real helper (shell, files,
-//! screenshots), a scripted host (the input that arrives), a person's
+//! screenshots), a scripted host (the input that arrives), a person refused,
 //! sign-in, and the `farlink mcp` program itself over stdin/stdout.
 
 use farlink::config::{HostConfig, ServerConfig};
@@ -554,57 +554,93 @@ async fn mouse_and_keys_arrive_where_the_screenshot_said() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_person_gets_their_own_computers_and_no_shell() {
+async fn people_cannot_use_mcp() {
     let s = start_server().await;
     let (_agent, id, _secret) = fake_host(&s).await;
     let (base, admin) = (s.url.clone(), s.admin.clone());
-    blocking(move || {
-        ureq::post(&format!("{base}/api/users"))
+    let id2 = id.clone();
+    let token = blocking(move || {
+        let id = id2;
+        let anna: serde_json::Value = ureq::post(&format!("{base}/api/users"))
             .header("Authorization", &format!("Bearer {admin}"))
             .send_json(json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}))
+            .unwrap()
+            .body_mut()
+            .read_json()
             .unwrap();
+        // The computer is hers: what is refused below is MCP, not the computer.
+        ureq::post(&format!("{base}/api/machines/{id}/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(json!({"users": [anna["id"]]}))
+            .unwrap();
+        let only_admins = farlink::server::MCP_ADMINS_ONLY;
+
+        // `farlink mcp` itself says no, with a password or a saved sign-in.
         let login = Login {
             server: base.clone(),
             user: "anna".into(),
             password: Some("anna-pass-1".into()),
             token: None,
         };
-        let mut anna = Mcp::connect(login, false).unwrap();
-        let names: Vec<String> = anna
-            .tools()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect();
-        assert!(
-            !names.contains(&"run_command".to_string())
-                && names.contains(&"screenshot".to_string()),
-            "{names:?}"
-        );
-        assert!(ok(&mut anna, "list_computers", json!({})).contains("No computers yet"));
-        let (t, err, _) = call(&mut anna, "screenshot", json!({"computer": id}));
-        assert!(
-            err && t.contains("No computer"),
-            "the administrator's computer is not hers: {t}"
-        );
-        let (t, err, _) = call(
-            &mut anna,
-            "run_command",
-            json!({"computer": id, "command": "id"}),
-        );
-        assert!(err && t.contains("administrator"), "{t}");
-        assert!(!names.contains(&"audit_log".to_string()), "{names:?}");
-        let (t, err, _) = call(&mut anna, "audit_log", json!({}));
-        assert!(err && t.contains("administrator"), "{t}");
+        let err = Mcp::connect(login, false).err().unwrap().to_string();
+        assert!(err.contains(only_admins), "{err}");
+        let token = farlink::net::Api::login(&base, "anna", "anna-pass-1").unwrap();
+        let login = Login {
+            server: base.clone(),
+            user: "anna".into(),
+            password: None,
+            token: Some(token.clone()),
+        };
+        let err = Mcp::connect(login, false).err().unwrap().to_string();
+        assert!(err.contains(only_admins), "{err}");
+
+        // The relay refuses whatever says it is `farlink mcp` with her sign-in.
+        let no_errors = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut r = no_errors
+            .post(&format!("{base}/api/login"))
+            .header(farlink::net::CLIENT_HEADER, "mcp")
+            .send_json(json!({"username": "anna", "password": "anna-pass-1"}))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 403);
+        let v: serde_json::Value = r.body_mut().read_json().unwrap();
+        assert_eq!(v["error"], only_admins);
+        let r = no_errors
+            .get(&format!("{base}/api/overview"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .header(farlink::net::CLIENT_HEADER, "mcp")
+            .call()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 403);
+        // The same sign-in in the app works as before.
+        let r = no_errors
+            .get(&format!("{base}/api/overview"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .header(farlink::net::CLIENT_HEADER, "app")
+            .call()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        // The administrator through MCP still does.
+        let r = no_errors
+            .get(&format!("{base}/api/overview"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .header(farlink::net::CLIENT_HEADER, "mcp")
+            .call()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+
         let mut api = farlink::net::Api {
             server: base.clone(),
-            token: String::new(),
+            token: token.clone(),
         };
-        api.token = farlink::net::Api::login(&base, "anna", "anna-pass-1").unwrap();
         assert!(
             api.audit(&Default::default(), 10).is_err(),
             "people can't read the audit log"
         );
         assert!(api.audit_files().is_err());
+        api.token = String::new();
 
         let bad = Login {
             server: base,
@@ -613,8 +649,21 @@ async fn a_person_gets_their_own_computers_and_no_shell() {
             token: None,
         };
         assert!(Mcp::connect(bad, false).is_err());
+        token
     })
     .await;
+
+    // A screen connection labelled MCP is refused; the same one from the app is not.
+    let ws = s.url.replace("http://", "ws://");
+    let refused = connect_async(format!("{ws}/ws/view/{id}?token={token}&view_only=1&client=mcp")).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
+        other => panic!("screen connection as MCP: {:?}", other.map(|_| ())),
+    }
+    assert!(
+        connect_async(format!("{ws}/ws/view/{id}?token={token}&view_only=1")).await.is_ok(),
+        "her own computer from the app"
+    );
 }
 
 /// What an assistant does on a real helper ends up in the relay's audit log,

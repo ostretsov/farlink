@@ -8,10 +8,10 @@
 //!
 //! It speaks JSON-RPC 2.0 over stdin/stdout (one message per line, the MCP
 //! "stdio" transport) and signs in to the relay like the desktop app does:
-//! `FARLINK_PASSWORD` (with `--user` / `FARLINK_USER` for a person), else
-//! `FARLINK_TOKEN`, else the desktop app's saved sign-in. Everything goes
-//! through the relay's normal checks: a person reaches only their own
-//! computers and never gets the shell (administrator only).
+//! `FARLINK_PASSWORD` (with `--user` / `FARLINK_USER` for an Administrator
+//! account), else `FARLINK_TOKEN`, else the desktop app's saved sign-in.
+//! Administrators only: a person (role User) is refused here and by the
+//! relay (`server::no_mcp_for_people`).
 //!
 //! Each computer gets one control session, opened on first use and kept
 //! (no screens watched, so nothing is captured until a screenshot is asked
@@ -109,7 +109,7 @@ impl Login {
         }
         if password.is_none() && token.is_none() {
             bail!(
-                "Not signed in: set FARLINK_PASSWORD (and --user for a person), \
+                "Not signed in: set FARLINK_PASSWORD (and --user for an administrator account), \
                  or FARLINK_TOKEN, or sign in to {server} once in the Farlink app"
             );
         }
@@ -144,8 +144,16 @@ pub struct Mcp {
 impl Mcp {
     /// Sign in and find out who we are.
     pub fn connect(login: Login, read_only: bool) -> Result<Mcp> {
+        // The relay refuses a person through MCP with 403 (`server::no_mcp_for_people`).
+        let admins_only = |e: anyhow::Error| {
+            if e.to_string().contains("403") {
+                anyhow::anyhow!("{}", crate::server::MCP_ADMINS_ONLY)
+            } else {
+                e
+            }
+        };
         let token = match (&login.password, &login.token) {
-            (Some(pw), _) => Api::login(&login.server, &login.user, pw)?,
+            (Some(pw), _) => Api::login(&login.server, &login.user, pw).map_err(admins_only)?,
             (None, Some(t)) => t.clone(),
             (None, None) => bail!("no password or token"),
         };
@@ -153,8 +161,12 @@ impl Mcp {
             server: login.server.clone(),
             token,
         };
-        let ov = api.overview()?;
-        let mut mcp = Mcp::new(api, ov.role == "admin", read_only);
+        let ov = api.overview().map_err(admins_only)?;
+        // An older relay doesn't refuse: say no here too.
+        if ov.role != "admin" {
+            bail!("{}", crate::server::MCP_ADMINS_ONLY);
+        }
+        let mut mcp = Mcp::new(api, true, read_only);
         mcp.login = login;
         Ok(mcp)
     }

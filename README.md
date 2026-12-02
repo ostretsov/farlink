@@ -208,8 +208,8 @@ Claude Code, Claude Desktop or any other MCP client can work on your computers t
 | `audit_log` | Who connected where and what they did (see [Audit log](#audit-log)), filtered by computer, days and text. **Administrator only** |
 | `download_audit_logs` | The audit log's files, saved here to search with `zgrep`/`jq`. **Administrator only** |
 
-It signs in like the app and goes through the relay's usual checks: a person (`--user anna`) only reaches
-their own computers and never gets the shell. Files are never overwritten (a copy gets "(2)" added).
+It is for **administrators only**: a person (role User) is refused, by `farlink mcp` and by the relay.
+Files are never overwritten (a copy gets "(2)" added).
 A computer's connection closes after 2 minutes without a tool call, so it leaves the *Connected now*
 list (the next call reconnects, in the same shell folder).
 `--read-only` keeps only the tools that look: `list_computers`, `disk_health`, `screenshot`, `list_files`, `read_file`,
@@ -217,8 +217,8 @@ list (the next call reconnects, in the same shell folder).
 
 **Signing in** (the first one found is used):
 
-1. `FARLINK_PASSWORD` in the environment: the administrator's password, or a person's together with
-   `--user <sign-in name>` (or `FARLINK_USER`).
+1. `FARLINK_PASSWORD` in the environment: the built-in administrator's password, or an Administrator
+   account's together with `--user <sign-in name>` (or `FARLINK_USER`).
 2. `FARLINK_TOKEN`: a session token.
 3. The desktop app's own sign-in: sign in once in the app (same server) and nothing else is needed.
    Pressing *Sign out* in the app ends it, for the MCP server too.
@@ -245,7 +245,11 @@ in a session `/mcp` shows its tools.
 
 ### Claude Desktop
 
-Settings → Developer → *Edit Config* opens `claude_desktop_config.json`. Add:
+Easiest: in the Farlink app, click **Connect to Claude Desktop** in the bottom bar (administrators only: shown while you are signed in,
+Claude Desktop is installed and Farlink isn't in its settings yet), then quit and start Claude Desktop again.
+It adds `farlink mcp` with no server or password, so Claude uses the account signed in in the app.
+
+By hand: Settings → Developer → *Edit Config* opens `claude_desktop_config.json`. Add:
 
 ```json
 {

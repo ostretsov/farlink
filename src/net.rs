@@ -35,6 +35,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
 fn api_error(e: ureq::Error) -> anyhow::Error {
     match e {
         ureq::Error::StatusCode(401) => anyhow!("Wrong password or signed out"),
+        ureq::Error::StatusCode(403) => anyhow!("Not allowed for this account (error 403)"),
         ureq::Error::StatusCode(404) => anyhow!("Not found (link expired or withdrawn?)"),
         ureq::Error::StatusCode(c) => anyhow!("Server answered with error {c}"),
         other => anyhow!("Cannot reach the server: {other}"),

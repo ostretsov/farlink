@@ -1975,6 +1975,9 @@ pub struct ViewerApp {
     grant: GrantForm,
     toast: Option<(String, Instant)>,
     updater: Updater,
+    /// Claude Desktop on this computer and whether `farlink mcp` is in its
+    /// settings ([`crate::claude_desktop`]), looked at again every 10 s.
+    claude: Option<(crate::claude_desktop::State, Instant)>,
     frames: u64,
     shot_requested: bool,
     shot_done: Arc<AtomicBool>,
@@ -2361,6 +2364,7 @@ impl ViewerApp {
             grant: GrantForm::default(),
             toast: None,
             updater: Updater::default(),
+            claude: None,
             frames: 0,
             shot_requested: false,
             shot_done: Arc::new(AtomicBool::new(false)),
@@ -3376,6 +3380,51 @@ impl ViewerApp {
         true
     }
 
+    /// "Connect to Claude Desktop" in the status bar: only for administrators,
+    /// Claude Desktop is installed here and `farlink mcp` isn't in its
+    /// settings yet (`claude_desktop`). `after` = something is to its left.
+    fn claude_desktop_link(&mut self, ui: &mut egui::Ui, after: bool) {
+        use crate::claude_desktop::{self as cd, State};
+        // Administrators only; until the overview says who this is, nothing.
+        let admin = self.overview.as_ref().is_some_and(|o| o.role == "admin");
+        if self.demo || self.opts.screenshot.is_some() || !self.signed_in() || !admin {
+            return;
+        }
+        let state = match self.claude {
+            Some((s, at)) if at.elapsed() < Duration::from_secs(10) => s,
+            _ => {
+                let s = cd::state(&cd::folders());
+                self.claude = Some((s, Instant::now()));
+                s
+            }
+        };
+        if state != State::NotConnected {
+            return;
+        }
+        if after {
+            bar_text(ui, " · ", MUTED, false, Sense::hover());
+        }
+        let tip = "Let Claude Desktop use your computers through Farlink, as the account \
+                   signed in here: list them, look at screens, click and type, move files.\n\
+                   Adds Farlink to Claude Desktop's settings; restart Claude Desktop afterwards.";
+        if !bar_text(ui, "Connect to Claude Desktop", ACCENT, false, Sense::click())
+            .on_hover_text(tip)
+            .clicked()
+        {
+            return;
+        }
+        let result = app_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|exe| cd::connect(&cd::folders(), &exe));
+        self.claude = None;
+        match result {
+            Ok(_) => self.toast(
+                "Farlink added to Claude Desktop. Quit and start Claude Desktop again to see its tools",
+            ),
+            Err(e) => self.toast(format!("Couldn't connect Claude Desktop: {e:#}")),
+        }
+    }
+
     // -------------------------------------------------------------- bottom
 
     /// The status bar: app updates, relay, account. Open connections are
@@ -3391,7 +3440,8 @@ impl ViewerApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    self.update_status(ui);
+                    let shown = self.update_status(ui);
+                    self.claude_desktop_link(ui, shown);
                     if self
                         .toast
                         .as_ref()
