@@ -82,6 +82,7 @@ function describe(e) {
     case 'wake': return ['Wake up', '', e.via && e.via.length ? 'sent by ' + esc(e.via.join(', ')) : ''];
     case 'restart': return ['Restart', 'bad', e.error ? 'not done: ' + esc(e.error) : ''];
     case 'shutdown': return ['Shut down', 'bad', e.error ? 'not done: ' + esc(e.error) : ''];
+    case 'ups_test': return ['UPS self-test', '', e.error ? 'not started: ' + esc(e.error) : 'started'];
     case 'update': return ['Update', '', 'to ' + esc(e.version)];
     case 'update_all': return ['Update all', '', plural(e.computers || 0, 'computer') + ' told to update'];
     case 'rename': return ['Renamed', '', `now ${esc(e.to)}`];

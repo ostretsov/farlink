@@ -146,3 +146,14 @@ tr.auditbad td { background: rgba(239, 107, 107, .06); }
 .card.announce { border-color: var(--accent2); box-shadow: inset 3px 0 0 var(--accent2); }
 .card.announce .anntitle { font-weight: 600; font-size: 18px; }
 .card.announce .anntext { white-space: pre-wrap; margin-top: 6px; }
+
+/* UPS battery in front of CPU (admin list): health colour, charge fill. */
+.batt { display: inline-block; position: relative; width: 17px; height: 9px; margin-right: 6px; vertical-align: -1px; border: 1.5px solid currentColor; border-radius: 2px; color: var(--muted); box-sizing: border-box; padding: 1px; }
+.batt::after { content: ''; position: absolute; right: -4px; top: 1.5px; width: 2px; height: 3px; border-radius: 0 1px 1px 0; }
+.batt i { display: block; height: 100%; background: currentColor; border-radius: 1px; }
+.batt.ok { color: #4fd18b; }
+.batt.watch { color: #f2b84b; }
+.batt.replace { color: #ef6b6b; }
+.batt::after { background: currentColor; }
+.batt.onbatt { animation: battblink 1.4s ease-in-out infinite; }
+@keyframes battblink { 50% { opacity: .35; } }

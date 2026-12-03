@@ -554,6 +554,59 @@ async fn mouse_and_keys_arrive_where_the_screenshot_said() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ups_status_and_self_test() {
+    let s = start_server().await;
+    let id = real_helper(&s).await;
+    // The demo helper's UPS shows up within a moment.
+    let mut m = s.mcp();
+    let mut status = String::new();
+    for _ in 0..100 {
+        status = blocking({
+            let mut m = s.mcp();
+            move || ok(&mut m, "ups_status", json!({}))
+        })
+        .await;
+        if status.contains("CyberPower CP1500PFCLCD") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(status.contains("CyberPower CP1500PFCLCD — battery healthy"), "{status}");
+    assert!(status.contains("charge 100% · runtime about 26 min · load 25% · rated 900 W · self-test passed"), "{status}");
+
+    // The self-test runs and its result comes back in the same call.
+    let id2 = id.clone();
+    let (text, m) = blocking(move || {
+        let t = ok(&mut m, "ups_self_test", json!({ "computer": id2 }));
+        (t, m)
+    })
+    .await;
+    assert!(text.starts_with("UPS self-test of "), "{text}");
+    assert!(text.contains(" finished.") && text.contains("self-test passed ("), "{text}");
+    drop(m);
+
+    // A computer without a UPS: a clear refusal, not a hang.
+    let (_agent, pc, _) = fake_host(&s).await;
+    let mut m = s.mcp();
+    let (text, err) = blocking(move || {
+        let (t, e, _) = call(&mut m, "ups_self_test", json!({ "computer": pc }));
+        (t, e)
+    })
+    .await;
+    assert!(err && text.contains("reports no UPS"), "{text}");
+    // Read-only MCP servers may look, not test.
+    let mut look = Mcp::new(s.api(), true, true);
+    let names: Vec<String> = look.tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert!(names.contains(&"ups_status".to_string()) && !names.contains(&"ups_self_test".to_string()));
+    let (text, err) = blocking(move || {
+        let (t, e, _) = call(&mut look, "ups_self_test", json!({ "computer": id }));
+        (t, e)
+    })
+    .await;
+    assert!(err && text.contains("read-only"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn people_cannot_use_mcp() {
     let s = start_server().await;
     let (_agent, id, _secret) = fake_host(&s).await;

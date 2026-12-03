@@ -50,6 +50,7 @@ pub mod sysstat;
 pub mod tls;
 pub mod tray;
 pub mod update;
+pub mod ups;
 pub mod util;
 pub mod version;
 pub mod video;

@@ -968,6 +968,20 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
     // One computer installed with her link, one with the general link.
     let (mut anna_agent, anna_pc, anna_secret) = fake_host_with(&s, &anna_token, "ANNA-PC").await;
     let (_office_agent, office_pc, _) = fake_host_with(&s, &s.relay.enroll_token(), "OFFICE").await;
+    // Her computer has a UPS: the administrator sees it, she won't.
+    send(
+        &mut anna_agent,
+        &AgentMsg::Ups {
+            units: vec![farlink::ups::demo_ups()],
+        },
+    )
+    .await;
+    wait_overview(&s, |o| {
+        o.machines
+            .iter()
+            .any(|m| m.machine.id == anna_pc && m.ups.is_some())
+    })
+    .await;
 
     // The admin sees both, and that Anna's is installed and hers.
     let o = s.overview().await;
@@ -1008,6 +1022,7 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
         pc.stats.is_none()
             && pc.load.is_empty()
             && pc.disk_health.is_none()
+            && pc.ups.is_none()
             && pc.activity.is_none()
     );
     assert!(pc.user_names.is_empty() && pc.up_to_date && pc.update_error.is_none());
@@ -2484,6 +2499,183 @@ async fn disk_health_is_reported_kept_and_forgotten_with_the_computer() {
     let saved = std::fs::read_to_string(s.relay.cfg.data_dir.join("disk-health.json")).unwrap();
     assert!(!saved.contains(&pc), "removed computer forgotten: {saved}");
     assert!(saved.contains(&id), "the other computer stays");
+}
+
+#[tokio::test]
+async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
+    use farlink::disk_health::Level;
+    use farlink::ups::{TestResult, demo_ups};
+    let s = start_server().await;
+    // A real (demo) helper reports its UPS right after connecting.
+    let id = real_helper(&s).await;
+    let o = wait_overview(&s, |o| {
+        o.machines.iter().any(|m| m.machine.id == id && m.ups.is_some())
+    })
+    .await;
+    let r = o.machines.iter().find(|m| m.machine.id == id).unwrap().ups.clone().unwrap();
+    assert_eq!(r.level, Level::Ok);
+    assert_eq!(r.units[0].ups, demo_ups());
+
+    // A fake host: a computer without a UPS shows none.
+    let (mut agent, pc, _) = fake_host(&s).await;
+    send(&mut agent, &AgentMsg::Ups { units: vec![] }).await;
+    let ups_of = |o: &Overview| {
+        o.machines
+            .iter()
+            .find(|m| m.machine.id == pc)
+            .and_then(|m| m.ups.clone())
+    };
+    // Then one is plugged in, the power goes and comes back.
+    let ups = demo_ups();
+    send(&mut agent, &AgentMsg::Ups { units: vec![ups.clone()] }).await;
+    let mut cut = ups.clone();
+    cut.on_battery = true;
+    cut.charge = Some(81);
+    send(&mut agent, &AgentMsg::Ups { units: vec![cut] }).await;
+    let o = wait_overview(&s, |o| {
+        ups_of(o).is_some_and(|r| r.units[0].ups.on_battery)
+    })
+    .await;
+    assert!(ups_of(&o).unwrap().units[0].on_battery_since.is_some());
+    // Back on mains, and the self-test failed: replace the battery.
+    let mut bad = ups.clone();
+    bad.test = Some(TestResult::Error);
+    send(&mut agent, &AgentMsg::Ups { units: vec![bad] }).await;
+    let o = wait_overview(&s, |o| ups_of(o).is_some_and(|r| r.level == Level::Replace)).await;
+    let r = ups_of(&o).unwrap();
+    assert!(!r.units[0].ups.on_battery);
+    assert_eq!(r.units[0].outages.len(), 1, "the power cut is kept");
+    assert_eq!(r.units[0].outages[0].lowest, Some(81));
+    assert_eq!(r.units[0].reasons, ["the battery failed the UPS's last self-test"]);
+
+    // Offline: still shown, and still there after a relay restart.
+    drop(agent);
+    wait_overview(&s, |o| {
+        o.machines.iter().any(|m| m.machine.id == pc && !m.online)
+    })
+    .await;
+    assert_eq!(ups_of(&s.overview().await).map(|r| r.level), Some(Level::Replace));
+    let cfg = s.relay.cfg.clone();
+    let again = blocking(move || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = farlink::config::ServerConfig {
+            bind: listener.local_addr().unwrap().to_string(),
+            ..cfg
+        };
+        let (r, _) = Relay::new(cfg).unwrap();
+        farlink::server::overview(&r)
+    })
+    .await;
+    let kept = ups_of(&again).expect("kept over a restart");
+    assert_eq!((kept.level, kept.units[0].outages.len()), (Level::Replace, 1));
+
+    // Removing the computer forgets its UPS.
+    let (base, admin, id2) = (s.url.clone(), s.admin.clone(), pc.clone());
+    blocking(move || {
+        ureq::delete(&format!("{base}/api/machines/{id2}"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .call()
+            .unwrap();
+    })
+    .await;
+    let saved = std::fs::read_to_string(s.relay.cfg.data_dir.join("ups.json")).unwrap();
+    assert!(!saved.contains(&pc), "removed computer forgotten: {saved}");
+    assert!(saved.contains(&id), "the other computer stays");
+}
+
+#[tokio::test]
+async fn the_administrator_runs_a_ups_self_test() {
+    use farlink::ups::TestResult;
+    let s = start_server().await;
+    let id = real_helper(&s).await;
+    let test_of = |o: &Overview| {
+        o.machines
+            .iter()
+            .find(|m| m.machine.id == id)
+            .and_then(|m| m.ups.as_ref())
+            .map(|r| (r.units[0].ups.test, r.units[0].test_at))
+    };
+    wait_overview(&s, |o| test_of(o).is_some()).await;
+
+    // Not without signing in as an administrator.
+    let base = s.url.clone();
+    let path = format!("{base}/api/machines/{id}/ups-test");
+    let p2 = path.clone();
+    let status = blocking(move || {
+        ureq::post(&p2)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_empty()
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await;
+    assert_eq!(status, 401);
+
+    // Started: the demo UPS shows it running, then passed, with the time.
+    let started = s.overview().await.now;
+    let api = s.api();
+    let id2 = id.clone();
+    blocking(move || api.ups_test(&id2)).await.expect("started");
+    wait_overview(&s, |o| {
+        test_of(o).is_some_and(|(t, _)| t == Some(TestResult::InProgress))
+    })
+    .await;
+    // Once more while it runs: refused, with the helper's reason.
+    let api = s.api();
+    let id2 = id.clone();
+    let err = blocking(move || api.ups_test(&id2)).await.unwrap_err();
+    assert!(err.to_string().contains("a self-test is running already"), "{err}");
+    let o = wait_overview(&s, |o| {
+        test_of(o).is_some_and(|(t, at)| t == Some(TestResult::Passed) && at.is_some_and(|at| at >= started))
+    })
+    .await;
+    assert_eq!(o.machines.iter().find(|m| m.machine.id == id).unwrap().ups.as_ref().unwrap().level, farlink::disk_health::Level::Ok);
+
+    // Both clicks are in the audit log, the refused one with its reason.
+    let audit: Vec<serde_json::Value> = std::fs::read_dir(s.relay.cfg.data_dir.join("audit"))
+        .unwrap()
+        .flat_map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .filter(|e: &serde_json::Value| e["event"] == "ups_test")
+        .collect();
+    assert_eq!(audit.len(), 2, "{audit:?}");
+    assert!(audit[1]["error"].as_str().unwrap().contains("running already"));
+
+    // A helper that refuses (a power cut): the reason reaches the administrator.
+    let (mut agent, pc, _) = fake_host(&s).await;
+    let api = s.api();
+    let pc2 = pc.clone();
+    let ask = tokio::task::spawn_blocking(move || api.ups_test(&pc2));
+    let req = loop {
+        if let AgentMsg::UpsTest { req } = next_json(&mut agent).await {
+            break req;
+        }
+    };
+    send(
+        &mut agent,
+        &AgentMsg::UpsTestDone {
+            req,
+            error: Some("the computer runs on battery now (power cut)".into()),
+        },
+    )
+    .await;
+    let err = ask.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("Not started: the computer runs on battery now"), "{err}");
+}
+
+/// The administrator's overview once `check` is true of it (≤ 10 s).
+async fn wait_overview(s: &TestServer, check: impl Fn(&Overview) -> bool) -> Overview {
+    for _ in 0..200 {
+        let o = s.overview().await;
+        if check(&o) {
+            return o;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the overview never showed what was expected");
 }
 
 async fn real_helper(s: &TestServer) -> String {

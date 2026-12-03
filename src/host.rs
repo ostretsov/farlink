@@ -69,6 +69,8 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     let activity = crate::activity::Watch::start(opts.demo);
     // Disk health, checked every few hours whether the relay is there or not.
     let disks = crate::disk_health::Watch::start(opts.demo);
+    // UPS batteries, read every few seconds.
+    let ups = crate::ups::Watch::start(opts.demo);
     // "Someone connected" notices (each viewer once in a while).
     let mut notices = crate::notice::Notices::default();
     // The administrators' message for everyone stays on screen while the
@@ -83,6 +85,7 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
             power: &mut power,
             activity: &activity,
             disks: &disks,
+            ups: &ups,
             notices: &mut notices,
         };
         match agent_connection(
@@ -113,6 +116,7 @@ struct Agent<'a> {
     power: &'a mut tokio::sync::mpsc::UnboundedReceiver<PowerEvent>,
     activity: &'a crate::activity::Watch,
     disks: &'a crate::disk_health::Watch,
+    ups: &'a crate::ups::Watch,
     notices: &'a mut crate::notice::Notices,
     announcer: &'a mut crate::announce::Announcer,
     announce_done: &'a mut tokio::sync::mpsc::UnboundedReceiver<crate::announce::Outcome>,
@@ -201,8 +205,11 @@ async fn agent_connection(
     let mut activity_sent = None;
     // The newest disk reading goes once per connection (and again when a
     // newer one is made).
-    let mut disk_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut disk_tick = tokio::time::interval(Duration::from_secs(2));
     let mut disks_sent = 0;
+    // UPS readings likewise (looked at on the same tick: a power cut goes
+    // within seconds).
+    let mut ups_sent = 0;
     // Who is signed in is looked at every second while there is a message.
     let mut announce_tick = tokio::time::interval(Duration::from_secs(1));
     announce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -219,6 +226,11 @@ async fn agent_connection(
                     let msg = AgentMsg::DiskHealth { disks };
                     sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
                     disks_sent = n;
+                }
+                if let Some((n, units)) = agent.ups.newer_than(ups_sent) {
+                    let msg = AgentMsg::Ups { units };
+                    sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+                    ups_sent = n;
                 }
             }
             _ = activity_tick.tick() => {
@@ -328,6 +340,17 @@ async fn agent_connection(
                                 Ok(n) => log::info!("sent {n} wake packets for {}", macs.join(", ")),
                                 Err(e) => log::warn!("could not send the wake packet for {}: {e}", macs.join(", ")),
                             }
+                        });
+                    }
+                    AgentMsg::UpsTest { req } => {
+                        let reply = power_reply.clone();
+                        let ups = agent.ups.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let error = ups.start_test().err();
+                            if let Some(e) = &error {
+                                log::warn!("UPS self-test not started: {e}");
+                            }
+                            let _ = reply.send(AgentMsg::UpsTestDone { req, error });
                         });
                     }
                     AgentMsg::Power { req, action } => {

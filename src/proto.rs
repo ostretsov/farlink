@@ -525,6 +525,21 @@ pub enum AgentMsg {
     DiskHealth {
         disks: Vec<crate::disk_health::PhysicalDisk>,
     },
+    /// host -> relay: the UPSes connected to this computer over USB
+    /// (`crate::ups`), on connecting and whenever they change enough (power
+    /// cut at once); empty = none (any more). Older relays ignore it.
+    Ups { units: Vec<crate::ups::Ups> },
+    /// relay -> host: start the UPS's quick self-test (an administrator
+    /// asked). Answered with [`AgentMsg::UpsTestDone`]; older helpers ignore
+    /// it, so no answer means "update the helper first".
+    UpsTest { req: u32 },
+    /// host -> relay: the answer to [`AgentMsg::UpsTest`]: `error` = not
+    /// started (why), none = started (the result comes with the readings).
+    UpsTestDone {
+        req: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// host -> relay: this computer is about to go to sleep (Windows said so).
     /// The relay shows it as asleep (a wake signal makes sense) and closes the
     /// connection; older relays ignore it and notice the silence instead.

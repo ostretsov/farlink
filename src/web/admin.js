@@ -247,7 +247,7 @@ function loadCell(m) {
     const used = 100 - d.free * 100 / (d.total || 1);
     return `<span class="${level(used)}" title="${bytes(d.free)} free of ${bytes(d.total)}">${esc(d.name)} ${bytes(d.free)} free</span>`;
   });
-  return `<div class="load"><span class="${level(s.cpu)}">CPU ${Math.round(s.cpu)}%</span><br>
+  return `<div class="load">${upsIcon(m)}<span class="${level(s.cpu)}">CPU ${Math.round(s.cpu)}%</span><br>
     <span class="${level(mem)}">RAM ${bytes(s.mem_used)} / ${bytes(s.mem_total)}</span>${disks.map((d) => '<br>' + d).join('')}${health ? '<br>' + health : ''}</div>`;
 }
 
@@ -268,6 +268,31 @@ function diskHealth(m) {
   });
   const title = `Checked ${ago(data.now - r.checked)}\n\n` + lines.join('\n\n');
   return `<span class="${cls}" title="${esc(title)}">${text}</span>`;
+}
+
+// The UPS battery in front of the CPU: colour = its health, filled = its
+// charge, blinking while the computer runs on it; everything else on hover.
+const UPS_LEVEL = { ok: 'battery healthy', watch: 'battery: watch', replace: 'replace battery', unknown: 'battery health not known' };
+function mins(s) { return s < 60 ? s + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : Math.floor(s / 3600) + ' h ' + Math.round(s % 3600 / 60) + ' min'; }
+function upsLines(u) {
+  const name = u.maker && !u.model.toLowerCase().includes(u.maker.toLowerCase()) ? u.maker + ' ' + u.model : u.model;
+  const facts = [UPS_LEVEL[u.level] || UPS_LEVEL.unknown];
+  if (u.on_battery) facts.push('ON BATTERY');
+  if (u.charge != null) facts.push(u.charge + '% charged');
+  if (u.runtime != null) facts.push('lasts about ' + mins(u.runtime));
+  if (u.load != null) facts.push('load ' + u.load + '%');
+  facts.push('self-test: ' + (u.test ? u.test.replace('_', ' ') : 'not reported'));
+  const cuts = (u.outages || []).length;
+  if (cuts) facts.push(cuts + (cuts === 1 ? ' power cut' : ' power cuts') + ' in 30 days');
+  return [name + (u.watts ? ' (' + u.watts + ' W)' : ''), '  ' + facts.join(', ')].concat((u.reasons || []).map((w) => '  ' + w)).join('\n');
+}
+function upsIcon(m) {
+  const r = m.ups;
+  if (!r || !r.units.length) return '';
+  const u = r.units.reduce((a, b) => (['unknown', 'ok', 'watch', 'replace'].indexOf(b.level) > ['unknown', 'ok', 'watch', 'replace'].indexOf(a.level) ? b : a));
+  const fill = Math.max(12, u.charge == null ? 100 : u.charge);
+  const title = 'UPS\n' + r.units.map(upsLines).join('\n\n');
+  return `<span class="batt ${u.level}${u.on_battery ? ' onbatt' : ''}" title="${esc(title)}"><i style="width:${fill}%"></i></span>`;
 }
 
 // ["olga", "Domain corp.example.com"]: who is signed in, and the Windows

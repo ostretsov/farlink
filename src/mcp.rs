@@ -316,6 +316,14 @@ impl Mcp {
             };
             return Ok(vec![text(&disk_health(&ov, only.as_deref()))]);
         }
+        if name == "ups_status" {
+            let ov = self.overview()?;
+            let only = match a.opt_str("computer") {
+                Some(c) => Some(find_machine(&ov.machines, c)?.machine.id.clone()),
+                None => None,
+            };
+            return Ok(vec![text(&ups_status(&ov, only.as_deref()))]);
+        }
         if name == "audit_log" || name == "download_audit_logs" {
             let filter = self.audit_filter(&a, name == "audit_log")?;
             return if name == "audit_log" {
@@ -339,6 +347,9 @@ impl Mcp {
                 via.join(", "),
                 machine.machine.name
             ))]);
+        }
+        if name == "ups_self_test" {
+            return self.ups_self_test(&machine, a.opt_bool("wait").unwrap_or(true));
         }
         match name {
             "screenshot" => self.screenshot(&machine, &a),
@@ -378,6 +389,52 @@ impl Mcp {
                 }
                 _ => Err(e),
             },
+        }
+    }
+
+    /// Start the UPS self-test, then (with `wait`) follow the readings until
+    /// the result is in, at most [`UPS_TEST_WAIT`].
+    fn ups_self_test(&mut self, machine: &MachineView, wait: bool) -> Result<Vec<Value>> {
+        let name = machine.machine.name.clone();
+        if machine.ups.is_none() {
+            bail!("{name} reports no UPS connected over USB");
+        }
+        let started = self.overview()?.now;
+        self.api.ups_test(&machine.machine.id)?;
+        if !wait {
+            return Ok(vec![text(&format!(
+                "UPS self-test started on {name}. The result shows in ups_status within a minute."
+            ))]);
+        }
+        let until = Instant::now() + UPS_TEST_WAIT;
+        loop {
+            std::thread::sleep(UPS_TEST_LOOK);
+            let ov = self.overview()?;
+            let done = ov
+                .machines
+                .iter()
+                .find(|m| m.machine.id == machine.machine.id)
+                .and_then(|m| m.ups.as_ref())
+                .filter(|r| {
+                    r.units.iter().any(|u| {
+                        u.test_at.is_some_and(|t| t >= started)
+                            && u.ups.test != Some(crate::ups::TestResult::InProgress)
+                    })
+                })
+                .is_some();
+            if done {
+                return Ok(vec![text(&format!(
+                    "UPS self-test of {name} finished.\n{}",
+                    ups_status(&ov, Some(&machine.machine.id))
+                ))]);
+            }
+            if Instant::now() >= until {
+                return Ok(vec![text(&format!(
+                    "UPS self-test started on {name}, but no result came within {} s (some UPSes only report it later). Look again with ups_status.\n{}",
+                    UPS_TEST_WAIT.as_secs(),
+                    ups_status(&ov, Some(&machine.machine.id))
+                ))]);
+            }
         }
     }
 
@@ -1046,6 +1103,10 @@ of that screenshot, then screenshot again to check. Prefer run_command (administ
 the file tools over clicking when a task can be done without the screen. These are real computers, \
 possibly with someone working on them: ask before anything destructive.";
 
+/// Longest `ups_self_test` waits for the result, and how often it looks.
+const UPS_TEST_WAIT: Duration = Duration::from_secs(90);
+const UPS_TEST_LOOK: Duration = Duration::from_millis(1500);
+
 /// Tools that only look (all that `--read-only` leaves).
 const READ_TOOLS: &[&str] = &[
     "list_computers",
@@ -1054,12 +1115,19 @@ const READ_TOOLS: &[&str] = &[
     "list_files",
     "read_file",
     "download_file",
+    "ups_status",
     "audit_log",
     "download_audit_logs",
 ];
 
 /// Tools only the administrator gets (not even listed for people).
-const ADMIN_TOOLS: &[&str] = &["run_command", "audit_log", "download_audit_logs"];
+const ADMIN_TOOLS: &[&str] = &[
+    "run_command",
+    "audit_log",
+    "download_audit_logs",
+    "ups_status",
+    "ups_self_test",
+];
 
 fn tool_list() -> Vec<Value> {
     let computer = json!({ "type": "string", "description": "Computer name, hostname or id (from list_computers)" });
@@ -1241,6 +1309,27 @@ fn tool_list() -> Vec<Value> {
             "Wake up a computer",
             "Wake a sleeping or switched-off computer with Wake-on-LAN, sent by another Farlink computer that is on in the same network. Works only when Wake-on-LAN is enabled on that computer and its helper was online at least once since being updated.",
             json!({ "computer": computer }),
+            &["computer"],
+            false,
+        ),
+        tool(
+            "ups_status",
+            "UPS battery health",
+            "The UPS (battery backup) connected over USB to one computer or to all, worst first: battery health verdict and why (the UPS asks for a new battery, failed self-test, runtime at full charge falling, age), charge, runtime, load, whether it runs on battery now (power cut), power cuts of the last 30 days, and the last self-test result.",
+            json!({ "computer": { "type": "string", "description": "Only this computer (default: every computer with a UPS)" } }),
+            &[],
+            true,
+        ),
+        tool(
+            "ups_self_test",
+            "Run a UPS self-test",
+            "Start the quick self-test of the UPS connected to a computer and (by default) wait up to 90 s for the result. The UPS runs the computer on its battery for about 10 seconds: \
+             a worn-out battery may not hold that long and the computer could switch off, losing unsaved work. Ask the user before running it on a computer someone works at. \
+             Refused during a power cut, while a test is running or when the battery is low.",
+            json!({
+                "computer": computer,
+                "wait": { "type": "boolean", "description": "Wait for the result (default true)" },
+            }),
             &["computer"],
             false,
         ),
@@ -1643,6 +1732,13 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
                 crate::util::human_duration(ov.now.saturating_sub(r.checked))
             ));
         }
+        if let Some(r) = &m.ups {
+            out.push_str(&format!(
+                "  UPS: {} (read {} ago)\n",
+                r.summary().join(" | "),
+                crate::util::human_duration(ov.now.saturating_sub(r.checked))
+            ));
+        }
         let tags = tag_names(ov, mc);
         if !tags.is_empty() {
             out.push_str(&format!("  tags: {}\n", tags.join(", ")));
@@ -1650,6 +1746,94 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         let notes = mc.notes.trim();
         if !notes.is_empty() {
             out.push_str(&format!("  notes: {}\n", notes.replace('\n', " / ")));
+        }
+    }
+    out
+}
+
+/// The UPSes of one computer (`only`) or of all, worst first.
+pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
+    use crate::ups::{level_label, minutes_text};
+    let mut list: Vec<&MachineView> = ov
+        .machines
+        .iter()
+        .filter(|m| only.is_none_or(|id| m.machine.id == id))
+        .filter(|m| m.ups.is_some())
+        .collect();
+    list.sort_by_key(|m| {
+        (
+            std::cmp::Reverse(m.ups.as_ref().map(|r| r.level)),
+            m.machine.name.to_lowercase(),
+        )
+    });
+    if list.is_empty() {
+        return match only {
+            Some(_) => "No UPS is connected to it over USB (or its helper is older than 0.1.59, or not on Windows).".into(),
+            None => "No computer reports a UPS connected over USB.".into(),
+        };
+    }
+    let ago = |t: u64| crate::util::human_duration(ov.now.saturating_sub(t));
+    let mut out = String::new();
+    for m in list {
+        let r = m.ups.as_ref().unwrap();
+        out.push_str(&format!(
+            "- {}{} (read {} ago)\n",
+            m.machine.name,
+            if m.online { "" } else { " — offline" },
+            ago(r.checked)
+        ));
+        for u in &r.units {
+            let x = &u.ups;
+            let mut facts = Vec::new();
+            if x.on_battery {
+                facts.push(format!(
+                    "ON BATTERY{}",
+                    u.on_battery_since.map(|t| format!(" for {}", ago(t))).unwrap_or_default()
+                ));
+            }
+            if let Some(c) = x.charge {
+                facts.push(format!("charge {c}%"));
+            }
+            if let Some(rt) = x.runtime {
+                facts.push(format!("runtime about {}", minutes_text(rt)));
+            }
+            if let Some(l) = x.load {
+                facts.push(format!("load {l}%"));
+            }
+            if let Some(w) = x.watts {
+                facts.push(format!("rated {w} W"));
+            }
+            let test = x.test.map_or("not reported", |t| t.label());
+            facts.push(format!(
+                "self-test {test}{}",
+                u.test_at.map(|t| format!(" ({} ago)", ago(t))).unwrap_or_default()
+            ));
+            out.push_str(&format!(
+                "  * {} — {}\n    {}\n",
+                x.name(),
+                level_label(u.level),
+                facts.join(" · ")
+            ));
+            if let Some((cur, then, share)) = u.runtime_trend {
+                out.push_str(&format!(
+                    "    runtime at full charge: was {}, now {} ({:.0}%)\n",
+                    minutes_text(then),
+                    minutes_text(cur),
+                    share * 100.0
+                ));
+            }
+            if !u.outages.is_empty() {
+                let o = u.outages[0];
+                out.push_str(&format!(
+                    "    {} power cut(s) in 30 days; last {} ago, {} on battery\n",
+                    u.outages.len(),
+                    ago(o.start),
+                    minutes_text(o.secs as u32)
+                ));
+            }
+            for why in &u.reasons {
+                out.push_str(&format!("    why: {why}\n"));
+            }
         }
     }
     out
@@ -2207,6 +2391,7 @@ mod tests {
             asleep: false,
             activity: None,
             disk_health: None,
+            ups: None,
             added: None,
         }
     }
@@ -2453,6 +2638,19 @@ mod tests {
         let one = disk_health(&ov, Some("m1"));
         assert!(one.starts_with("Office PC: no disk health yet"), "{one}");
         assert!(!disk_health(&ov, Some("m2")).contains("Office PC"));
+
+        // UPS: a line in the list, when one is connected.
+        let mut ups = crate::ups::UpsStore::default();
+        let mut bad = crate::ups::demo_ups();
+        bad.replace_battery = true;
+        ups.record("m2", vec![bad], 7300 - 60);
+        ov.machines[0].ups = ups.report("m2", 7300);
+        let t = list_computers(&ov, None);
+        assert!(
+            t.contains("UPS: CyberPower CP1500PFCLCD: replace battery · 100% — the UPS reports that its battery must be replaced (read 1 min ago)"),
+            "{t}"
+        );
+        assert_eq!(t.matches("UPS:").count(), 1, "Office PC has none: {t}");
     }
 
     #[test]

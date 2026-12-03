@@ -190,7 +190,12 @@ pub struct Relay {
     pub audit: crate::audit::AuditLog,
     /// Disk health readings and their history (`<data>/disk-health.json`).
     disks: Mutex<crate::disk_health::DiskStore>,
+    /// UPS readings and their history (`<data>/ups.json`).
+    ups: Mutex<crate::ups::UpsStore>,
 }
+
+/// File of [`Relay::ups`] in the data folder.
+const UPS_FILE: &str = "ups.json";
 
 /// File of [`Relay::disks`] in the data folder.
 const DISK_HEALTH: &str = "disk-health.json";
@@ -294,8 +299,10 @@ impl Relay {
         let install_logs = crate::install_log::InstallLogs::new(cfg.data_dir.join("install-logs"));
         let audit = crate::audit::AuditLog::new(cfg.data_dir.join("audit"), cfg.audit.clone());
         let disks: crate::disk_health::DiskStore = load_json(&cfg.data_dir.join(DISK_HEALTH));
+        let ups: crate::ups::UpsStore = load_json(&cfg.data_dir.join(UPS_FILE));
         let relay = Relay {
             disks: Mutex::new(disks),
+            ups: Mutex::new(ups),
             install_logs,
             audit,
             cfg,
@@ -329,6 +336,25 @@ impl Relay {
         f(&mut d);
         if let Err(e) = save_json(&self.cfg.data_dir.join(DISK_HEALTH), &*d) {
             log::error!("saving disk health: {e}");
+        }
+    }
+
+    /// Take a UPS reading; saved when it is worth it.
+    fn record_ups(&self, machine: &str, units: Vec<crate::ups::Ups>) {
+        let mut u = self.ups.lock().unwrap();
+        if u.record(machine, units, now_secs())
+            && let Err(e) = save_json(&self.cfg.data_dir.join(UPS_FILE), &*u)
+        {
+            log::error!("saving UPS readings: {e}");
+        }
+    }
+
+    /// Forget a removed computer's UPS readings.
+    fn forget_ups(&self, machine: &str) {
+        let mut u = self.ups.lock().unwrap();
+        u.forget(machine);
+        if let Err(e) = save_json(&self.cfg.data_dir.join(UPS_FILE), &*u) {
+            log::error!("saving UPS readings: {e}");
         }
     }
 
@@ -978,6 +1004,40 @@ impl Relay {
         }
     }
 
+    /// Start the UPS self-test on an online computer: its helper says
+    /// whether it started (the result comes with its next readings).
+    pub async fn ups_test(&self, machine_id: &str) -> std::result::Result<(), String> {
+        let tx = self
+            .agents
+            .lock()
+            .unwrap()
+            .get(machine_id)
+            .map(|a| a.tx.clone());
+        let Some(tx) = tx else {
+            return Err("This computer is offline".into());
+        };
+        let req = self.preview_seq.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        self.power_waits
+            .lock()
+            .unwrap()
+            .insert(req, (machine_id.to_string(), otx));
+        if tx.send(AgentMsg::UpsTest { req }).is_err() {
+            self.power_waits.lock().unwrap().remove(&req);
+            return Err("This computer just went offline".into());
+        }
+        let answer = tokio::time::timeout(POWER_TIMEOUT, orx).await;
+        self.power_waits.lock().unwrap().remove(&req);
+        match answer {
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(e))) => Err(format!("Not started: {e}")),
+            _ => Err(
+                "The computer did not answer: its helper may be too old for this (update it first)"
+                    .into(),
+            ),
+        }
+    }
+
     /// A helper answered a restart / shut down order (only its own count).
     fn power_answered(&self, machine_id: &str, req: u32, error: Option<String>) {
         let mut waits = self.power_waits.lock().unwrap();
@@ -1120,6 +1180,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/wake", post(api_wake))
         .route("/api/machines/{id}/restart", post(api_restart))
         .route("/api/machines/{id}/shutdown", post(api_shutdown))
+        .route("/api/machines/{id}/ups-test", post(api_ups_test))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
         .route(
@@ -2223,6 +2284,11 @@ pub struct MachineView {
     /// offline (Windows helpers from 0.1.36 on; see `crate::disk_health`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_health: Option<crate::disk_health::DiskReport>,
+    /// The UPS(es) connected to it over USB and their batteries' health,
+    /// from the last reading (Windows helpers from 0.1.59 on; administrators
+    /// only; see `crate::ups`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ups: Option<crate::ups::UpsReport>,
     /// Seconds since this computer was added, only within
     /// [`NEW_COMPUTER_SECS`] (then: "new" in the lists).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2457,6 +2523,7 @@ pub fn only_for_user(o: &mut Overview, uid: &str, name: String) {
         m.stats = None;
         m.load.clear();
         m.disk_health = None;
+        m.ups = None;
         m.up_to_date = true;
         m.updating = false;
         m.update_error = None;
@@ -2539,6 +2606,7 @@ pub fn overview(r: &Relay) -> Overview {
                         None
                     },
                     disk_health: r.disks.lock().unwrap().report(&m.id, now),
+                    ups: r.ups.lock().unwrap().report(&m.id, now),
                     added: added_ago(m.first_seen, now),
                 }
             })
@@ -3265,6 +3333,38 @@ async fn api_power(
     }
 }
 
+/// Start the UPS self-test of a computer (administrators only). Audited
+/// (`ups_test`) whether or not it started.
+async fn api_ups_test(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    if !r.read_store(|s| s.machines.contains_key(&id)) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown computer"})),
+        )
+            .into_response();
+    }
+    let result = r.ups_test(&id).await;
+    let entry = r.api_entry("ups_test", &ext, &headers, &id);
+    match result {
+        Ok(()) => {
+            r.audit.record(entry);
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => {
+            r.audit.record(entry.with("error", e.clone()));
+            bad(e)
+        }
+    }
+}
+
 /// Update every online helper that is older than the published version.
 async fn api_update_all(
     State(r): State<Shared>,
@@ -3381,6 +3481,7 @@ async fn api_remove_machine(
             });
             r.load.lock().unwrap().remove(&id);
             r.with_disks(|d| d.forget(&id));
+            r.forget_ups(&id);
             if let Some(a) = r.agents.lock().unwrap().remove(&id) {
                 let _ = a.tx.send(AgentMsg::Rejected {
                     reason: "removed by administrator".into(),
@@ -3708,6 +3809,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<AgentMsg>(t.as_str()) {
                     Ok(AgentMsg::Preview { req, shots }) => r.preview_arrived(&id, req, shots),
                     Ok(AgentMsg::PowerDone { req, error }) => r.power_answered(&id, req, error),
+                    Ok(AgentMsg::UpsTestDone { req, error }) => r.power_answered(&id, req, error),
                     Ok(AgentMsg::UpdateFailed { version, error, log }) => {
                         let r2 = r.clone();
                         let (machine, v, e) = (id.clone(), version.clone(), error.clone());
@@ -3726,6 +3828,14 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                             let bad = disks.iter().filter(|d| d.health != crate::disk_health::Health::Healthy).count();
                             log::info!("'{name}': health of {} disk(s) ({bad} not reported healthy)", disks.len());
                             r.with_disks(|d| d.record(&id, disks, now_secs()));
+                        }
+                    }
+                    Ok(AgentMsg::Ups { units }) => {
+                        if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
+                            if let Some(u) = units.iter().find(|u| u.on_battery) {
+                                log::info!("'{name}': {} is on battery ({})", u.name(), u.charge_text());
+                            }
+                            r.record_ups(&id, units);
                         }
                     }
                     Ok(AgentMsg::Sleeping) => {

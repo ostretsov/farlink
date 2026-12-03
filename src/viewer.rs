@@ -1867,6 +1867,14 @@ fn paint_tags(p: &egui::Painter, pos: Pos2, tags: &[&Tag], max_w: f32) {
     }
 }
 
+/// What became of the last "Run self-test" (shown next to the button).
+struct UpsTestNote {
+    machine_id: String,
+    at: Instant,
+    text: String,
+    ok: bool,
+}
+
 /// "Restart..." / "Shut down..." clicked: asks before anything happens.
 struct PowerAsk {
     machine_id: String,
@@ -1953,6 +1961,11 @@ pub struct ViewerApp {
     power_ask: Option<PowerAsk>,
     /// Restart / shut down sent: (computer name, what) when the helper took it.
     job_power: Option<Job<(String, PowerAction)>>,
+    /// "Run self-test" waiting for the administrator's yes: (machine id, name).
+    ups_ask: Option<(String, String)>,
+    /// UPS self-test sent to this machine id: done when its helper started it.
+    job_ups_test: Option<(String, Job<()>)>,
+    ups_note: Option<UpsTestNote>,
     /// Computers whose "Locate" icon was clicked: highlighted until then.
     located_until: HashMap<String, Instant>,
     /// A computer just located: scroll the list to it once.
@@ -2037,6 +2050,7 @@ pub fn sample_overview() -> Overview {
         asleep: false,
         activity: online.then(crate::activity::Activity::default),
         disk_health: None,
+        ups: None,
         added: None,
     };
     const G: u64 = 1 << 30;
@@ -2178,6 +2192,45 @@ pub fn sample_overview() -> Overview {
         disks.record("demo-srv", vec![ssd, hdd(57)], now - 3 * 3600);
         for m in [&mut office, &mut anna, &mut srv] {
             m.disk_health = disks.report(&m.machine.id, now);
+        }
+    }
+    // UPS batteries: the office PC's is fine, the server's must be replaced,
+    // Anna's laptop runs on battery right now.
+    {
+        use crate::ups::{TestResult, Ups, UpsStore, demo_ups};
+        const DAY: u64 = 86_400;
+        let mut ups = UpsStore::default();
+        ups.record("demo-office", vec![demo_ups()], now - 400 * DAY);
+        ups.record("demo-office", vec![demo_ups()], now - 60);
+        let worn = |runtime: u32| Ups {
+            model: "CP1350PFCLCD".into(),
+            runtime: Some(runtime),
+            load: Some(31),
+            watts: Some(810),
+            test: Some(TestResult::Error),
+            ..demo_ups()
+        };
+        ups.record("demo-srv", vec![worn(1260)], now - 3 * 365 * DAY - 40 * DAY);
+        ups.record("demo-srv", vec![worn(1180)], now - 200 * DAY);
+        let mut bad = worn(420);
+        bad.replace_battery = true;
+        ups.record("demo-srv", vec![bad], now - 2 * 3600);
+        let cut = Ups {
+            model: "BR700G".into(),
+            maker: "APC".into(),
+            on_battery: true,
+            charge: Some(64),
+            runtime: Some(710),
+            load: Some(18),
+            watts: Some(410),
+            input_volts: Some(0.0),
+            test: None,
+            ..demo_ups()
+        };
+        ups.record("demo-anna", vec![Ups { on_battery: false, charge: Some(100), runtime: Some(1900), ..cut.clone() }], now - 20 * DAY);
+        ups.record("demo-anna", vec![cut], now - 7 * 60);
+        for m in [&mut office, &mut anna, &mut srv] {
+            m.ups = ups.report(&m.machine.id, now);
         }
     }
     let mut o = Overview {
@@ -2348,6 +2401,9 @@ impl ViewerApp {
             job_wake: None,
             power_ask: None,
             job_power: None,
+            ups_ask: None,
+            job_ups_test: None,
+            ups_note: None,
             located_until: HashMap::new(),
             scroll_to: None,
             job_save_shot: None,
@@ -2383,7 +2439,9 @@ impl ViewerApp {
             app.overview = Some(o);
             app.selected = Some("demo-office".into());
             // Hidden switch for checking the disk health card (the server's).
-            let disks_shot = std::env::var_os("FARLINK_SHOT_DISKS").is_some();
+            // FARLINK_SHOT_UPS: its UPS card (a battery to replace).
+            let disks_shot = std::env::var_os("FARLINK_SHOT_DISKS").is_some()
+                || std::env::var_os("FARLINK_SHOT_UPS").is_some();
             if disks_shot {
                 app.selected = Some("demo-srv".into());
             }
@@ -3055,6 +3113,25 @@ impl ViewerApp {
                 Err(e) => self.toast(format!("Not done: {e}")),
             }
             self.refresh(ctx);
+        }
+        if let Some((id, job)) = self.job_ups_test.take() {
+            let mut slot = Some(job);
+            match take_job(&mut slot) {
+                Some(r) => {
+                    let ok = r.is_ok();
+                    self.ups_note = Some(UpsTestNote {
+                        machine_id: id,
+                        at: Instant::now(),
+                        text: match r {
+                            Ok(()) => "Started: the result shows here within a minute".into(),
+                            Err(e) => e,
+                        },
+                        ok,
+                    });
+                    self.refresh(ctx);
+                }
+                None => self.job_ups_test = slot.map(|j| (id, j)),
+            }
         }
         if let Some(r) = take_job(&mut self.job_wake) {
             match r {
@@ -3856,6 +3933,58 @@ impl ViewerApp {
         }
     }
 
+    fn ups_test_dialog(&mut self, ctx: &egui::Context) {
+        let Some((_, name)) = self.ups_ask.as_ref() else {
+            return;
+        };
+        let (mut confirm, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("farlink-ups-test")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(format!("Run the UPS self-test of {name}?")).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label("The UPS runs the computer on its battery for about 10 seconds, then tells whether the battery passed.");
+            ui.label(
+                RichText::new("A worn-out battery may not hold even that long: the computer could switch off, and anything not saved there would be lost.")
+                    .color(AMBER),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Run self-test").strong())).clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if confirm {
+            let Some((id, name)) = self.ups_ask.take() else {
+                return;
+            };
+            if self.demo {
+                self.ups_note = Some(UpsTestNote {
+                    machine_id: id,
+                    at: Instant::now(),
+                    text: format!("{name}'s UPS would test itself now (sample computers stay as they are)"),
+                    ok: true,
+                });
+                return;
+            }
+            let Some(api) = self.api() else { return };
+            let job = spawn_job(ctx, {
+                let id = id.clone();
+                move || api.ups_test(&id)
+            });
+            self.job_ups_test = Some((id, job));
+            self.ups_note = None;
+        } else if cancel {
+            self.ups_ask = None;
+        }
+    }
+
     fn rename_dialog(&mut self, ctx: &egui::Context) {
         let Some(r) = self.renaming.as_mut() else {
             return;
@@ -4359,6 +4488,24 @@ impl ViewerApp {
             self.connect_machine(ctx, m, false);
         }
 
+        if let Some(r) = &mv.ups {
+            ui.add_space(14.0);
+            let note = self
+                .ups_note
+                .as_ref()
+                .filter(|n| n.machine_id == m.id && n.at.elapsed() < Duration::from_secs(120))
+                .map(|n| (n.text.clone(), n.ok));
+            let test = UpsTestButton {
+                busy: self.job_ups_test.as_ref().is_some_and(|(id, _)| *id == m.id),
+                note,
+            };
+            if ups_card(ui, r, mv.online, now_secs(), &test) {
+                self.ups_ask = Some((m.id.clone(), m.name.clone()));
+            }
+            if self.demo && std::env::var_os("FARLINK_SHOT_UPS").is_some() {
+                ui.scroll_to_cursor(Some(egui::Align::Center)); // screenshot of this card
+            }
+        }
         if let Some(s) = mv.stats.as_ref().filter(|_| mv.online) {
             ui.add_space(14.0);
             stats_card(ui, s, &mv.load);
@@ -6277,6 +6424,7 @@ impl eframe::App for ViewerApp {
         self.central(ui);
         self.rename_dialog(&ctx);
         self.power_dialog(&ctx);
+        self.ups_test_dialog(&ctx);
         self.notes_window(&ctx);
         self.tags_window(&ctx);
         self.monitor_windows(&ctx);
@@ -6991,6 +7139,13 @@ fn machine_row(
         let mut part = |text: String, color: Color32| {
             job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
         };
+        let mut cpu_x = x;
+        if let Some(u) = m.ups.as_ref().and_then(|r| r.main()) {
+            // The UPS battery: colour = its health, filled = its charge.
+            let icon = Rect::from_center_size(Pos2::new(x + 8.0, y), Vec2::new(15.0, 9.0));
+            paint_battery(ui, icon, u);
+            cpu_x += 23.0;
+        }
         part(format!("CPU {:.0}%", s.cpu), load_color(s.cpu));
         part("  ·  ".into(), MUTED);
         let mem = if s.mem_total > 0 {
@@ -7006,7 +7161,7 @@ fn machine_row(
             ),
             load_color(mem),
         );
-        paint_job(p, Pos2::new(x, y), job, rect.max.x - x - 10.0);
+        paint_job(p, Pos2::new(cpu_x, y), job, rect.max.x - cpu_x - 10.0);
         y += 17.0;
         if !s.disks.is_empty() {
             let mut job = egui::text::LayoutJob::default();
@@ -7089,6 +7244,9 @@ fn machine_row(
         .map(disk_details)
         .into_iter()
         .collect();
+    if let Some(r) = &m.ups {
+        hover.push(format!("UPS\n{}", r.summary().join("\n")));
+    }
     if let Some(r) = health {
         hover.push(format!(
             "Disk health: {}\n{}",
@@ -7112,6 +7270,205 @@ fn disk_level_color(l: crate::disk_health::Level) -> Color32 {
         Level::Ok => OK,
         Level::Unknown => MUTED,
     }
+}
+
+/// A battery icon in `r`: outline in the UPS's health colour, filled as far
+/// as it is charged; it pulses while the computer runs on it.
+fn paint_battery(ui: &egui::Ui, r: Rect, u: &crate::ups::UpsView) {
+    let p = ui.painter();
+    let mut color = disk_level_color(u.level);
+    if u.ups.on_battery {
+        let t = ui.input(|i| i.time) as f32;
+        color = color.gamma_multiply(0.55 + 0.45 * (t * std::f32::consts::TAU / 1.4).sin().abs());
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    }
+    let body = Rect::from_min_max(r.min, Pos2::new(r.max.x - 2.0, r.max.y));
+    p.rect_stroke(body, CornerRadius::same(2), Stroke::new(1.3, color), egui::StrokeKind::Inside);
+    p.rect_filled(
+        Rect::from_center_size(Pos2::new(r.max.x - 1.0, r.center().y), Vec2::new(2.0, r.height() * 0.45)),
+        CornerRadius::ZERO,
+        color,
+    );
+    let charge = u.ups.charge.map_or(1.0, |c| c as f32 / 100.0).clamp(0.0, 1.0);
+    let inner = body.shrink(2.4);
+    if charge > 0.0 {
+        let fill = Rect::from_min_size(inner.min, Vec2::new(inner.width() * charge.max(0.12), inner.height()));
+        p.rect_filled(fill, CornerRadius::same(1), color);
+    }
+}
+
+/// The UPS card's self-test button: sending, and what became of it.
+struct UpsTestButton {
+    busy: bool,
+    /// (text, started fine) of the last click, for a while.
+    note: Option<(String, bool)>,
+}
+
+/// Self-test result in words and colour.
+fn test_text(t: Option<crate::ups::TestResult>) -> (&'static str, Color32) {
+    use crate::ups::TestResult;
+    match t {
+        Some(TestResult::Passed) => ("passed", OK),
+        Some(TestResult::Warning) => ("passed with a warning", AMBER),
+        Some(TestResult::Error) => ("FAILED", DANGER),
+        Some(TestResult::InProgress) => ("running now…", ACCENT),
+        Some(t) => (t.label(), MUTED),
+        None => ("not reported by this UPS", MUTED),
+    }
+}
+
+/// Every UPS connected to the computer: battery health, charge, power cuts,
+/// and "Run self-test" with its result beside it. `true` = the button was
+/// clicked.
+fn ups_card(
+    ui: &mut egui::Ui,
+    r: &crate::ups::UpsReport,
+    online: bool,
+    now: u64,
+    test: &UpsTestButton,
+) -> bool {
+    use crate::disk_health::Level;
+    use crate::ups::{level_label, minutes_text};
+    let mut clicked = false;
+    card(ui, f32::INFINITY, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("UPS").size(16.0).strong());
+            let when = if online {
+                "read every 15 s".to_string()
+            } else {
+                format!("last read {} ago", human_duration(now.saturating_sub(r.checked)))
+            };
+            ui.label(RichText::new(when).color(MUTED));
+        });
+        match r.level {
+            Level::Replace => {
+                ui.label(RichText::new("Replace the battery marked red now: it may not carry the computer through a power cut.").color(DANGER));
+            }
+            Level::Watch => {
+                ui.label(RichText::new("Keep an eye on the battery marked yellow and plan to replace it.").color(AMBER));
+            }
+            _ => {}
+        }
+        for u in &r.units {
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let x = &u.ups;
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(Vec2::new(20.0, 12.0), Sense::hover());
+                paint_battery(ui, icon.shrink2(Vec2::new(1.0, 1.0)), u);
+                ui.label(RichText::new(x.name()).strong());
+                let mut about = Vec::new();
+                if let Some(w) = x.watts {
+                    about.push(format!("{w} W"));
+                }
+                if !x.serial.is_empty() {
+                    about.push(format!("serial {}", x.serial));
+                }
+                ui.label(RichText::new(about.join(" · ")).color(MUTED));
+            });
+            let indent = |ui: &mut egui::Ui, text: RichText| {
+                ui.horizontal(|ui| {
+                    ui.add_space(26.0);
+                    ui.label(text);
+                });
+            };
+            if x.on_battery {
+                let since = u
+                    .on_battery_since
+                    .map(|t| format!(" for {}", human_duration(now.saturating_sub(t))))
+                    .unwrap_or_default();
+                indent(ui, RichText::new(format!("No mains power: running on battery{since} · {}", x.charge_text())).color(AMBER).strong());
+            }
+            let mut facts = vec![level_label(u.level).to_string()];
+            if !x.on_battery {
+                if let Some(c) = x.charge {
+                    facts.push(format!("charged {c}%{}", if x.charging { " (charging)" } else { "" }));
+                }
+                if let Some(rt) = x.runtime {
+                    facts.push(format!("lasts about {}", minutes_text(rt)));
+                }
+            }
+            if let Some(l) = x.load {
+                facts.push(format!("load {l}%"));
+            }
+            if let Some(v) = x.input_volts.filter(|_| !x.on_battery) {
+                facts.push(format!("mains {v:.0} V"));
+            }
+            if let Some(t) = x.temp {
+                facts.push(format!("{t:.0} °C"));
+            }
+            indent(ui, RichText::new(facts.join(" · ")).color(MUTED));
+            let mut more = Vec::new();
+            if let Some((cur, then, share)) = u.runtime_trend {
+                more.push(if share < 0.95 {
+                    format!(
+                        "runtime at full charge was {}, now {} ({:.0}%)",
+                        minutes_text(then),
+                        minutes_text(cur),
+                        share * 100.0
+                    )
+                } else {
+                    format!("runtime at full charge steady ({})", minutes_text(cur))
+                });
+            }
+            more.push(format!("first seen {} ago", human_duration(now.saturating_sub(u.first_seen))));
+            indent(ui, RichText::new(more.join(" · ")).color(MUTED));
+            // The self-test: button, then its result right beside it.
+            ui.horizontal(|ui| {
+                ui.add_space(26.0);
+                let why_not = if !online {
+                    Some("The computer is offline".to_string())
+                } else {
+                    crate::ups::may_start_test(std::slice::from_ref(x)).err()
+                };
+                let b = egui::Button::new("Run self-test...");
+                let resp = ui.add_enabled(why_not.is_none() && !test.busy, b);
+                let resp = match &why_not {
+                    Some(w) => resp.on_disabled_hover_text(format!("Not now: {w}")),
+                    None => resp.on_hover_text("The UPS runs the computer on its battery for about 10 s and checks it (asks first)"),
+                };
+                if resp.clicked() {
+                    clicked = true;
+                }
+                if test.busy || x.test == Some(crate::ups::TestResult::InProgress) {
+                    ui.spinner();
+                }
+                let (word, color) = test_text(x.test);
+                ui.label(RichText::new("Self-test:").color(MUTED));
+                ui.label(RichText::new(word).color(color).strong());
+                if let Some(at) = u.test_at.filter(|_| x.test != Some(crate::ups::TestResult::InProgress)) {
+                    ui.label(RichText::new(format!("{} ago", human_duration(now.saturating_sub(at)))).color(MUTED));
+                }
+            });
+            if let Some((text, ok)) = &test.note {
+                indent(ui, RichText::new(text).color(if *ok { MUTED } else { DANGER }));
+            }
+            let cuts = &u.outages;
+            if !cuts.is_empty() {
+                let last = cuts[0];
+                let lowest = last.lowest.map(|l| format!(", down to {l}%")).unwrap_or_default();
+                indent(
+                    ui,
+                    RichText::new(format!(
+                        "{} power cut{} in {} days · last {} ago, {} on battery{lowest}",
+                        cuts.len(),
+                        if cuts.len() == 1 { "" } else { "s" },
+                        crate::ups::OUTAGE_DAYS,
+                        human_duration(now.saturating_sub(last.start)),
+                        minutes_text(last.secs as u32),
+                    ))
+                    .color(MUTED),
+                );
+            }
+            for why in &u.reasons {
+                indent(ui, RichText::new(why).color(match u.level {
+                    Level::Unknown | Level::Ok => MUTED,
+                    l => disk_level_color(l),
+                }));
+            }
+        }
+    });
+    clicked
 }
 
 /// Every physical disk with its health, from the helper's last check (also

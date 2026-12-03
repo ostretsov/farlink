@@ -60,6 +60,29 @@ computer is offline), in the web admin and through MCP (`list_computers`, `disk_
 Many disks still die without warning, so this is no replacement for backups. Linux computers don't report
 disk health yet.
 
+### UPS battery health
+
+Connect the **USB cable** from a UPS (CyberPower, APC, Eaton… any UPS that shows up in Windows as
+"HID UPS Battery") to the computer it powers. The helper on a **Windows** computer then reads it every 15 s:
+charge, runtime left, load, mains voltage, whether it runs on battery, the UPS's own "replace battery" flag
+and the result of its last self-test (CyberPower's battery voltage and battery date are known to be wrong,
+so they are not used). The server keeps per UPS the day it was first seen, the runtime at full charge once a
+day (with the load) and every power cut. Administrators see it in the app (a battery in front of *CPU* in the
+list: its colour is the battery's health, its fill the charge, blinking during a power cut; a **UPS** card in
+the details, right above *System*), in the web admin and through MCP (`list_computers`, `ups_status`):
+
+* **Replace battery** (red): the UPS asks for a new battery, the battery failed the UPS's self-test, or the
+  runtime at full charge fell to half of what it was at a similar load.
+* **Watch** (yellow): a self-test warning, runtime down to 70 %, less than 3 minutes at full charge with a
+  light load, in use for 3 years or more (batteries last 3–5), or an overloaded UPS.
+
+**Run self-test...** in the UPS card (or MCP `ups_self_test`) starts the UPS's quick test after asking:
+the UPS runs the computer on its battery for about 10 seconds, so a worn-out battery may switch the computer
+off. It is refused during a power cut, while a test runs or with a battery under 50 %; the result shows right
+next to the button within a minute, and the click is in the audit log (`ups_test`). Many UPSes never test
+themselves after the first days, so run it now and then: until then "healthy" only means "nothing known
+against it". Linux computers don't report UPSes yet.
+
 ### Audit log
 
 The server records who connected to which computer and what they did there: connections (who, from
@@ -210,6 +233,8 @@ Claude Code, Claude Desktop or any other MCP client can work on your computers t
 | `list_files`, `read_file`, `write_file`, `make_folder` | Folders and text files on the remote computer |
 | `upload_file`, `download_file` | Files between the remote computer and the computer the MCP server runs on |
 | `disk_health` | Health of the disks of one or every computer, worst first: verdict, reasons, wear, temperature, errors (see [Disk health](#disk-health)) |
+| `ups_status` | The UPS of one or every computer, worst first: battery verdict and why, charge, runtime, load, power cuts, last self-test (see [UPS battery health](#ups-battery-health)) |
+| `ups_self_test` | Start a UPS's quick self-test and wait for the result (the computer runs ~10 s on the battery) |
 | `wake_computer` | Wake a sleeping computer (Wake-on-LAN, see [Waking sleeping computers](#waking-sleeping-computers-wake-on-lan)) |
 | `audit_log` | Who connected where and what they did (see [Audit log](#audit-log)), filtered by computer, days and text. **Administrator only** |
 | `download_audit_logs` | The audit log's files, saved here to search with `zgrep`/`jq`. **Administrator only** |
@@ -219,7 +244,7 @@ Files are never overwritten (a copy gets "(2)" added).
 A computer's connection closes after 2 minutes without a tool call, so it leaves the *Connected now*
 list (the next call reconnects, in the same shell folder).
 `--read-only` keeps only the tools that look: `list_computers`, `disk_health`, `screenshot`, `list_files`, `read_file`,
-`download_file`, `audit_log`, `download_audit_logs`.
+`download_file`, `ups_status`, `audit_log`, `download_audit_logs`.
 
 **Signing in** (the first one found is used):
 
