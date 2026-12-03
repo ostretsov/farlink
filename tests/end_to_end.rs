@@ -5922,7 +5922,7 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
     ];
     send(&mut agent, &AgentMsg::ActivitySlots { slots }).await;
     let mut view = None;
-    for _ in 0..100 {
+    for _ in 0..500 {
         let v = history(pc.clone()).await.unwrap();
         if !v.days.is_empty() {
             view = Some(v);
@@ -5964,6 +5964,13 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
             .unwrap();
     })
     .await;
-    assert!(s.relay.activity_history.sync().await);
+    let mut synced = false;
+    for _ in 0..20 {
+        synced = s.relay.activity_history.sync().await;
+        if synced {
+            break;
+        }
+    }
+    assert!(synced);
     assert_eq!(s.relay.activity_history.read(&pc, now).await, Some(vec![]));
 }

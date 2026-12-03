@@ -871,6 +871,7 @@ mod tests {
         // Sent again after a lost connection, and the same slot after a
         // helper restart with fewer keys: the bigger number stays.
         h.record("pc1", vec![slot(t0, 60, 5), slot(t0 + 600, 60, 3)], now);
+        assert!(settled(&h).await);
         let got = h.read("pc1", now).await.unwrap();
         assert_eq!(got, vec![slot(t0, 60, 5), slot(t0 + 600, 60, 7)]);
         h.forget("pc1");
@@ -879,6 +880,7 @@ mod tests {
         drop(h);
         // Survives a relay restart.
         let h = History::open(dir.join(FILE));
+        assert!(settled(&h).await);
         assert_eq!(h.read("pc2", now).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -928,6 +930,7 @@ mod tests {
         std::fs::write(&path, vec![0x5au8; 64 * 1024]).unwrap();
         let h = History::open(path.clone());
         h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
+        assert!(settled(&h).await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let head = std::fs::read(&path).unwrap();
         assert!(head.starts_with(b"SQLite format 3\0"));
@@ -946,6 +949,7 @@ mod tests {
         }
         let h = History::open(path.clone());
         h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
+        assert!(settled(&h).await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -965,6 +969,7 @@ mod tests {
         }
         assert_eq!(h.read("pc1", t0 + 600).await, None, "this read fails…");
         h.record("pc1", vec![slot(t0 + 600, 0, 4)], t0 + 1200);
+        assert!(settled(&h).await);
         assert_eq!(
             h.read("pc1", t0 + 1200).await.unwrap().len(),
             1,
@@ -992,6 +997,7 @@ mod tests {
         std::fs::remove_dir_all(&path).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
+        assert!(settled(&h).await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
