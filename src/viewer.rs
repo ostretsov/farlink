@@ -2509,9 +2509,13 @@ impl ViewerApp {
         }
         while let Some(req) = self.later_starts.as_ref().and_then(|rx| rx.try_recv().ok()) {
             use crate::instance::AppRequest;
-            self.show_window(ctx);
-            if let AppRequest::Open(link) = req {
-                self.open_link(ctx, &link);
+            match req {
+                AppRequest::Quit => quit_app(ctx),
+                AppRequest::Show => self.show_window(ctx),
+                AppRequest::Open(link) => {
+                    self.show_window(ctx);
+                    self.open_link(ctx, &link);
+                }
             }
         }
         let status = self.tray.as_ref().map(Tray::status);
@@ -3407,9 +3411,15 @@ impl ViewerApp {
         let tip = "Let Claude Desktop use your computers through Farlink, as the account \
                    signed in here: list them, look at screens, click and type, move files.\n\
                    Adds Farlink to Claude Desktop's settings; restart Claude Desktop afterwards.";
-        if !bar_text(ui, "Connect to Claude Desktop", ACCENT, false, Sense::click())
-            .on_hover_text(tip)
-            .clicked()
+        if !bar_text(
+            ui,
+            "Connect to Claude Desktop",
+            ACCENT,
+            false,
+            Sense::click(),
+        )
+        .on_hover_text(tip)
+        .clicked()
         {
             return;
         }
@@ -4181,7 +4191,10 @@ impl ViewerApp {
                     // Click the name to copy it (handy to name the computer to
                     // an assistant using `farlink mcp`).
                     let name = ui
-                        .add(egui::Label::new(RichText::new(&m.name).size(24.0).strong()).sense(Sense::click()))
+                        .add(
+                            egui::Label::new(RichText::new(&m.name).size(24.0).strong())
+                                .sense(Sense::click()),
+                        )
                         .on_hover_cursor(egui::CursorIcon::Copy)
                         .on_hover_text("Click to copy the name");
                     if name.clicked() {
@@ -9611,7 +9624,10 @@ mod tests {
         frame(&mut app, vec![button(true)]);
         let out = frame(&mut app, vec![button(false)]);
         assert_eq!(copied(&out), Some(m.name.clone()));
-        assert_eq!(app.toast.as_ref().map(|(t, _)| t.as_str()), Some("Name copied"));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Name copied")
+        );
     }
 
     #[test]

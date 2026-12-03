@@ -8,6 +8,8 @@
 //! farlink --tray                  # start hidden in the tray (at login)
 //! farlink mcp [--server URL]      # MCP server for AI assistants (stdin/stdout)
 //! farlink version                 # print the version and exit
+//! farlink --portable              # Windows: run from here, don't install
+//! farlink uninstall               # Windows: remove the installed app
 //! ```
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -25,6 +27,21 @@ fn main() -> eframe::Result<()> {
         println!("{}", farlink::VERSION);
         return Ok(());
     }
+    if args.command() == Some("uninstall") {
+        if let Err(e) = farlink::app_install::uninstall() {
+            eprintln!("farlink uninstall: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    // Windows: a downloaded app installs itself and starts the installed one.
+    farlink::app_install::at_start(
+        (cfg!(debug_assertions) && std::env::var_os(farlink::app_install::IN_DEBUG_ENV).is_none())
+            || args.has(farlink::app_install::PORTABLE_SWITCH)
+            || args.has("demo")
+            || args.get("screenshot").is_some()
+            || args.command() == Some("mcp"),
+    );
     run_newer_copy();
     if args.command() == Some("mcp") {
         // stdout carries the protocol: messages go to stderr only.
@@ -47,7 +64,10 @@ fn main() -> eframe::Result<()> {
     } else {
         match only_app(&opts) {
             Some(lock) => lock,
-            None => return Ok(()),
+            None => {
+                farlink::app_install::finish();
+                return Ok(());
+            }
         }
     };
     run(opts, lock)

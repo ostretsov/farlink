@@ -73,6 +73,8 @@ pub enum AppRequest {
     Show,
     /// Show the main window and open this temporary link.
     Open(String),
+    /// Close the app for good (the uninstaller is about to remove it).
+    Quit,
 }
 
 /// Result of [`AppLock::take`].
@@ -166,6 +168,7 @@ impl AppLock {
         let line = match req {
             AppRequest::Show => "show".to_string(),
             AppRequest::Open(link) => format!("open {}", link.replace(['\r', '\n'], "")),
+            AppRequest::Quit => "quit".to_string(),
         };
         s.write_all(format!("{}\n{line}\n", c.secret).as_bytes())?;
         s.flush()
@@ -192,7 +195,7 @@ fn parse_contact(text: &str) -> Option<Contact> {
     Some(Contact { pid, port, secret })
 }
 
-/// One request: the secret on the first line, `show` / `open LINK` on the
+/// One request: the secret on the first line, `show` / `open LINK` / `quit` on the
 /// second. Anything else (or too slow, or too long) is ignored.
 fn read_request(stream: std::net::TcpStream, secret: &str) -> Option<AppRequest> {
     use std::io::BufRead;
@@ -213,6 +216,7 @@ fn read_request(stream: std::net::TcpStream, secret: &str) -> Option<AppRequest>
 fn parse_request(line: &str) -> Option<AppRequest> {
     match line.split_once(' ') {
         None if line == "show" => Some(AppRequest::Show),
+        None if line == "quit" => Some(AppRequest::Quit),
         Some(("open", link)) if !link.trim().is_empty() => {
             Some(AppRequest::Open(link.trim().to_string()))
         }
@@ -331,12 +335,13 @@ mod tests {
     #[test]
     fn requests_are_read_strictly() {
         assert_eq!(parse_request("show"), Some(AppRequest::Show));
+        assert_eq!(parse_request("quit"), Some(AppRequest::Quit));
         assert_eq!(
             parse_request("open https://x/g/t"),
             Some(AppRequest::Open("https://x/g/t".into()))
         );
         assert_eq!(parse_request("open "), None);
-        assert_eq!(parse_request("quit"), None);
+        assert_eq!(parse_request("quit now"), None);
         assert!(parse_contact("12 345 abc").is_some());
         assert!(parse_contact("12 abc").is_none());
     }

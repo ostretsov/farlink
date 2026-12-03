@@ -1152,8 +1152,7 @@ pub fn router(relay: Shared) -> Router {
 }
 
 /// What a person signed in through `farlink mcp` is told.
-pub const MCP_ADMINS_ONLY: &str =
-    "Farlink for AI assistants (MCP) is for administrators only";
+pub const MCP_ADMINS_ONLY: &str = "Farlink for AI assistants (MCP) is for administrators only";
 
 /// `farlink mcp` is for administrators only: an API call that says it comes
 /// from it (`net::CLIENT_HEADER`) with a person's sign-in is refused. The
@@ -1166,16 +1165,18 @@ async fn no_mcp_for_people(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if client_kind(req.headers()) == "mcp"
-        && matches!(who(&r, req.headers()), Some(Who::User(_)))
-    {
+    if client_kind(req.headers()) == "mcp" && matches!(who(&r, req.headers()), Some(Who::User(_))) {
         return mcp_refused();
     }
     next.run(req).await
 }
 
 fn mcp_refused() -> Response {
-    (StatusCode::FORBIDDEN, Json(json!({"error": MCP_ADMINS_ONLY}))).into_response()
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": MCP_ADMINS_ONLY})),
+    )
+        .into_response()
 }
 
 /// Browser protections on every answer: no framing (clickjacking), scripts
@@ -1468,7 +1469,7 @@ async fn app_download_page() -> Html<String> {
                 "{{TEXT}}",
                 "</p><p><a class=\"btn primary\" href=\"/download/x86_64-pc-windows-gnu/farlink.exe\">Farlink for Windows</a> \
                  <a class=\"btn\" href=\"/download/x86_64-unknown-linux-gnu/farlink\">Farlink for Linux</a></p>\
-                 <p class=\"muted\">Sign in with the server address and your sign-in name and password. You can also use this web page instead.",
+                 <p class=\"muted\">On Windows, open the downloaded file once: it installs itself (Start menu, Desktop, starts at login) and removes the download. Sign in with the server address and your sign-in name and password. You can also use this web page instead.",
             ),
     )
 }

@@ -189,6 +189,12 @@ sudo farlink-server publish 0.2.0 ./releases --config /etc/farlink-server/config
 Every connected computer downloads it, checks its fingerprint (SHA-256) and restarts itself — no questions asked.
 The desktop app updates itself on its next start.
 
+On Windows the desktop app installs itself the first time it is started: the downloaded `farlink.exe`
+copies itself to `%LOCALAPPDATA%\Programs\Farlink` (no administrator needed), adds Farlink to the Start
+menu and the Desktop and to Settings › Apps (uninstall there, or `farlink uninstall`), starts at login,
+and removes the downloaded file. Settings and sign-ins stay when it is uninstalled. `farlink --portable`
+runs it from where it is instead.
+
 ## 5. Let Claude use your computers (MCP)
 
 `farlink mcp` is an [MCP](https://modelcontextprotocol.io) server built into the desktop app. With it,
@@ -263,7 +269,7 @@ By hand: Settings → Developer → *Edit Config* opens `claude_desktop_config.j
 }
 ```
 
-On Windows put the full path in `command` (for example `C:\\Users\\you\\farlink.exe`). Restart Claude Desktop;
+On Windows put the full path in `command` (for example `C:\\Users\\you\\AppData\\Local\\Programs\\Farlink\\farlink.exe`). Restart Claude Desktop;
 Farlink's tools appear under the tools (🔨) button. Leave out `env` if you are signed in in the app on that computer.
 
 ### Other MCP clients

@@ -180,7 +180,14 @@ impl Mcp {
     /// Answers `initialize` and `tools/list` at once; signs in (with `args`,
     /// see [`Login::find`]) on the first tool call.
     pub fn later(args: crate::util::Args, read_only: bool) -> Mcp {
-        let mut mcp = Mcp::new(Api { server: String::new(), token: String::new() }, true, read_only);
+        let mut mcp = Mcp::new(
+            Api {
+                server: String::new(),
+                token: String::new(),
+            },
+            true,
+            read_only,
+        );
         mcp.sign_in_later = Some(args);
         mcp
     }
@@ -191,8 +198,8 @@ impl Mcp {
             return Ok(());
         };
         let login = Login::find(args)?;
-        let fresh = Mcp::connect(login, self.read_only)
-            .context("Cannot sign in to the Farlink server")?;
+        let fresh =
+            Mcp::connect(login, self.read_only).context("Cannot sign in to the Farlink server")?;
         log::info!("farlink MCP server signed in to {}", fresh.api.server);
         self.api = fresh.api;
         self.login = fresh.login;
@@ -2132,17 +2139,32 @@ mod tests {
             .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
             .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "farlink");
-        assert!(m.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
-        assert_eq!(m.handle(json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap()["result"], json!({}));
-        let tools = m.handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert!(
+            m.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .is_none()
+        );
+        assert_eq!(
+            m.handle(json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+                .unwrap()["result"],
+            json!({})
+        );
+        let tools = m
+            .handle(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .unwrap();
         let names: Vec<&str> = tools["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert!(names.contains(&"list_computers") && !names.contains(&"click"), "read-only: {names:?}");
-        assert!(started.elapsed() < Duration::from_secs(1), "no network on the way");
+        assert!(
+            names.contains(&"list_computers") && !names.contains(&"click"),
+            "read-only: {names:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "no network on the way"
+        );
         assert!(m.sign_in_later.is_some(), "not signed in yet");
     }
 

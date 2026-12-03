@@ -647,7 +647,10 @@ async fn people_cannot_use_mcp() {
         let mut p = McpProcess::start(
             &base,
             &app,
-            &[("FARLINK_PASSWORD", "anna-pass-1"), ("FARLINK_USER", "anna")],
+            &[
+                ("FARLINK_PASSWORD", "anna-pass-1"),
+                ("FARLINK_USER", "anna"),
+            ],
         );
         p.initialize();
         let (err, text) = p.list_computers();
@@ -667,13 +670,18 @@ async fn people_cannot_use_mcp() {
 
     // A screen connection labelled MCP is refused; the same one from the app is not.
     let ws = s.url.replace("http://", "ws://");
-    let refused = connect_async(format!("{ws}/ws/view/{id}?token={token}&view_only=1&client=mcp")).await;
+    let refused = connect_async(format!(
+        "{ws}/ws/view/{id}?token={token}&view_only=1&client=mcp"
+    ))
+    .await;
     match refused {
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status().as_u16(), 403),
         other => panic!("screen connection as MCP: {:?}", other.map(|_| ())),
     }
     assert!(
-        connect_async(format!("{ws}/ws/view/{id}?token={token}&view_only=1")).await.is_ok(),
+        connect_async(format!("{ws}/ws/view/{id}?token={token}&view_only=1"))
+            .await
+            .is_ok(),
         "her own computer from the app"
     );
 }
@@ -782,7 +790,12 @@ impl McpProcess {
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let lines = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
-        McpProcess { child, stdin, lines, next_id: 0 }
+        McpProcess {
+            child,
+            stdin,
+            lines,
+            next_id: 0,
+        }
     }
 
     fn ask(&mut self, method: &str, params: Value) -> Value {
@@ -802,21 +815,32 @@ impl McpProcess {
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
         );
-        assert!(started.elapsed() < Duration::from_secs(5), "initialize waited");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "initialize waited"
+        );
         reply
     }
 
     /// (is an error, text)
     fn list_computers(&mut self) -> (bool, String) {
-        let r = self.ask("tools/call", json!({"name": "list_computers", "arguments": {}}));
+        let r = self.ask(
+            "tools/call",
+            json!({"name": "list_computers", "arguments": {}}),
+        );
         (
             r["result"]["isError"].as_bool().unwrap(),
-            r["result"]["content"][0]["text"].as_str().unwrap().to_string(),
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
         )
     }
 
     fn finish(self) {
-        let McpProcess { mut child, stdin, .. } = self;
+        let McpProcess {
+            mut child, stdin, ..
+        } = self;
         drop(stdin);
         assert!(child.wait().unwrap().success(), "ends when stdin ends");
     }

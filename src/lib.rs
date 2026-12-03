@@ -9,6 +9,7 @@
 
 pub mod activity;
 pub mod announce;
+pub mod app_install;
 pub mod audio;
 pub mod audit;
 pub mod autostart;

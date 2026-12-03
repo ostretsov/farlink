@@ -95,6 +95,24 @@ pub const TRY_RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(30
 /// that can't run here (a library missing, damaged, blocked) is found out
 /// before it replaces the one that works.
 pub fn starts_and_answers(program: &Path, want: &str) -> Result<()> {
+    let (said, err) = run_version(program)?;
+    if said != want {
+        bail!(
+            "it says it is version {said:?}, not {want}{}",
+            program_output("", &err)
+        );
+    }
+    Ok(())
+}
+
+/// The version `program version` prints (it must start and answer within
+/// [`TRY_RUN_LIMIT`]).
+pub fn program_version(program: &Path) -> Result<String> {
+    Ok(run_version(program)?.0)
+}
+
+/// Runs `program version`: what it printed (trimmed) and its error output.
+fn run_version(program: &Path) -> Result<(String, String)> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
@@ -163,14 +181,7 @@ pub fn starts_and_answers(program: &Path, want: &str) -> Result<()> {
             program_output(&out, &err)
         );
     }
-    let said = out.trim();
-    if said != want {
-        bail!(
-            "it says it is version {said:?}, not {want}{}",
-            program_output("", &err)
-        );
-    }
-    Ok(())
+    Ok((out.trim().to_string(), err))
 }
 
 /// What a Windows exit code of a program that could not start means.

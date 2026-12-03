@@ -119,6 +119,53 @@ pub fn connect(folders: &[PathBuf], exe: &Path) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
+/// The app moved from `old` to `new` (installed itself): every Farlink entry
+/// that ran `old` now runs `new`, so Claude Desktop keeps working. Files that
+/// don't name `old` (or aren't JSON) are left as they are. Returns the files
+/// changed.
+pub fn repoint(folders: &[PathBuf], old: &Path, new: &Path) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    for dir in folders {
+        let file = dir.join(CONFIG_FILE);
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        let Ok(mut cfg) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(servers) = cfg.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let mut any = false;
+        for entry in servers.values_mut() {
+            let runs_old = entry
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| same_path(Path::new(c), old));
+            if runs_old {
+                entry["command"] = Value::String(new.to_string_lossy().into_owned());
+                any = true;
+            }
+        }
+        if any {
+            match crate::config::save_json(&file, &cfg) {
+                Ok(()) => changed.push(file),
+                Err(e) => log::warn!("{}: {e:#}", file.display()),
+            }
+        }
+    }
+    changed
+}
+
+/// Windows paths ignore case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 fn add_entry(file: &Path, exe: &Path) -> Result<()> {
     let mut cfg = match std::fs::read(file) {
         Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Value::Object(Map::new()),
@@ -165,7 +212,11 @@ mod tests {
     #[test]
     fn connecting_keeps_other_settings_and_is_then_seen() {
         let dir = temp_dir("keep");
-        let exe = dir.join(if cfg!(windows) { "farlink.exe" } else { "farlink" });
+        let exe = dir.join(if cfg!(windows) {
+            "farlink.exe"
+        } else {
+            "farlink"
+        });
         std::fs::write(&exe, b"").unwrap();
         let file = dir.join(CONFIG_FILE);
         std::fs::write(
@@ -201,6 +252,36 @@ mod tests {
         std::fs::write(dir.join(CONFIG_FILE), "  \n").unwrap();
         connect(&[dir.clone()], Path::new("farlink")).unwrap();
         assert!(has_farlink(&dir.join(CONFIG_FILE)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_moved_app_is_followed() {
+        let dir = temp_dir("moved");
+        let file = dir.join(CONFIG_FILE);
+        let old = dir.join("Desktop").join("farlink.exe");
+        let new = dir.join("Programs").join("farlink.exe");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&json!({"mcpServers": {
+                "farlink": {"command": old.to_string_lossy(), "args": ["mcp"]},
+                "other": {"command": "npx", "args": ["x"]}
+            }}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            repoint(std::slice::from_ref(&dir), &old, &new),
+            vec![file.clone()]
+        );
+        let cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            cfg["mcpServers"]["farlink"]["command"],
+            new.to_string_lossy().as_ref()
+        );
+        assert_eq!(cfg["mcpServers"]["other"]["command"], "npx");
+        // Nothing names the old place any more: nothing written.
+        assert!(repoint(std::slice::from_ref(&dir), &old, &new).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

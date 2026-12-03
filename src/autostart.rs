@@ -33,6 +33,11 @@ pub fn refresh(exe: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Whether the entry (enabled or not) starts `exe`.
+pub fn points_at(exe: &Path) -> bool {
+    imp::read().is_some_and(|entry| entry.contains(&command(exe)))
+}
+
 /// The command that starts `exe` hidden in the tray.
 pub fn command(exe: &Path) -> String {
     format!("{} {TRAY_SWITCH}", quote(&exe.to_string_lossy()))
