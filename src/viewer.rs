@@ -4506,13 +4506,6 @@ impl ViewerApp {
             self.connect_machine(ctx, m, false);
         }
 
-        if self.overview.as_ref().is_none_or(|o| o.role == "admin") {
-            ui.add_space(14.0);
-            self.history_card(ctx, ui, &m.id);
-            if self.demo && std::env::var_os("FARLINK_SHOT_HISTORY").is_some() {
-                ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of this card
-            }
-        }
 
         if let Some(r) = &mv.ups {
             ui.add_space(14.0);
@@ -4540,6 +4533,14 @@ impl ViewerApp {
             ui.add_space(14.0);
             disk_health_card(ui, r, now_secs());
             if self.demo && std::env::var_os("FARLINK_SHOT_DISKS").is_some() {
+                ui.scroll_to_cursor(Some(egui::Align::Center)); // screenshot of this card
+            }
+        }
+
+        if self.overview.as_ref().is_none_or(|o| o.role == "admin") {
+            ui.add_space(14.0);
+            self.history_card(ctx, ui, &m.id);
+            if self.demo && std::env::var_os("FARLINK_SHOT_HISTORY").is_some() {
                 ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of this card
             }
         }
