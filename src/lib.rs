@@ -8,6 +8,7 @@
 //!   controlled (never controls others) and only connects out to the relay.
 
 pub mod activity;
+pub mod activity_history;
 pub mod announce;
 pub mod app_install;
 pub mod audio;

@@ -1966,6 +1966,13 @@ pub struct ViewerApp {
     /// UPS self-test sent to this machine id: done when its helper started it.
     job_ups_test: Option<(String, Job<()>)>,
     ups_note: Option<UpsTestNote>,
+    /// When the selected computer is used (administrators; `crate::activity_history`).
+    history: Option<HistoryState>,
+    job_history: Option<Job<(String, crate::activity_history::HistoryView)>>,
+    /// The day-by-day part of the history card is open; `history_all`: every
+    /// day kept, not just the last month.
+    history_open: bool,
+    history_all: bool,
     /// Computers whose "Locate" icon was clicked: highlighted until then.
     located_until: HashMap<String, Instant>,
     /// A computer just located: scroll the list to it once.
@@ -2403,6 +2410,10 @@ impl ViewerApp {
             job_power: None,
             ups_ask: None,
             job_ups_test: None,
+            history: None,
+            job_history: None,
+            history_open: false,
+            history_all: false,
             ups_note: None,
             located_until: HashMap::new(),
             scroll_to: None,
@@ -2442,7 +2453,14 @@ impl ViewerApp {
             // FARLINK_SHOT_UPS: its UPS card (a battery to replace).
             let disks_shot = std::env::var_os("FARLINK_SHOT_DISKS").is_some()
                 || std::env::var_os("FARLINK_SHOT_UPS").is_some();
-            if disks_shot {
+            // FARLINK_SHOT_HISTORY: the Office PC's activity history, day by day.
+            let history_shot = std::env::var_os("FARLINK_SHOT_HISTORY").is_some();
+            app.history_open = history_shot;
+            let disks_shot = disks_shot || history_shot;
+            if history_shot {
+                app.selected = Some("demo-office".into());
+            }
+            if disks_shot && !history_shot {
                 app.selected = Some("demo-srv".into());
             }
             // Hidden switch for checking the preview of a selected computer (no session open).
@@ -4488,6 +4506,14 @@ impl ViewerApp {
             self.connect_machine(ctx, m, false);
         }
 
+        if self.overview.as_ref().is_none_or(|o| o.role == "admin") {
+            ui.add_space(14.0);
+            self.history_card(ctx, ui, &m.id);
+            if self.demo && std::env::var_os("FARLINK_SHOT_HISTORY").is_some() {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of this card
+            }
+        }
+
         if let Some(r) = &mv.ups {
             ui.add_space(14.0);
             let note = self
@@ -4517,6 +4543,58 @@ impl ViewerApp {
                 ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of this card
             }
         }
+    }
+
+    /// "When it is used": the average day of the selected computer and, open
+    /// on a click, every day (fetched now and then; sample data in the demo).
+    fn history_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, machine_id: &str) {
+        use crate::activity_history as hist;
+        match take_job(&mut self.job_history) {
+            Some(Ok((id, view))) => {
+                if let Some(h) = self.history.as_mut().filter(|h| h.machine == id) {
+                    h.view = Some(view);
+                    h.error = None;
+                }
+            }
+            Some(Err(e)) => {
+                if let Some(h) = self.history.as_mut() {
+                    h.error = Some(e);
+                }
+            }
+            None => {}
+        }
+        let stale = self
+            .history
+            .as_ref()
+            .is_none_or(|h| h.machine != machine_id || h.at.elapsed() > HISTORY_REFRESH);
+        if stale && self.job_history.is_none() {
+            let same = self.history.as_ref().is_some_and(|h| h.machine == machine_id);
+            if !same {
+                self.history = Some(HistoryState {
+                    machine: machine_id.to_string(),
+                    view: None,
+                    error: None,
+                    at: Instant::now(),
+                });
+            }
+            let h = self.history.as_mut().unwrap();
+            h.at = Instant::now();
+            if self.demo {
+                let now = now_secs();
+                let offset = if machine_id == "demo-office" { 60 } else { 0 };
+                let days = if machine_id == "demo-office" { hist::KEEP_DAYS } else { 9 };
+                h.view = Some(hist::summarize(&hist::sample_slots(now, days, offset), now));
+            } else if let Some(api) = self.api() {
+                let id = machine_id.to_string();
+                self.job_history = Some(spawn_job(ctx, move || {
+                    api.activity_history(&id).map(|v| (id, v))
+                }));
+            }
+        }
+        let h = self.history.as_ref().filter(|h| h.machine == machine_id);
+        let view = h.and_then(|h| h.view.as_ref());
+        let error = h.and_then(|h| h.error.as_deref());
+        history_card_ui(ui, view, error, &mut self.history_open, &mut self.history_all);
     }
 
     fn grant_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, m: &MachineSummary) {
@@ -6733,6 +6811,214 @@ fn primary(text: &str) -> egui::Button<'static> {
     )
     .fill(ACCENT)
     .min_size(Vec2::new(130.0, 34.0))
+}
+
+/// The activity history of one computer, as fetched.
+struct HistoryState {
+    machine: String,
+    view: Option<crate::activity_history::HistoryView>,
+    error: Option<String>,
+    /// When it was last asked for.
+    at: Instant,
+}
+
+/// The history of the selected computer is asked for again this often.
+const HISTORY_REFRESH: Duration = Duration::from_secs(300);
+/// Days shown when "Day by day" is open, until "Show all" is clicked.
+const HISTORY_MONTH: usize = 31;
+
+/// The history card: the average day as one red-hot bar from 06:00 to
+/// 06:00 (click: day by day below), the quietest two hours, and the days.
+fn history_card_ui(
+    ui: &mut egui::Ui,
+    view: Option<&crate::activity_history::HistoryView>,
+    error: Option<&str>,
+    open: &mut bool,
+    all: &mut bool,
+) {
+    use crate::activity_history::{HistoryView, SLOTS_PER_DAY};
+    card(ui, f32::INFINITY, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("When it is used").size(16.0).strong());
+            if let Some(v) = view.filter(|v| !v.days.is_empty()) {
+                let n = v.days.len();
+                ui.label(
+                    RichText::new(format!(
+                        "average of {n} day{} · its clock ({}) · {:02}:00 to {:02}:00",
+                        if n == 1 { "" } else { "s" },
+                        v.zone(),
+                        v.day_starts_at,
+                        v.day_starts_at
+                    ))
+                    .color(MUTED),
+                );
+            }
+        });
+        let Some(v) = view else {
+            match error {
+                Some(e) => ui.label(RichText::new(e).color(MUTED)),
+                None => ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading...").color(MUTED));
+                }).response,
+            };
+            return;
+        };
+        if v.days.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Nothing recorded yet. Its helper reports mouse and keyboard use every 10 minutes \
+                     (your own administrator sessions don't count, people's do).",
+                )
+                .color(MUTED),
+            );
+            return;
+        }
+        let max = v.profile_max();
+        let profile = activity_strip(ui, 30.0, |i| v.profile.get(i).copied().unwrap_or(0.0), max, |i| {
+            format!(
+                "{}–{} · on average {}\nClick to see every day",
+                HistoryView::slot_time(i),
+                HistoryView::slot_time((i + 1) % SLOTS_PER_DAY),
+                use_text(v.profile.get(i).copied().unwrap_or(0.0))
+            )
+        });
+        if profile.clicked() {
+            *open = !*open;
+        }
+        hour_marks(ui, v.day_starts_at);
+        ui.horizontal(|ui| {
+            match v.quietest_text() {
+                Some(q) => {
+                    ui.label(RichText::new(format!("Quietest 2 hours: {q}")).color(ACCENT).strong());
+                    ui.label(RichText::new("a good time for maintenance").color(MUTED));
+                }
+                None => {
+                    ui.label(RichText::new("No mouse or keyboard use recorded.").color(MUTED));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = if *open { "Hide days" } else { "Day by day" };
+                if ui.button(text).clicked() {
+                    *open = !*open;
+                }
+            });
+        });
+        if !*open {
+            return;
+        }
+        ui.add_space(6.0);
+        let dmax = v.days_max() as f32;
+        let shown = if *all { v.days.len() } else { v.days.len().min(HISTORY_MONTH) };
+        for d in &v.days[..shown] {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(118.0, 14.0), Sense::hover());
+                let weekend = d.weekday == "Sat" || d.weekday == "Sun";
+                ui.painter().text(
+                    r.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{} {}", d.weekday, d.date),
+                    egui::FontId::monospace(11.0),
+                    if weekend { AMBER } else { MUTED },
+                );
+                activity_strip(ui, 14.0, |i| d.slots.get(i).copied().unwrap_or(0) as f32, dmax, |i| {
+                    format!(
+                        "{} {} {}–{} · {}",
+                        d.weekday,
+                        d.date,
+                        HistoryView::slot_time(i),
+                        HistoryView::slot_time((i + 1) % SLOTS_PER_DAY),
+                        use_text(d.slots.get(i).copied().unwrap_or(0) as f32)
+                    )
+                });
+            });
+        }
+        if v.days.len() > HISTORY_MONTH {
+            let text = if *all {
+                "Only the last month".to_string()
+            } else {
+                format!("Show all {} days", v.days.len())
+            };
+            if ui.button(text).clicked() {
+                *all = !*all;
+            }
+        }
+    });
+}
+
+/// "no use" or "activity 120" (key presses + 5 per screen height of mouse).
+fn use_text(score: f32) -> String {
+    if score <= 0.0 {
+        "no use".into()
+    } else {
+        format!("activity {score:.0}")
+    }
+}
+
+/// One day as a bar: a slot per [`crate::activity::SLOT_SECS`], black (no
+/// use) to red (the busiest, `max`), like the OS icon tile. Hover names the slot.
+fn activity_strip(
+    ui: &mut egui::Ui,
+    height: f32,
+    value: impl Fn(usize) -> f32,
+    max: f32,
+    hover: impl Fn(usize) -> String,
+) -> egui::Response {
+    use crate::activity_history::{SLOTS_PER_DAY, level};
+    let w = ui.available_width().max(50.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    let p = ui.painter();
+    let rgb = |l: f32| {
+        let [r, g, b] = crate::activity::activity_rgb(l);
+        Color32::from_rgb(r, g, b)
+    };
+    p.rect_filled(rect, CornerRadius::same(3), rgb(0.0));
+    let sw = w / SLOTS_PER_DAY as f32;
+    for i in 0..SLOTS_PER_DAY {
+        let v = value(i);
+        if v > 0.0 {
+            let x = rect.left() + i as f32 * sw;
+            let r = Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + sw + 0.5, rect.bottom()));
+            p.rect_filled(r.intersect(rect), CornerRadius::ZERO, rgb(level(v, max)));
+        }
+    }
+    p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, LINE), egui::StrokeKind::Outside);
+    let Some(pos) = resp.hover_pos() else {
+        return resp;
+    };
+    let i = (((pos.x - rect.left()) / sw).floor().max(0.0) as usize).min(SLOTS_PER_DAY - 1);
+    let x = rect.left() + i as f32 * sw;
+    p.rect_stroke(
+        Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + sw, rect.bottom())),
+        CornerRadius::ZERO,
+        Stroke::new(1.0, TEXT),
+        egui::StrokeKind::Outside,
+    );
+    let text = hover(i);
+    resp.on_hover_text(text).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Hour labels under a day bar: every 3 hours from the day's start.
+fn hour_marks(ui: &mut egui::Ui, start_hour: u32) {
+    let w = ui.available_width().max(50.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 14.0), Sense::hover());
+    let p = ui.painter();
+    for k in 0..=8u32 {
+        let x = rect.left() + w * k as f32 / 8.0;
+        let align = match k {
+            0 => egui::Align2::LEFT_TOP,
+            8 => egui::Align2::RIGHT_TOP,
+            _ => egui::Align2::CENTER_TOP,
+        };
+        p.text(
+            egui::pos2(x, rect.top()),
+            align,
+            format!("{:02}", (start_hour + 3 * k) % 24),
+            egui::FontId::proportional(11.0),
+            MUTED,
+        );
+    }
 }
 
 fn card(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
@@ -10038,6 +10324,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_history_card_opens_day_by_day_on_a_click() {
+        use crate::activity_history::{HistoryView, sample_slots, summarize};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 3000.0));
+        let frame = |view: Option<&HistoryView>,
+                     error: Option<&str>,
+                     open: &mut bool,
+                     all: &mut bool,
+                     events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| history_card_ui(ui, view, error, open, all));
+            out.textures_delta.clear();
+            drawn_texts(&out)
+        };
+        let click = |p: Pos2| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let has = |texts: &[(String, Pos2)], t: &str| texts.iter().any(|(s, _)| s.contains(t));
+        let (mut open, mut all) = (false, false);
+
+        let t = frame(None, None, &mut open, &mut all, vec![]);
+        assert!(has(&t, "Loading"), "{t:?}");
+        let t = frame(None, Some("The activity history can't be read right now"), &mut open, &mut all, vec![]);
+        assert!(has(&t, "can't be read"), "{t:?}");
+        let empty = summarize(&[], 1_796_083_200);
+        let t = frame(Some(&empty), None, &mut open, &mut all, vec![]);
+        assert!(has(&t, "Nothing recorded yet"), "{t:?}");
+
+        let now = 1_796_083_200; // 2026-12-01
+        let view = summarize(&sample_slots(now, 92, 60), now);
+        assert!(view.days.len() > HISTORY_MONTH);
+        let t = frame(Some(&view), None, &mut open, &mut all, vec![]);
+        assert!(has(&t, "Quietest 2 hours"), "{t:?}");
+        assert!(has(&t, "UTC+1"), "{t:?}");
+        assert!(!has(&t, "2026-11-30"), "days stay closed at first");
+        // A click on the average day (just above its hour labels) opens the days.
+        let (_, hours) = t.iter().find(|(s, _)| s == "12").expect("hour labels");
+        frame(Some(&view), None, &mut open, &mut all, click(*hours - Vec2::new(0.0, 12.0)));
+        assert!(open, "the bar opens the days");
+        let t = frame(Some(&view), None, &mut open, &mut all, vec![]);
+        let days = t.iter().filter(|(s, _)| s.contains(" 2026-")).count();
+        assert_eq!(days, HISTORY_MONTH, "the last month first: {t:?}");
+        assert!(has(&t, "Sun 2026-11-29"), "{t:?}");
+        let label = format!("Show all {} days", view.days.len());
+        let (_, at) = t.iter().find(|(s, _)| *s == label).expect("show all");
+        frame(Some(&view), None, &mut open, &mut all, click(*at));
+        assert!(all);
+        let t = frame(Some(&view), None, &mut open, &mut all, vec![]);
+        let days = t.iter().filter(|(s, _)| s.contains(" 2026-")).count();
+        assert_eq!(days, view.days.len(), "every day kept");
+        assert!(has(&t, "Only the last month"));
     }
 
     #[test]

@@ -10,8 +10,16 @@
 //! [`crate::proto::AgentMsg::Activity`] every [`SEND_EVERY`] when it changed;
 //! the relay keeps it in memory while the helper is connected.
 //!
-//! Input that Farlink itself injects (someone controlling the computer)
-//! does not count: for [`INJECTED_QUIET`] after it, nothing is measured.
+//! Input that an administrator injects through Farlink does not count: for
+//! [`INJECTED_QUIET`] after it, nothing is measured. A person's own session
+//! or a temporary link is someone using the computer, so their input counts
+//! ([`counts_as_use`]).
+//!
+//! For the history (`crate::activity_history` on the relay: when is each
+//! computer busy, to find a quiet maintenance window) the same measurements
+//! are also added up per wall-clock [`SLOT_SECS`] slot ([`SlotBook`]); the
+//! helper sends finished slots as [`crate::proto::AgentMsg::ActivitySlots`]
+//! and keeps them (up to [`MAX_UNSENT_SLOTS`]) while the relay is out of reach.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -116,11 +124,13 @@ impl Meter {
     /// One more look at second `now`. `probe` is `None` when the pointer and
     /// keys could not be read (the next look starts over); `injected`: Farlink
     /// moved the pointer or pressed keys just now, so this look only becomes
-    /// the new starting point.
-    pub fn observe(&mut self, now: u64, probe: Option<Probe>, injected: bool) {
+    /// the new starting point. Returns what this look added: (screen heights,
+    /// key presses).
+    pub fn observe(&mut self, now: u64, probe: Option<Probe>, injected: bool) -> (f64, u32) {
+        let mut added = (0.0, 0);
         let Some(p) = probe else {
             self.last = None;
-            return;
+            return added;
         };
         if let Some(last) = self.last.replace(p)
             && !injected
@@ -135,6 +145,7 @@ impl Meter {
                 .map(|(now, before)| (now & !before).count_ones())
                 .sum();
             if travel > 0.0 || pressed > 0 {
+                added = (travel, pressed);
                 match self.seconds.back_mut() {
                     Some(s) if s.0 == now => {
                         s.1 += travel;
@@ -145,6 +156,7 @@ impl Meter {
             }
         }
         self.forget(now);
+        added
     }
 
     fn forget(&mut self, now: u64) {
@@ -186,6 +198,15 @@ pub fn note_injected() {
     INJECTED_AT.store(epoch().elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
 }
 
+/// Does input injected for this viewer count as someone using the computer?
+/// An administrator's doesn't (looking after a computer is not its normal
+/// use); a person's own session or a temporary link does. An older relay that
+/// doesn't say who connected: not counted.
+pub fn counts_as_use(by: &crate::proto::ConnectedBy) -> bool {
+    use crate::proto::ConnectedBy;
+    matches!(by, ConnectedBy::Person { .. } | ConnectedBy::Link { .. })
+}
+
 /// Did Farlink inject input within [`INJECTED_QUIET`]?
 pub fn injected_recently() -> bool {
     let at = INJECTED_AT.load(Ordering::Relaxed);
@@ -203,6 +224,7 @@ pub trait InputProbe: Send {
 #[derive(Clone)]
 pub struct Watch {
     meter: Arc<Mutex<Meter>>,
+    book: Arc<Mutex<SlotBook>>,
     working: Arc<std::sync::atomic::AtomicBool>,
     start: Instant,
 }
@@ -212,6 +234,7 @@ impl Watch {
     pub fn start(demo: bool) -> Watch {
         let w = Watch {
             meter: Arc::default(),
+            book: Arc::default(),
             working: Arc::default(),
             start: Instant::now(),
         };
@@ -242,6 +265,7 @@ impl Watch {
     /// fails for a minute is opened again).
     fn run(&self, mut probe: Box<dyn InputProbe>) {
         let mut failed_since: Option<Instant> = None;
+        let mut offset = (Instant::now(), local_offset_minutes());
         loop {
             let p = probe.probe();
             if p.is_some() {
@@ -253,10 +277,20 @@ impl Watch {
                 return;
             }
             let now = self.now();
-            self.meter
+            let (mouse, keys) = self
+                .meter
                 .lock()
                 .unwrap()
                 .observe(now, p, injected_recently());
+            if mouse > 0.0 || keys > 0 {
+                if offset.0.elapsed() > Duration::from_secs(60) {
+                    offset = (Instant::now(), local_offset_minutes());
+                }
+                self.book
+                    .lock()
+                    .unwrap()
+                    .add(unix_now(), offset.1, mouse, keys);
+            }
             std::thread::sleep(POLL);
         }
     }
@@ -270,6 +304,152 @@ impl Watch {
         let now = self.now();
         Some(self.meter.lock().unwrap().total(now))
     }
+}
+
+impl Watch {
+    /// Slots of the history that are over, to send to the relay (oldest first).
+    pub fn take_slots(&self) -> Vec<Slot> {
+        self.book.lock().unwrap().take_finished(unix_now())
+    }
+
+    /// Slots that [`Self::take_slots`] gave but could not be sent: kept for
+    /// the next connection.
+    pub fn put_back(&self, slots: Vec<Slot>) {
+        self.book.lock().unwrap().put_back(slots);
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ------------------------------------------------------------ history slots
+
+/// The history counts activity in slots this long (wall clock, from the hour).
+pub const SLOT_SECS: u64 = 600;
+/// Finished slots the helper keeps while the relay is out of reach (a week).
+pub const MAX_UNSENT_SLOTS: usize = 7 * 24 * 3600 / SLOT_SECS as usize;
+
+/// Mouse and keyboard use in one [`SLOT_SECS`] slot.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    /// When it starts, Unix seconds (a multiple of [`SLOT_SECS`]).
+    pub start: u64,
+    /// The computer's clock: minutes ahead of UTC then (negative west of it).
+    pub offset: i32,
+    /// Pointer travel, screen heights.
+    pub mouse: f32,
+    /// Key presses.
+    pub keys: u32,
+}
+
+impl Slot {
+    /// [`Activity::score`] of this slot.
+    pub fn score(&self) -> f32 {
+        Activity {
+            mouse: self.mouse,
+            keys: self.keys,
+        }
+        .score()
+    }
+}
+
+/// Slots being filled and slots finished but not sent yet, oldest first.
+/// Pure: given the time.
+#[derive(Debug, Default)]
+pub struct SlotBook {
+    slots: VecDeque<Slot>,
+}
+
+impl SlotBook {
+    /// Adds pointer travel and key presses at Unix second `unix`.
+    pub fn add(&mut self, unix: u64, offset: i32, mouse: f64, keys: u32) {
+        let start = unix - unix % SLOT_SECS;
+        let slot = match self.slots.iter_mut().rev().find(|s| s.start == start) {
+            Some(s) => s,
+            None => {
+                self.slots.push_back(Slot {
+                    start,
+                    offset,
+                    mouse: 0.0,
+                    keys: 0,
+                });
+                // The clock was set back: keep them in order.
+                self.slots.make_contiguous().sort_by_key(|s| s.start);
+                self.trim();
+                self.slots.iter_mut().find(|s| s.start == start).unwrap()
+            }
+        };
+        slot.offset = offset;
+        slot.mouse = ((slot.mouse as f64 + mouse) * 100.0).round() as f32 / 100.0;
+        slot.keys = slot.keys.saturating_add(keys);
+    }
+
+    /// Takes the slots that ended by `unix` (the one still running stays).
+    pub fn take_finished(&mut self, unix: u64) -> Vec<Slot> {
+        let n = self
+            .slots
+            .iter()
+            .take_while(|s| s.start + SLOT_SECS <= unix)
+            .count();
+        self.slots.drain(..n).collect()
+    }
+
+    /// Slots that could not be sent go back in front.
+    pub fn put_back(&mut self, slots: Vec<Slot>) {
+        for s in slots.into_iter().rev() {
+            if !self.slots.iter().any(|x| x.start == s.start) {
+                self.slots.push_front(s);
+            }
+        }
+        self.slots.make_contiguous().sort_by_key(|s| s.start);
+        self.trim();
+    }
+
+    /// Oldest ones go first when the relay has been away too long.
+    fn trim(&mut self) {
+        while self.slots.len() > MAX_UNSENT_SLOTS + 1 {
+            self.slots.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+/// How many minutes this computer's clock is ahead of UTC right now.
+pub fn local_offset_minutes() -> i32 {
+    #[cfg(unix)]
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return 0;
+        }
+        (tm.tm_gmtoff / 60) as i32
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        // 2 = TIME_ZONE_ID_DAYLIGHT; Bias is minutes *behind* UTC.
+        let bias = match GetTimeZoneInformation(&mut tz) {
+            2 => tz.Bias + tz.DaylightBias,
+            u32::MAX => return 0,
+            _ => tz.Bias + tz.StandardBias,
+        };
+        -bias
+    }
+    #[cfg(not(any(unix, windows)))]
+    0
 }
 
 fn open_probe(demo: bool) -> anyhow::Result<Box<dyn InputProbe>> {
@@ -456,6 +636,93 @@ mod tests {
             screen_h: 1000,
             keys: k,
         })
+    }
+
+    #[test]
+    fn observe_says_what_it_added() {
+        let mut m = Meter::default();
+        assert_eq!(m.observe(0, at(0, 0, &[]), false), (0.0, 0), "first look: nothing to compare");
+        assert_eq!(m.observe(0, at(0, 500, &[7]), false), (0.5, 1));
+        assert_eq!(m.observe(1, at(0, 0, &[]), true), (0.0, 0), "injected: not counted");
+        assert_eq!(m.observe(1, None, false), (0.0, 0));
+    }
+
+    #[test]
+    fn slots_follow_the_wall_clock_and_only_finished_ones_are_taken() {
+        let mut b = SlotBook::default();
+        let t0 = 1_700_000_400; // a multiple of 600
+        assert_eq!(t0 % SLOT_SECS, 0);
+        b.add(t0 + 5, 120, 0.5, 3);
+        b.add(t0 + 599, 120, 0.25, 1);
+        b.add(t0 + 600, 120, 1.0, 0);
+        assert!(b.take_finished(t0 + 599).is_empty(), "the first slot is still running");
+        let done = b.take_finished(t0 + 600);
+        assert_eq!(
+            done,
+            vec![Slot { start: t0, offset: 120, mouse: 0.75, keys: 4 }]
+        );
+        assert_eq!(b.len(), 1, "the running slot stays");
+        assert!(b.take_finished(t0 + 1199).is_empty());
+        assert_eq!(b.take_finished(t0 + 1200)[0].start, t0 + 600);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn slots_that_could_not_be_sent_go_back_in_order() {
+        let mut b = SlotBook::default();
+        let t0 = 6_000_000;
+        b.add(t0, 0, 0.0, 1);
+        b.add(t0 + 600, 0, 0.0, 2);
+        let taken = b.take_finished(t0 + 1200);
+        assert_eq!(taken.len(), 2);
+        b.add(t0 + 1200, 0, 0.0, 3);
+        b.put_back(taken.clone());
+        b.put_back(taken); // twice: still once each
+        let all = b.take_finished(t0 + 1800);
+        let keys: Vec<u32> = all.iter().map(|s| s.keys).collect();
+        assert_eq!(keys, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_slots_in_order() {
+        let mut b = SlotBook::default();
+        let t0 = 6_000_000;
+        b.add(t0 + 1200, 0, 0.0, 1);
+        b.add(t0, 0, 0.0, 2);
+        b.add(t0 + 1200, 0, 0.0, 1);
+        let all = b.take_finished(t0 + 1800);
+        assert_eq!(
+            all.iter().map(|s| (s.start, s.keys)).collect::<Vec<_>>(),
+            vec![(t0, 2), (t0 + 1200, 2)]
+        );
+    }
+
+    #[test]
+    fn at_most_a_week_waits_for_the_relay() {
+        let mut b = SlotBook::default();
+        let t0 = 6_000_000;
+        for i in 0..(MAX_UNSENT_SLOTS as u64 + 50) {
+            b.add(t0 + i * SLOT_SECS, 0, 0.0, 1);
+        }
+        assert_eq!(b.len(), MAX_UNSENT_SLOTS + 1);
+        let all = b.take_finished(u64::MAX / 2);
+        assert_eq!(all[0].start, t0 + 49 * SLOT_SECS, "the oldest went first");
+    }
+
+    #[test]
+    fn only_people_and_links_count_as_using_the_computer() {
+        use crate::proto::ConnectedBy;
+        assert!(counts_as_use(&ConnectedBy::Person { name: "ana".into() }));
+        assert!(counts_as_use(&ConnectedBy::Link { label: String::new() }));
+        assert!(!counts_as_use(&ConnectedBy::Admin { assistant: false }));
+        assert!(!counts_as_use(&ConnectedBy::Admin { assistant: true }));
+        assert!(!counts_as_use(&ConnectedBy::Unknown));
+    }
+
+    #[test]
+    fn the_local_offset_is_a_real_time_zone() {
+        let o = local_offset_minutes();
+        assert!((-14 * 60..=14 * 60).contains(&o), "{o}");
     }
 
     #[test]

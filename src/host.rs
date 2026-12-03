@@ -241,6 +241,15 @@ async fn agent_connection(
                     sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
                     activity_sent = now;
                 }
+                // Finished slots for the history; kept for later when they can't go.
+                let slots = agent.activity.take_slots();
+                if !slots.is_empty() {
+                    let msg = AgentMsg::ActivitySlots { slots: slots.clone() };
+                    if let Err(e) = sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await {
+                        agent.activity.put_back(slots);
+                        return Err(e.into());
+                    }
+                }
             }
             _ = ping.tick() => {
                 if heard.elapsed() >= ping_every * crate::proto::AGENT_SILENT_PINGS {
@@ -314,8 +323,10 @@ async fn agent_connection(
                             crate::notice::show(&notice);
                         }
                         let server = cfg.server_url.clone();
+                        // A person's (or a link's) input is someone using this computer.
+                        let counts = crate::activity::counts_as_use(&by);
                         tokio::spawn(async move {
-                            if let Err(e) = run_session(server, id, secret, session_id, view_only, shell, demo).await {
+                            if let Err(e) = run_session(server, id, secret, session_id, view_only, shell, counts, demo).await {
                                 log::warn!("session ended: {e:#}");
                             }
                         });
@@ -590,6 +601,7 @@ pub async fn run_session(
     session_id: String,
     view_only: bool,
     shell: bool,
+    counts_as_use: bool,
     demo: bool,
 ) -> Result<()> {
     let url = ws_url(
@@ -656,7 +668,7 @@ pub async fn run_session(
     let viewer = to_viewer_input;
     std::thread::Builder::new()
         .name("screen".into())
-        .spawn(move || screen_loop(demo, view_only, cmd_rx, out_tx, stop2))?;
+        .spawn(move || screen_loop(demo, view_only, counts_as_use, cmd_rx, out_tx, stop2))?;
     let (mut direct, mut direct_events) = crate::direct::DirectState::new(false);
     let mut relay_ping = tokio::time::interval(crate::direct::RELAY_PING);
     // Back on the relay: pictures sent on the broken path are lost, so the
@@ -1021,25 +1033,47 @@ impl ViewerInput {
 }
 
 /// Capture + encode loop on its own thread (screen APIs are not async).
+/// `counts_as_use`: the viewer's input is someone using this computer
+/// (`crate::activity::counts_as_use`), so the activity meter sees it.
 pub fn screen_loop(
     demo: bool,
     view_only: bool,
+    counts_as_use: bool,
     rx: std::sync::mpsc::Receiver<SessionMsg>,
     tx: tokio::sync::mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
 ) {
-    run_screen(&|| desktop(demo), view_only, rx, tx, stop)
+    run_screen_for(&|| desktop(demo), view_only, counts_as_use, rx, tx, stop)
 }
 
 /// [`screen_loop`] with the desktop to use (`open` is called again when the
 /// screen stops working, e.g. after a desktop switch).
 pub fn run_screen(
     open: &dyn Fn() -> Result<Box<dyn Desktop>>,
-    mut view_only: bool,
+    view_only: bool,
     rx: std::sync::mpsc::Receiver<SessionMsg>,
     tx: tokio::sync::mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
 ) {
+    run_screen_for(open, view_only, false, rx, tx, stop)
+}
+
+/// [`run_screen`]; `counts_as_use`: the input injected for this viewer is
+/// left for the activity meter to see (a person, not an administrator).
+pub fn run_screen_for(
+    open: &dyn Fn() -> Result<Box<dyn Desktop>>,
+    mut view_only: bool,
+    counts_as_use: bool,
+    rx: std::sync::mpsc::Receiver<SessionMsg>,
+    tx: tokio::sync::mpsc::Sender<Message>,
+    stop: Arc<AtomicBool>,
+) {
+    // An administrator's input must not look like the person here working.
+    let note_injected = || {
+        if !counts_as_use {
+            crate::activity::note_injected();
+        }
+    };
     let send_json = |m: &SessionMsg| {
         tx.blocking_send(Message::Text(serde_json::to_string(m).unwrap().into()))
             .is_ok()
@@ -1149,7 +1183,7 @@ pub fn run_screen(
                         view_only = v;
                         if v {
                             // Its let-go would be dropped from now on.
-                            release_held(desk.as_mut(), &monitors, &mut held);
+                            release_held(desk.as_mut(), &monitors, &mut held, counts_as_use);
                         }
                     }
                     SessionMsg::Input { event } => {
@@ -1158,7 +1192,7 @@ pub fn run_screen(
                         if !view_only {
                             last_input = Some(now);
                             held.note(&event);
-                            crate::activity::note_injected();
+                            note_injected();
                             if let Err(e) = desk.input(&monitors, &event) {
                                 log::debug!("input: {e}");
                             }
@@ -1170,7 +1204,7 @@ pub fn run_screen(
                     // are lost, so don't wait for their acks; send everything again.
                     SessionMsg::PathSwitch { direct: false } => {
                         // Input on its way was lost too, maybe a key's let-go.
-                        release_held(desk.as_mut(), &monitors, &mut held);
+                        release_held(desk.as_mut(), &monitors, &mut held, counts_as_use);
                         flow.forget_in_flight();
                         encoders.iter_mut().for_each(|e| e.reset());
                         prev_raw.iter_mut().for_each(|p| *p = None);
@@ -1414,7 +1448,7 @@ pub fn run_screen(
         }
     };
     session();
-    release_held(desk.as_mut(), &monitors, &mut held);
+    release_held(desk.as_mut(), &monitors, &mut held, counts_as_use);
 }
 
 /// Keys and mouse buttons the viewer pressed and has not let go of yet.
@@ -1480,10 +1514,17 @@ impl HeldInput {
 }
 
 /// Let go of everything still held on this computer.
-fn release_held(desk: &mut dyn Desktop, monitors: &[MonitorInfo], held: &mut HeldInput) {
+fn release_held(
+    desk: &mut dyn Desktop,
+    monitors: &[MonitorInfo],
+    held: &mut HeldInput,
+    counts_as_use: bool,
+) {
     for ev in held.release() {
         log::debug!("letting go of {ev:?}");
-        crate::activity::note_injected();
+        if !counts_as_use {
+            crate::activity::note_injected();
+        }
         if let Err(e) = desk.input(monitors, &ev) {
             log::debug!("input: {e}");
         }
@@ -2408,7 +2449,7 @@ mod tests {
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
-        let th = std::thread::spawn(move || screen_loop(true, false, cmd_rx, out_tx, s2));
+        let th = std::thread::spawn(move || screen_loop(true, false, false, cmd_rx, out_tx, s2));
         for m in first {
             cmd_tx.send(m).unwrap();
         }

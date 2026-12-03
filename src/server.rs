@@ -192,6 +192,9 @@ pub struct Relay {
     disks: Mutex<crate::disk_health::DiskStore>,
     /// UPS readings and their history (`<data>/ups.json`).
     ups: Mutex<crate::ups::UpsStore>,
+    /// When each computer is used, 10-minute slots of the last 3 months
+    /// (`<data>/activity.sqlite`, its own thread: never blocks).
+    pub activity_history: crate::activity_history::History,
 }
 
 /// File of [`Relay::ups`] in the data folder.
@@ -300,7 +303,11 @@ impl Relay {
         let audit = crate::audit::AuditLog::new(cfg.data_dir.join("audit"), cfg.audit.clone());
         let disks: crate::disk_health::DiskStore = load_json(&cfg.data_dir.join(DISK_HEALTH));
         let ups: crate::ups::UpsStore = load_json(&cfg.data_dir.join(UPS_FILE));
+        let activity_history = crate::activity_history::History::open(
+            cfg.data_dir.join(crate::activity_history::FILE),
+        );
         let relay = Relay {
+            activity_history,
             disks: Mutex::new(disks),
             ups: Mutex::new(ups),
             install_logs,
@@ -1181,6 +1188,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/restart", post(api_restart))
         .route("/api/machines/{id}/shutdown", post(api_shutdown))
         .route("/api/machines/{id}/ups-test", post(api_ups_test))
+        .route("/api/machines/{id}/activity", get(api_activity_history))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
         .route(
@@ -3335,6 +3343,35 @@ async fn api_power(
 
 /// Start the UPS self-test of a computer (administrators only). Audited
 /// (`ups_test`) whether or not it started.
+/// When a computer was used, day by day (`crate::activity_history`;
+/// administrators only, like the live activity). 503 while the history
+/// can't be read.
+async fn api_activity_history(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    if !r.read_store(|s| s.machines.contains_key(&id)) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown computer"})),
+        )
+            .into_response();
+    }
+    let now = now_secs();
+    match r.activity_history.read(&id, now).await {
+        Some(slots) => Json(crate::activity_history::summarize(&slots, now)).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "The activity history can't be read right now"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_ups_test(
     State(r): State<Shared>,
     ext: axum::http::Extensions,
@@ -3482,6 +3519,7 @@ async fn api_remove_machine(
             r.load.lock().unwrap().remove(&id);
             r.with_disks(|d| d.forget(&id));
             r.forget_ups(&id);
+            r.activity_history.forget(&id);
             if let Some(a) = r.agents.lock().unwrap().remove(&id) {
                 let _ = a.tx.send(AgentMsg::Rejected {
                     reason: "removed by administrator".into(),
@@ -3821,6 +3859,11 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                     Ok(AgentMsg::Activity { mouse, keys }) => {
                         if let Some(a) = r.agents.lock().unwrap().get_mut(&id).filter(|a| a.conn == conn) {
                             a.activity = Some(crate::activity::Activity { mouse: mouse.max(0.0), keys });
+                        }
+                    }
+                    Ok(AgentMsg::ActivitySlots { slots }) => {
+                        if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
+                            r.activity_history.record(&id, slots, now_secs());
                         }
                     }
                     Ok(AgentMsg::DiskHealth { disks }) => {

@@ -25,7 +25,10 @@ const MOUSE_WEIGHT = 5, FULL_SCORE = 1000;
 function activityScore(a) { return a.keys + MOUSE_WEIGHT * Math.max(0, a.mouse); }
 function activityColor(a) {
   const s = activityScore(a);
-  const l = s <= 0 ? 0 : Math.min(1, Math.log(1 + s) / Math.log(1 + FULL_SCORE));
+  return levelColor(s <= 0 ? 0 : Math.min(1, Math.log(1 + s) / Math.log(1 + FULL_SCORE)));
+}
+// Black (0) to red (1): src/activity.rs activity_rgb.
+function levelColor(l) {
   const lerp = (x, y) => Math.round(x + (y - x) * l);
   return `rgb(${lerp(14, 240)}, ${lerp(14, 40)}, ${lerp(16, 36)})`;
 }
@@ -34,7 +37,7 @@ function activityText(a) {
   return `Mouse moved ${a.mouse.toFixed(1)} screens · ${a.keys} key${a.keys === 1 ? '' : 's'} in the last 5 min`;
 }
 function activityIcon(m) {
-  return m.online && m.activity ? `<span class="act" style="background:${activityColor(m.activity)}" title="${activityText(m.activity)}"></span>` : '';
+  return m.online && m.activity ? `<span class="act click" style="background:${activityColor(m.activity)}" title="${activityText(m.activity)} · click for when it is used" onclick="openHistory('${m.id}')"></span>` : '';
 }
 function setSortActivity(on) {
   sortActivity = on;
@@ -167,7 +170,7 @@ function render() {
   if (document.activeElement !== $('locate')) $('locate').checked = !!data.locate;
   $('locateBox').classList.toggle('on', !!data.locate);
   $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''} ${m.added != null ? 'newpc' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
-    <td><span class="dot ${m.online ? 'on' : ''}"></span><b>${esc(m.name)}</b>
+    <td><span class="dot ${m.online ? 'on' : ''}"></span><button class="pcname" onclick="openHistory('${m.id}')" title="When it is used">${esc(m.name)}</button>
       ${m.sessions ? '<span class="tag ctrl">in use</span>' : ''}
       ${m.added != null ? `<span class="tag newpc" title="Added ${esc(new Date((data.now - m.added) * 1000).toLocaleString())}">new · ${hhmm(m.added)} ago</span>` : ''}
       ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
@@ -636,6 +639,80 @@ async function toggleMachineTag(id, on) {
   } catch (err) { toast(err.message); refresh(); }
 }
 // "⋯" / right-click menu on a computer row (administrator only).
+// ---- Activity history (src/activity_history.rs): when a computer is used,
+// days from 06:00 to 06:00 on its own clock, 10-minute slots.
+const HIST_MONTH = 31;
+let hist = null; // { id, view, error, open, all }
+function histLevel(score, max) { return score <= 0 || max <= 0 ? 0 : Math.min(1, Math.sqrt(score / max)); }
+function slotTime(v, i) {
+  const m = (v.day_starts_at * 60 + i * v.slot_minutes) % 1440;
+  return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+}
+function histZone(o) {
+  const a = Math.abs(o), h = Math.floor(a / 60), m = a % 60;
+  return o === 0 ? 'UTC' : 'UTC' + (o < 0 ? '-' : '+') + h + (m ? ':' + String(m).padStart(2, '0') : '');
+}
+function useText(s) { return s <= 0 ? 'no use' : 'activity ' + Math.round(s); }
+// A day as one bar: hard colour stops, equal neighbours merged.
+function histStrip(vals, max, cls, row) {
+  const n = 144, stops = [];
+  for (let i = 0; i < n;) {
+    const c = levelColor(histLevel(vals[i] || 0, max));
+    let j = i + 1;
+    while (j < n && levelColor(histLevel(vals[j] || 0, max)) === c) j++;
+    stops.push(`${c} ${(i / n * 100).toFixed(3)}% ${(j / n * 100).toFixed(3)}%`);
+    i = j;
+  }
+  return `<div class="hstrip ${cls}" style="background:linear-gradient(to right, ${stops.join(', ')})" onmousemove="histHover(event, ${row})"
+    ${cls ? '' : 'onclick="hist.open = !hist.open; renderHistory()"'}></div>`;
+}
+function histHover(ev, row) {
+  const v = hist && hist.view;
+  if (!v) return;
+  const r = ev.currentTarget.getBoundingClientRect();
+  const i = Math.max(0, Math.min(143, Math.floor((ev.clientX - r.left) / r.width * 144)));
+  const span = slotTime(v, i) + '–' + slotTime(v, (i + 1) % 144);
+  ev.currentTarget.title = row < 0
+    ? `${span} · on average ${useText(v.profile[i] || 0)}\nClick to see every day`
+    : `${v.days[row].weekday} ${v.days[row].date} ${span} · ${useText(v.days[row].slots[i] || 0)}`;
+}
+async function openHistory(id) {
+  const m = data.machines.find((x) => x.id === id);
+  hist = { id, view: null, error: '', open: false, all: false };
+  $('hName').textContent = m.name;
+  renderHistory();
+  $('histDlg').showModal();
+  try {
+    const view = await api('GET', '/api/machines/' + id + '/activity');
+    if (hist && hist.id === id) hist.view = view;
+  } catch (e) { if (hist && hist.id === id) hist.error = e.message; }
+  if (hist && hist.id === id) renderHistory();
+}
+function closeHistory() { hist = null; $('histDlg').close(); }
+function renderHistory() {
+  if (!hist) return;
+  const v = hist.view;
+  if (!v) { $('histBody').innerHTML = `<p class="muted">${esc(hist.error || 'Loading…')}</p>`; return; }
+  if (!v.days.length) {
+    $('histBody').innerHTML = '<p class="muted">Nothing recorded yet. Its helper reports mouse and keyboard use every 10 minutes (administrators\' own sessions don\'t count, people\'s do).</p>';
+    return;
+  }
+  const pmax = Math.max(0, ...v.profile);
+  const dmax = Math.max(0, ...v.days.flatMap((d) => d.slots));
+  const hours = Array.from({ length: 9 }, (_, k) => `<span>${String((v.day_starts_at + 3 * k) % 24).padStart(2, '0')}</span>`).join('');
+  const q = v.quietest == null ? '<span class="muted">No mouse or keyboard use recorded.</span>'
+    : `<span class="hquiet">Quietest 2 hours: ${slotTime(v, v.quietest)}–${slotTime(v, (v.quietest + 12) % 144)}</span> <span class="muted">a good time for maintenance</span>`;
+  const shown = hist.all ? v.days : v.days.slice(0, HIST_MONTH);
+  const days = hist.open ? `<div class="hdays">${shown.map((d, i) => `<div class="hday">
+      <span class="d ${d.weekday === 'Sat' || d.weekday === 'Sun' ? 'we' : ''}">${esc(d.weekday)} ${esc(d.date)}</span>${histStrip(d.slots, dmax, 'day', i)}</div>`).join('')}</div>
+    ${v.days.length > HIST_MONTH ? `<button class="small" style="margin-top:10px" onclick="hist.all = !hist.all; renderHistory()">${hist.all ? 'Only the last month' : 'Show all ' + v.days.length + ' days'}</button>` : ''}` : '';
+  $('histBody').innerHTML = `<p class="muted" style="margin-top:0">Average of ${v.days.length} day${v.days.length === 1 ? '' : 's'} · its clock (${histZone(v.offset)}) ·
+      ${String(v.day_starts_at).padStart(2, '0')}:00 to ${String(v.day_starts_at).padStart(2, '0')}:00 · the redder, the busier</p>
+    ${histStrip(v.profile, pmax, '', -1)}<div class="hhours">${hours}</div>
+    <div class="row">${q}<span class="spacer"></span><button class="small" onclick="hist.open = !hist.open; renderHistory()">${hist.open ? 'Hide days' : 'Day by day'}</button></div>${days}`;
+}
+$('histDlg').addEventListener('close', () => { hist = null; });
+
 function closeMenu() { document.querySelectorAll('.ctxmenu').forEach((el) => el.remove()); }
 function rowMenu(ev, id) {
   ev.preventDefault();
@@ -648,6 +725,7 @@ function rowMenu(ev, id) {
     ['Rename…', () => rename(id)],
     ['Notes…', () => openNotes(id)],
     ['Tags…', () => openTags(id)],
+    ['When it is used…', () => openHistory(id)],
     ['Audit log', () => { location.href = '/audit#machine=' + encodeURIComponent(id); }],
     ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],

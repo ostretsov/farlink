@@ -157,3 +157,17 @@ tr.auditbad td { background: rgba(239, 107, 107, .06); }
 .batt::after { background: currentColor; }
 .batt.onbatt { animation: battblink 1.4s ease-in-out infinite; }
 @keyframes battblink { 50% { opacity: .35; } }
+/* Activity history (when a computer is used): one bar per day, 06:00 to 06:00 */
+dialog.histdlg { width: min(1000px, 94vw); }
+.hstrip { height: 34px; border-radius: 4px; box-shadow: 0 0 0 1px var(--line); cursor: pointer; }
+.hstrip.day { height: 15px; cursor: default; flex: 1; }
+.hhours { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin: 4px 0 12px; }
+.hdays { max-height: 52vh; overflow-y: auto; margin-top: 12px; padding-right: 4px; }
+.hday { display: flex; align-items: center; gap: 10px; margin: 5px 0; }
+.hday .d { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13.5px; color: var(--muted); width: 128px; flex: none; }
+.hday .d.we { color: var(--accent2); }
+.hquiet { color: var(--accent); font-weight: 600; }
+.pcname { background: none; border: 0; padding: 0; color: inherit; font: inherit; font-weight: 700; cursor: pointer; }
+.pcname:hover { color: var(--accent); }
+.act.click { cursor: pointer; }
+.hdays { scrollbar-color: var(--line) transparent; color-scheme: dark; }

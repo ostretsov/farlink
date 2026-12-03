@@ -82,6 +82,12 @@
   </form>
 </dialog>
 
+<dialog id="histDlg" class="histdlg">
+  <h2 style="margin-top:0">When <span id="hName"></span> is used</h2>
+  <div id="histBody"></div>
+  <div class="row" style="margin-top:20px;justify-content:flex-end"><button type="button" onclick="closeHistory()">Close</button></div>
+</dialog>
+
 <dialog id="notesDlg">
   <form method="dialog" onsubmit="saveNotes(event)">
     <h2 style="margin-top:0">Notes about <span id="nName"></span></h2>

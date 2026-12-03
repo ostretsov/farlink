@@ -5876,3 +5876,94 @@ async fn a_message_for_everyone_reaches_every_helper_and_is_confirmed_per_person
     }
     assert!(log.contains(r#""person":"demo""#), "{log}");
 }
+
+#[tokio::test]
+async fn activity_history_is_kept_and_shown_to_administrators_only() {
+    use farlink::activity::{SLOT_SECS, Slot};
+    use farlink::activity_history::{DAY_STARTS_AT, KEEP_DAYS};
+    let s = start_server().await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(
+                serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
+            )
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna_token = created["install_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (mut agent, pc, _) = fake_host_with(&s, &anna_token, "ANNA-PC").await;
+    let history = |id: String| {
+        let api = s.api();
+        blocking(move || api.activity_history(&id))
+    };
+    // Nothing yet.
+    assert!(history(pc.clone()).await.unwrap().days.is_empty());
+
+    // Yesterday 10:00 UTC on a computer one hour ahead of UTC (11:00 there),
+    // and a slot too old to keep.
+    let now = farlink::util::now_secs();
+    let yesterday = now - now % 86_400 - 86_400;
+    let ten = yesterday + 10 * 3600;
+    let slots = vec![
+        Slot { start: now - (KEEP_DAYS + 5) * 86_400, offset: 60, mouse: 1.0, keys: 1 },
+        Slot { start: ten, offset: 60, mouse: 2.0, keys: 40 },
+        Slot { start: ten + SLOT_SECS, offset: 60, mouse: 0.0, keys: 7 },
+    ];
+    send(&mut agent, &AgentMsg::ActivitySlots { slots }).await;
+    let mut view = None;
+    for _ in 0..100 {
+        let v = history(pc.clone()).await.unwrap();
+        if !v.days.is_empty() {
+            view = Some(v);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let view = view.expect("the slots arrive in the history");
+    assert_eq!(view.offset, 60);
+    assert_eq!(view.zone(), "UTC+1");
+    let slot = (11 - DAY_STARTS_AT as usize) * 6;
+    let day = view
+        .days
+        .iter()
+        .find(|d| !d.slots.is_empty())
+        .expect("a day with use");
+    assert_eq!(day.slots[slot], 50, "40 keys + 5 per screen height");
+    assert_eq!(day.slots[slot + 1], 7);
+    assert!(view.days.len() <= 3, "the old slot was dropped: {}", view.days.len());
+    assert!(view.quietest.is_some());
+    assert!(s._dir.join(farlink::activity_history::FILE).exists());
+
+    // Anna may use her computer but not see when it is used.
+    let url = s.url.clone();
+    let anna =
+        blocking(move || farlink::net::Api::login(&url, "anna", "anna-pass-1").unwrap()).await;
+    let api = farlink::net::Api { server: s.url.clone(), token: anna };
+    let id = pc.clone();
+    assert!(blocking(move || api.activity_history(&id)).await.is_err());
+    // An unknown computer has none.
+    assert!(history("no-such-pc".into()).await.is_err());
+
+    // A removed computer's history goes with it.
+    let (base, admin, id) = (s.url.clone(), s.admin.clone(), pc.clone());
+    blocking(move || {
+        ureq::delete(&format!("{base}/api/machines/{id}"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .call()
+            .unwrap();
+    })
+    .await;
+    assert!(s.relay.activity_history.sync().await);
+    assert_eq!(s.relay.activity_history.read(&pc, now).await, Some(vec![]));
+}

@@ -519,6 +519,13 @@ pub enum AgentMsg {
     /// in the last 5 minutes (`crate::activity`), every few seconds when it
     /// changed. Older relays ignore it.
     Activity { mouse: f32, keys: u32 },
+    /// host -> relay: finished 10-minute slots of mouse and keyboard use
+    /// (`crate::activity::SlotBook`) for the activity history
+    /// (`crate::activity_history`), oldest first; slots kept while the relay
+    /// was out of reach come on the next connection. Older relays ignore it.
+    ActivitySlots {
+        slots: Vec<crate::activity::Slot>,
+    },
     /// host -> relay: the health of the computer's physical disks
     /// (`crate::disk_health`), on connecting and after every new check
     /// (Windows helpers, every 6 h). Older relays ignore it.

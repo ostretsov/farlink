@@ -115,6 +115,29 @@ impl Api {
         Ok(r.body_mut().read_json()?)
     }
 
+    /// When a computer is used, day by day (administrator; see
+    /// `crate::activity_history`).
+    pub fn activity_history(
+        &self,
+        machine_id: &str,
+    ) -> Result<crate::activity_history::HistoryView> {
+        let mut r = crate::dns::http()
+            .get(&self.url(&format!("/api/machines/{}/activity", url_encode(machine_id))))
+            .header("Authorization", &self.auth())
+            .header(CLIENT_HEADER, client_name())
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(503) => {
+                    anyhow!("The activity history can't be read right now")
+                }
+                ureq::Error::StatusCode(404) => {
+                    anyhow!("No activity history here (the relay may be older)")
+                }
+                e => api_error(e),
+            })?;
+        Ok(r.body_mut().read_json()?)
+    }
+
     /// Audit log lines (administrator; see `server::api_audit`): oldest
     /// first, and whether older matching lines were left out.
     pub fn audit(
@@ -1964,7 +1987,7 @@ async fn demo_task(
     let mut audio = crate::audio::AudioService::new(true);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
-    std::thread::spawn(move || crate::host::screen_loop(true, view_only, cmd_rx, out_tx, stop2));
+    std::thread::spawn(move || crate::host::screen_loop(true, view_only, false, cmd_rx, out_tx, stop2));
     loop {
         tokio::select! {
             out = out_rx.recv() => match out {
