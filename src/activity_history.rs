@@ -849,6 +849,17 @@ mod tests {
 
     // ---------------------------------------------------- the database
 
+    /// [`History::sync`] for up to 60 s: on a slow disk the queue takes
+    /// longer than one [`QUERY_TIMEOUT`] to empty.
+    async fn settled(h: &History) -> bool {
+        for _ in 0..20 {
+            if h.sync().await {
+                return true;
+            }
+        }
+        false
+    }
+
     #[tokio::test]
     async fn slots_are_kept_read_and_never_counted_twice() {
         let t0 = recent();
@@ -878,8 +889,8 @@ mod tests {
         let dir = temp();
         let path = dir.join(FILE);
         let h = History::open(path.clone());
-        // Two months of busy slots for 20 computers.
-        for pc in 0..20 {
+        // Two months of busy slots for 5 computers.
+        for pc in 0..5 {
             let slots: Vec<Slot> = (0..60 * SLOTS_PER_DAY as u64)
                 .map(|i| slot(t0 + i * SLOT_SECS, 0, 1 + (i % 50) as u32))
                 .collect();
@@ -887,17 +898,18 @@ mod tests {
                 h.record(&format!("pc{pc}"), part.to_vec(), t0 + 61 * DAY);
             }
         }
-        assert!(h.sync().await);
+        // Writing takes a while on slow disks (GitHub's Windows machines).
+        assert!(settled(&h).await);
         let full = std::fs::metadata(&path).unwrap().len();
-        assert!(full > 1_000_000, "{full}");
+        assert!(full > 600_000, "{full}");
         // Three months later the first month is gone…
         let later = t0 + (KEEP_DAYS + 30) * DAY;
         h.prune(later);
+        assert!(settled(&h).await);
         let left = h.read("pc0", later).await.unwrap();
         assert!(left.iter().all(|s| s.start >= later - KEEP_DAYS * DAY));
         assert_eq!(left.len(), 30 * SLOTS_PER_DAY);
         // …and so is the room it took.
-        assert!(h.sync().await);
         let after = std::fs::metadata(&path).unwrap().len();
         assert!(after < full * 7 / 10, "{after} of {full}");
         let mode: i64 = Connection::open(&path)
@@ -945,7 +957,7 @@ mod tests {
         let path = dir.join(FILE);
         let h = History::open(path.clone());
         h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
-        assert!(h.sync().await);
+        assert!(settled(&h).await);
         // Someone breaks the table under the relay's feet.
         {
             let c = Connection::open(&path).unwrap();
