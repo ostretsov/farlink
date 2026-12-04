@@ -373,7 +373,7 @@ pub fn summary(info: &LogInfo, linked: Option<&str>) -> String {
             "started" => "started, no result reported",
             _ => "unknown",
         },
-        linked.unwrap_or("none (the helper never connected)"),
+        linked.unwrap_or("none (the host never connected)"),
     );
     if info.truncated {
         s.push_str("Note: the log was longer than the relay keeps; the end is missing.\n");
@@ -570,7 +570,7 @@ mod tests {
             ID,
             "SECRET",
             "",
-            &part("helper", "ok", "[1/3] mkdir\r\n--token SECRET\r\n"),
+            &part("host", "ok", "[1/3] mkdir\r\n--token SECRET\r\n"),
             1010,
         )
         .unwrap();
@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(info.started, 1000);
         assert_eq!(info.updated, 1020);
         assert_eq!(info.outcome, "ok");
-        assert_eq!(info.sources, ["script", "helper"]);
+        assert_eq!(info.sources, ["script", "host"]);
         assert_eq!(info.hostname, "office-pc");
         let (_, text) = l.read(ID).unwrap();
         let a = text.find("Install started by bob").unwrap();
@@ -590,7 +590,7 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains(&format!("--token {TOKEN_MARK}")));
         assert!(!text.contains('\r'));
-        assert!(text.contains("· helper · ok ==="), "{text}");
+        assert!(text.contains("· host · ok ==="), "{text}");
         assert_eq!(info.size as usize, text.len());
     }
 
@@ -601,7 +601,7 @@ mod tests {
             ID,
             "",
             "",
-            &part("helper", "failed", "error: access denied"),
+            &part("host", "failed", "error: access denied"),
             1,
         )
         .unwrap();
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(info.person, "Anna");
         assert_eq!(info.hostname, "pc[31mevil");
         let info = l
-            .append(ID, "", "Someone else", &part("helper", "ok", ""), 6)
+            .append(ID, "", "Someone else", &part("host", "ok", ""), 6)
             .unwrap();
         assert_eq!(info.person, "Anna");
         assert_eq!(info.os, "Windows 11 Pro");
@@ -652,7 +652,7 @@ mod tests {
         let l = logs();
         let big = "é".repeat(MAX_PART_BYTES); // 2 bytes each: cut in half, on a character
         for i in 0..4 {
-            l.append(ID, "", "", &part("helper", "", &big), i).unwrap();
+            l.append(ID, "", "", &part("host", "", &big), i).unwrap();
         }
         let (info, text) = l.read(ID).unwrap();
         assert!(info.truncated);
@@ -779,7 +779,7 @@ mod tests {
         );
         assert!(first.contains("Could not download"));
         assert!(first.contains("Result:   failed"));
-        assert!(first.contains("none (the helper never connected)"));
+        assert!(first.contains("none (the host never connected)"));
         let second = String::from_utf8(files[1].1.clone()).unwrap();
         assert_eq!(
             files[1].0,

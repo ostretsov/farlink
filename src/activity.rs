@@ -641,9 +641,17 @@ mod tests {
     #[test]
     fn observe_says_what_it_added() {
         let mut m = Meter::default();
-        assert_eq!(m.observe(0, at(0, 0, &[]), false), (0.0, 0), "first look: nothing to compare");
+        assert_eq!(
+            m.observe(0, at(0, 0, &[]), false),
+            (0.0, 0),
+            "first look: nothing to compare"
+        );
         assert_eq!(m.observe(0, at(0, 500, &[7]), false), (0.5, 1));
-        assert_eq!(m.observe(1, at(0, 0, &[]), true), (0.0, 0), "injected: not counted");
+        assert_eq!(
+            m.observe(1, at(0, 0, &[]), true),
+            (0.0, 0),
+            "injected: not counted"
+        );
         assert_eq!(m.observe(1, None, false), (0.0, 0));
     }
 
@@ -655,11 +663,19 @@ mod tests {
         b.add(t0 + 5, 120, 0.5, 3);
         b.add(t0 + 599, 120, 0.25, 1);
         b.add(t0 + 600, 120, 1.0, 0);
-        assert!(b.take_finished(t0 + 599).is_empty(), "the first slot is still running");
+        assert!(
+            b.take_finished(t0 + 599).is_empty(),
+            "the first slot is still running"
+        );
         let done = b.take_finished(t0 + 600);
         assert_eq!(
             done,
-            vec![Slot { start: t0, offset: 120, mouse: 0.75, keys: 4 }]
+            vec![Slot {
+                start: t0,
+                offset: 120,
+                mouse: 0.75,
+                keys: 4
+            }]
         );
         assert_eq!(b.len(), 1, "the running slot stays");
         assert!(b.take_finished(t0 + 1199).is_empty());
@@ -713,7 +729,9 @@ mod tests {
     fn only_people_and_links_count_as_using_the_computer() {
         use crate::proto::ConnectedBy;
         assert!(counts_as_use(&ConnectedBy::Person { name: "ana".into() }));
-        assert!(counts_as_use(&ConnectedBy::Link { label: String::new() }));
+        assert!(counts_as_use(&ConnectedBy::Link {
+            label: String::new()
+        }));
         assert!(!counts_as_use(&ConnectedBy::Admin { assistant: false }));
         assert!(!counts_as_use(&ConnectedBy::Admin { assistant: true }));
         assert!(!counts_as_use(&ConnectedBy::Unknown));

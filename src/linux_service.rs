@@ -590,10 +590,10 @@ mod imp {
             {
                 running = None;
                 if status.code() == Some(EXIT_UPDATED) {
-                    log::info!("the helper was updated; restarting the service");
+                    log::info!("the host was updated; restarting the service");
                     return Ok(EXIT_UPDATED);
                 }
-                log::warn!("the helper stopped ({status}); starting it again");
+                log::warn!("the host stopped ({status}); starting it again");
                 std::thread::sleep(Duration::from_secs(2));
             }
             let active = active_session_id()
@@ -626,7 +626,7 @@ mod imp {
             ) {
                 Next::Keep => None,
                 Next::Replace => {
-                    log::info!("the active session changed; stopping the helper");
+                    log::info!("the active session changed; stopping the host");
                     stop(running.take().unwrap());
                     Some(Target::Headless) // decided below
                 }
@@ -634,7 +634,7 @@ mod imp {
                 Next::TryDesktop => match show.and_then(|s| desktop_target(&exe, s)) {
                     Some(t) => {
                         log::info!(
-                            "the desktop of session {wanted} opens now; moving the helper there"
+                            "the desktop of session {wanted} opens now; moving the host there"
                         );
                         stop(running.take().unwrap());
                         Some(t)
@@ -684,14 +684,14 @@ mod imp {
                         person,
                         ..
                     } => log::info!(
-                        "helper started on display {display} ({}, cookie {})",
+                        "host started on display {display} ({}, cookie {})",
                         person
                             .as_ref()
                             .map(|p| p.name.as_str())
                             .unwrap_or("sign-in screen"),
                         xauthority.display()
                     ),
-                    Target::Headless => log::info!("helper started without a screen"),
+                    Target::Headless => log::info!("host started without a screen"),
                 }
                 Some(Running {
                     child,
@@ -699,7 +699,7 @@ mod imp {
                 })
             }
             Err(e) => {
-                log::error!("starting the helper: {e:#}");
+                log::error!("starting the host: {e:#}");
                 None
             }
         }

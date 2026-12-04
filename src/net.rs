@@ -108,7 +108,7 @@ impl Api {
             .map_err(|e| match e {
                 ureq::Error::StatusCode(503) => anyhow!("This computer is offline right now"),
                 ureq::Error::StatusCode(504) => {
-                    anyhow!("No preview from this computer (its helper may be too old)")
+                    anyhow!("No preview from this computer (its Farlink host may be too old)")
                 }
                 e => api_error(e),
             })?;
@@ -122,7 +122,10 @@ impl Api {
         machine_id: &str,
     ) -> Result<crate::activity_history::HistoryView> {
         let mut r = crate::dns::http()
-            .get(&self.url(&format!("/api/machines/{}/activity", url_encode(machine_id))))
+            .get(&self.url(&format!(
+                "/api/machines/{}/activity",
+                url_encode(machine_id)
+            )))
             .header("Authorization", &self.auth())
             .header(CLIENT_HEADER, client_name())
             .call()
@@ -365,7 +368,10 @@ impl Api {
     /// Start the UPS self-test of a computer (administrator only); returns
     /// once its helper started it.
     pub fn ups_test(&self, machine_id: &str) -> Result<()> {
-        self.post_reading_error(&format!("/api/machines/{}/ups-test", url_encode(machine_id)))?;
+        self.post_reading_error(&format!(
+            "/api/machines/{}/ups-test",
+            url_encode(machine_id)
+        ))?;
         Ok(())
     }
 
@@ -1351,7 +1357,7 @@ impl Latency {
         let ms = |v: Option<f32>| v.map_or("–".to_string(), |v| format!("{v:.0} ms"));
         let Some(h) = self.host else {
             return format!(
-                "The remote helper doesn't report its times (older version)\nDecode here: {}\nOn screen here: {}",
+                "The remote Farlink host doesn't report its times (older version)\nDecode here: {}\nOn screen here: {}",
                 ms(self.decode_ms),
                 ms(self.draw_ms)
             );
@@ -1987,7 +1993,9 @@ async fn demo_task(
     let mut audio = crate::audio::AudioService::new(true);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
-    std::thread::spawn(move || crate::host::screen_loop(true, view_only, false, cmd_rx, out_tx, stop2));
+    std::thread::spawn(move || {
+        crate::host::screen_loop(true, view_only, false, None, cmd_rx, out_tx, stop2)
+    });
     loop {
         tokio::select! {
             out = out_rx.recv() => match out {
@@ -2410,7 +2418,10 @@ mod tests {
         assert!(muted.helper_audio);
         let mut old = SessionShared::new(false);
         old.sound = true;
-        assert!(!asks(&old.apply(&hello(false), &q)), "an older helper");
+        assert!(
+            !asks(&old.apply(&hello(false), &q)),
+            "an older Farlink host"
+        );
         let mut s = SessionShared::new(false);
         s.sound = true;
         assert!(asks(&s.apply(&hello(true), &q)));

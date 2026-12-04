@@ -33,8 +33,8 @@ administrator can wake any computer, a person only their own; temporary links ne
 
 It needs:
 
-* A helper of this version or newer that was **online at least once** (that is when the relay learns
-  its network card), and another computer in the same LAN that is on and has an updated helper.
+* A Farlink host of this version or newer that was **online at least once** (that is when the relay learns
+  its network card), and another computer in the same LAN that is on and has an updated Farlink host.
 * Wake-on-LAN switched on: in the **BIOS/UEFI** ("Wake on LAN", "Power on by PCI-E"); on **Windows** in
   Device Manager → network card → *Power Management*: "Allow this device to wake the computer" and "Only
   allow a magic packet" (to wake from *shut down*, also switch off *Fast Startup*); on **Ubuntu**
@@ -44,7 +44,7 @@ It needs:
 
 ### Disk health
 
-Every 6 hours the helper on a **Windows** computer asks Windows how its physical disks are doing (the same
+Every 6 hours the host on a **Windows** computer asks Windows how its physical disks are doing (the same
 data as `Get-PhysicalDisk` / `Get-StorageReliabilityCounter`): Windows' own verdict, SMART failure
 prediction, SSD wear (% of rated life used), temperature, hours in use, and errors the disk could not
 correct. The server keeps one point per disk per day for 180 days, so it also sees *trends*, and shows the
@@ -63,7 +63,7 @@ disk health yet.
 ### UPS battery health
 
 Connect the **USB cable** from a UPS (CyberPower, APC, Eaton… any UPS that shows up in Windows as
-"HID UPS Battery") to the computer it powers. The helper on a **Windows** computer then reads it every 15 s:
+"HID UPS Battery") to the computer it powers. The host on a **Windows** computer then reads it every 15 s:
 charge, runtime left, load, mains voltage, whether it runs on battery, the UPS's own "replace battery" flag
 and the result of its last self-test (CyberPower's battery voltage and battery date are known to be wrong,
 so they are not used). The server keeps per UPS the day it was first seen, the runtime at full charge once a
@@ -92,7 +92,7 @@ made, copied text (only how long), Ctrl+Alt+Del, how much mouse and keyboard wer
 the administrator's actions (sign-ins, screenshots, wake-ups, updates, renames, links…). Never recorded:
 what was typed, copied text, file contents, command output, the screen.
 
-Sessions that go directly from viewer to computer are covered too: the helper reports what was done over
+Sessions that go directly from viewer to computer are covered too: the host reports what was done over
 its connection to the server. The log is kept on the server only, in `<data>/audit/`: one file per day
 (`2026-11-30.jsonl`, one JSON object per line, UTC times), finished days compressed (`.jsonl.gz`). All
 files together stay under 50 MB, the oldest go first; change it in the server config with
@@ -102,7 +102,7 @@ computer, days and text, follow one connection, download the day files), or from
 
 ### Light on the remote computer
 
-While someone is connected the helper only captures the screens that are actually open in a viewer
+While someone is connected the host only captures the screens that are actually open in a viewer
 window (closed/minimised windows or a hidden browser tab cost nothing), skips pictures that didn't change,
 slows to 4 checks a second when the screen is idle, and on Ubuntu asks the X server what changed instead of
 reading the screen over and over.
@@ -141,7 +141,7 @@ Open `https://remote.example.com`, sign in, copy the **Add a computer** link and
 
 * **Windows**: click *Download installer*, open it, allow changes. It installs a background service
   (works at the sign-in screen, lock screen and UAC prompts), adds firewall rules and starts it.
-* **Ubuntu (X11)**: paste the one-line command into a Terminal (it asks for your password: the helper
+* **Ubuntu (X11)**: paste the one-line command into a Terminal (it asks for your password: the host
   is installed as a system service). It runs all the time, follows whoever is at the screen — the
   sign-in screen, the lock screen, a signed-in desktop — and stays online without a screen otherwise
   (text console), so the shell, files, wake-up and updates still work.
@@ -150,7 +150,7 @@ The computer appears in your list within seconds. It updates itself in the backg
 
 ### Linux: the sign-in screen
 
-Since 0.1.45 the Linux helper is a root system service (`farlink-host.service` in `/etc/systemd/system`)
+Since 0.1.45 the Linux host is a root system service (`farlink-host.service` in `/etc/systemd/system`)
 instead of a service of the desktop user. Nobody needs to be signed in any more, and automatic login is no
 longer needed: after a restart or a Wake-on-LAN wake you get the sign-in screen and can sign in remotely.
 
@@ -159,10 +159,10 @@ longer needed: after a restart or a Wake-on-LAN wake you get the sign-in screen 
   desktops X11, which Farlink needs anyway). LightDM and SDDM already use X11.
 * Settings: `/var/lib/farlink/host.json` (root only). Logs: `/var/lib/farlink/service.log` (which session
   it follows) and `host.log`. `sudo systemctl status farlink-host` shows it.
-* The helper runs as root, like the SYSTEM service on Windows: the shell runs as root (it starts in the
+* The host runs as root, like the SYSTEM service on Windows: the shell runs as root (it starts in the
   signed-in person's home), and uploaded files get the owner of the folder they land in.
 
-**Moving a computer installed before 0.1.45.** Self-update can't do it (the old helper runs as the desktop
+**Moving a computer installed before 0.1.45.** Self-update can't do it (the old host runs as the desktop
 user and can't become root), so run the install command once more, as a user who may use `sudo`:
 
 1. Copy the **Add a computer** command from the web admin (any install link of this server works).
@@ -188,7 +188,7 @@ user and can't become root), so run the install command once more, as a user who
   Compression is either **pictures** (Auto / JPEG / PNG parts of the screen) or **Video (H.264)**:
   about a tenth of the data while things move (scrolling, video, dragging windows), and whatever
   stops moving is sent again lossless, so still text stays sharp. The choice is remembered per
-  computer. Video needs the desktop app and a helper of this version or newer (the browser viewer
+  computer. Video needs the desktop app and a Farlink host of this version or newer (the browser viewer
   always uses pictures).
 * **Sound**: you hear what the remote computer plays (Opus, about 12 KB/s, nothing while it is
   silent). **Mute** (in a screen window's bar, the open connection's row, or right-click a computer
@@ -343,7 +343,7 @@ AI coding assistants (and people).
 
 ```sh
 cargo build                      # all three programs
-cargo test                       # unit + end-to-end tests (real relay, helper and viewers)
+cargo test                       # unit + end-to-end tests (real relay, host and viewers)
 cargo test -- --ignored          # also real X11 screen capture on this machine
 ./target/debug/farlink --demo    # the app with sample computers, no server needed
 ./target/debug/farlink-server serve --url http://127.0.0.1:8470 --data ./data   # local server

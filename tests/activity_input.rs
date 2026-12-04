@@ -41,9 +41,12 @@ fn meter_looked_away(counts_as_use: bool) -> bool {
     let counted = inputs.clone();
     let screen = std::thread::spawn(move || {
         let open = || -> anyhow::Result<Box<dyn Desktop>> {
-            Ok(Box::new(Counting { inner: TestPattern::dual(), inputs: counted.clone() }))
+            Ok(Box::new(Counting {
+                inner: TestPattern::dual(),
+                inputs: counted.clone(),
+            }))
         };
-        farlink::host::run_screen_for(&open, false, counts_as_use, cmd_rx, out_tx, s2)
+        farlink::host::run_screen_for(&open, false, counts_as_use, None, cmd_rx, out_tx, s2)
     });
     // Pictures are drained so the screen thread never waits on them.
     let drain = std::thread::spawn(move || while out_rx.blocking_recv().is_some() {});
@@ -51,7 +54,11 @@ fn meter_looked_away(counts_as_use: bool) -> bool {
     let quality = farlink::quality::Quality::default();
     cmd_tx.send(SessionMsg::Quality { quality }).unwrap();
     for i in 0..5 {
-        let event = InputEvent::MouseMove { mon: 0, x: 0.1 * i as f32, y: 0.5 };
+        let event = InputEvent::MouseMove {
+            mon: 0,
+            x: 0.1 * i as f32,
+            y: 0.5,
+        };
         cmd_tx.send(SessionMsg::Input { event }).unwrap();
     }
     // Slow machines (GitHub's Windows ones) take a while to start the
@@ -73,9 +80,15 @@ fn meter_looked_away(counts_as_use: bool) -> bool {
 fn a_persons_input_counts_and_an_administrators_does_not() {
     assert!(!injected_recently());
     // A person (or a temporary link): the meter keeps looking, their mouse counts.
-    assert!(!meter_looked_away(true), "a person's input must count as use");
+    assert!(
+        !meter_looked_away(true),
+        "a person's input must count as use"
+    );
     // An administrator: the meter looks away while they work.
-    assert!(meter_looked_away(false), "an administrator's input must not count");
+    assert!(
+        meter_looked_away(false),
+        "an administrator's input must not count"
+    );
     std::thread::sleep(INJECTED_QUIET + Duration::from_millis(100));
     assert!(!injected_recently());
 }

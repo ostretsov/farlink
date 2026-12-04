@@ -71,8 +71,9 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     let disks = crate::disk_health::Watch::start(opts.demo);
     // UPS batteries, read every few seconds.
     let ups = crate::ups::Watch::start(opts.demo);
-    // "Someone connected" notices (each viewer once in a while).
-    let mut notices = crate::notice::Notices::default();
+    // "Someone connected" notices (each viewer once in a while), told by
+    // the sessions' screen threads.
+    let notices = Arc::new(std::sync::Mutex::new(crate::notice::Notices::default()));
     // The administrators' message for everyone stays on screen while the
     // relay is out of reach.
     let (mut announcer, mut announce_done) = crate::announce::Announcer::new(opts.demo);
@@ -86,7 +87,7 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
             activity: &activity,
             disks: &disks,
             ups: &ups,
-            notices: &mut notices,
+            notices: &notices,
         };
         match agent_connection(
             &cfg_path,
@@ -117,7 +118,7 @@ struct Agent<'a> {
     activity: &'a crate::activity::Watch,
     disks: &'a crate::disk_health::Watch,
     ups: &'a crate::ups::Watch,
-    notices: &'a mut crate::notice::Notices,
+    notices: &'a Arc<std::sync::Mutex<crate::notice::Notices>>,
     announcer: &'a mut crate::announce::Announcer,
     announce_done: &'a mut tokio::sync::mpsc::UnboundedReceiver<crate::announce::Outcome>,
 }
@@ -318,15 +319,21 @@ async fn agent_connection(
                     }
                     AgentMsg::OpenSession { session_id, view_only, shell, by } => {
                         let (Some(id), Some(secret)) = (cfg.machine_id.clone(), cfg.secret.clone()) else { continue };
-                        // Tell the person here who is coming.
-                        if let Some(notice) = agent.notices.opened(&by, view_only, Instant::now()) {
-                            crate::notice::show(&notice);
-                        }
+                        // The person here is told who is watching once the
+                        // viewer looks at a screen (see `crate::notice`).
+                        let notices = agent.notices.clone();
+                        let viewer = by.clone();
+                        let on_viewing: OnViewing = Box::new(move |view_only| {
+                            let notice = notices.lock().unwrap().opened(&viewer, view_only, Instant::now());
+                            if let Some(notice) = notice {
+                                crate::notice::show(&notice);
+                            }
+                        });
                         let server = cfg.server_url.clone();
                         // A person's (or a link's) input is someone using this computer.
                         let counts = crate::activity::counts_as_use(&by);
                         tokio::spawn(async move {
-                            if let Err(e) = run_session(server, id, secret, session_id, view_only, shell, counts, demo).await {
+                            if let Err(e) = run_session(server, id, secret, session_id, view_only, shell, counts, Some(on_viewing), demo).await {
                                 log::warn!("session ended: {e:#}");
                             }
                         });
@@ -593,6 +600,7 @@ pub async fn run_update(server: &str, force: bool) -> Result<Option<i32>, Update
 /// [`crate::direct`]). The relay socket stays the authority either way:
 /// mode switches and the end of the session only ever come from it.
 /// `shell`: the relay opened it for the administrator (remote shell allowed).
+/// `on_viewing`: tells the person here (see [`OnViewing`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session(
     server: String,
@@ -602,6 +610,7 @@ pub async fn run_session(
     view_only: bool,
     shell: bool,
     counts_as_use: bool,
+    on_viewing: Option<OnViewing>,
     demo: bool,
 ) -> Result<()> {
     let url = ws_url(
@@ -668,7 +677,17 @@ pub async fn run_session(
     let viewer = to_viewer_input;
     std::thread::Builder::new()
         .name("screen".into())
-        .spawn(move || screen_loop(demo, view_only, counts_as_use, cmd_rx, out_tx, stop2))?;
+        .spawn(move || {
+            screen_loop(
+                demo,
+                view_only,
+                counts_as_use,
+                on_viewing,
+                cmd_rx,
+                out_tx,
+                stop2,
+            )
+        })?;
     let (mut direct, mut direct_events) = crate::direct::DirectState::new(false);
     let mut relay_ping = tokio::time::interval(crate::direct::RELAY_PING);
     // Back on the relay: pictures sent on the broken path are lost, so the
@@ -1032,6 +1051,11 @@ impl ViewerInput {
     }
 }
 
+/// Called by the screen thread with the session's view-only when the person
+/// at this computer should be told that someone is watching (or now also
+/// using) the screen: [`crate::notice::SessionNotice`] decides when.
+pub type OnViewing = Box<dyn FnMut(bool) + Send>;
+
 /// Capture + encode loop on its own thread (screen APIs are not async).
 /// `counts_as_use`: the viewer's input is someone using this computer
 /// (`crate::activity::counts_as_use`), so the activity meter sees it.
@@ -1039,11 +1063,20 @@ pub fn screen_loop(
     demo: bool,
     view_only: bool,
     counts_as_use: bool,
+    on_viewing: Option<OnViewing>,
     rx: std::sync::mpsc::Receiver<SessionMsg>,
     tx: tokio::sync::mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
 ) {
-    run_screen_for(&|| desktop(demo), view_only, counts_as_use, rx, tx, stop)
+    run_screen_for(
+        &|| desktop(demo),
+        view_only,
+        counts_as_use,
+        on_viewing,
+        rx,
+        tx,
+        stop,
+    )
 }
 
 /// [`screen_loop`] with the desktop to use (`open` is called again when the
@@ -1055,7 +1088,7 @@ pub fn run_screen(
     tx: tokio::sync::mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
 ) {
-    run_screen_for(open, view_only, false, rx, tx, stop)
+    run_screen_for(open, view_only, false, None, rx, tx, stop)
 }
 
 /// [`run_screen`]; `counts_as_use`: the input injected for this viewer is
@@ -1064,6 +1097,7 @@ pub fn run_screen_for(
     open: &dyn Fn() -> Result<Box<dyn Desktop>>,
     mut view_only: bool,
     counts_as_use: bool,
+    mut on_viewing: Option<OnViewing>,
     rx: std::sync::mpsc::Receiver<SessionMsg>,
     tx: tokio::sync::mpsc::Sender<Message>,
     stop: Arc<AtomicBool>,
@@ -1111,6 +1145,7 @@ pub fn run_screen_for(
     }) {
         return;
     }
+    let mut notice = crate::notice::SessionNotice::new(Instant::now());
     let mut quality = Quality::default();
     // The viewer answers the hello with its quality choice; wait for it
     // briefly so the first (largest) picture is already the right size.
@@ -1248,6 +1283,13 @@ pub fn run_screen_for(
                 return;
             }
             let start = Instant::now();
+            // Watching a screen: the person here is told.
+            let watching = watch.as_ref().is_none_or(|w| !w.is_empty()) && !monitors.is_empty();
+            if let Some(tell) = on_viewing.as_mut()
+                && let Some(v) = notice.due(start, watching, view_only)
+            {
+                tell(v);
+            }
 
             if last_monitor_check.elapsed() > Duration::from_secs(3) {
                 last_monitor_check = Instant::now();
@@ -2258,7 +2300,7 @@ pub mod service {
                         })
                     }
                     Err(e) => {
-                        log::error!("starting helper: {e:#}");
+                        log::error!("starting host: {e:#}");
                         std::thread::sleep(Duration::from_secs(3));
                     }
                 }
@@ -2281,7 +2323,7 @@ pub mod service {
         unsafe {
             let job = CreateJobObjectW(null(), null());
             if job.is_null() {
-                log::warn!("no job object for the helper ({})", GetLastError());
+                log::warn!("no job object for the host ({})", GetLastError());
                 return null_mut();
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
@@ -2294,7 +2336,7 @@ pub mod service {
             ) == 0
             {
                 log::warn!(
-                    "helper job: SetInformationJobObject failed ({})",
+                    "host job: SetInformationJobObject failed ({})",
                     GetLastError()
                 );
                 CloseHandle(job);
@@ -2359,7 +2401,7 @@ pub mod service {
                 anyhow::bail!("CreateProcessAsUserW failed ({})", GetLastError());
             }
             if !job.is_null() && AssignProcessToJobObject(job, pi.hProcess) == 0 {
-                log::warn!("helper not in its job ({})", GetLastError());
+                log::warn!("host not in its job ({})", GetLastError());
             }
             ResumeThread(pi.hThread);
             CloseHandle(pi.hThread);
@@ -2445,11 +2487,21 @@ mod tests {
 
     /// Runs the real capture loop on the pretend two-screen computer.
     fn run_loop(first: Vec<SessionMsg>, millis: u64) -> Vec<Message> {
+        run_loop_with(first, millis, None)
+    }
+
+    fn run_loop_with(
+        first: Vec<SessionMsg>,
+        millis: u64,
+        on_viewing: Option<OnViewing>,
+    ) -> Vec<Message> {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
-        let th = std::thread::spawn(move || screen_loop(true, false, false, cmd_rx, out_tx, s2));
+        let th = std::thread::spawn(move || {
+            screen_loop(true, false, false, on_viewing, cmd_rx, out_tx, s2)
+        });
         for m in first {
             cmd_tx.send(m).unwrap();
         }
@@ -2485,6 +2537,37 @@ mod tests {
     }
 
     use std::collections::HashSet;
+
+    /// What a session tells the person at the computer, with these first
+    /// viewer messages.
+    fn notices_for(first: Vec<SessionMsg>) -> std::thread::JoinHandle<Vec<bool>> {
+        std::thread::spawn(move || {
+            let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let t = told.clone();
+            let millis = (crate::notice::WATCHING_FOR + Duration::from_millis(1500)).as_millis();
+            run_loop_with(
+                first,
+                millis as u64,
+                Some(Box::new(move |v| t.lock().unwrap().push(v))),
+            );
+            told.lock().unwrap().clone()
+        })
+    }
+
+    #[test]
+    fn the_person_is_told_when_a_screen_is_watched_only() {
+        let fast = Quality::preset(Preset::Fast);
+        let screen = notices_for(vec![SessionMsg::Quality { quality: fast }]);
+        // The desktop app's shell and file windows: no screens.
+        let shell = notices_for(vec![
+            SessionMsg::Quality { quality: fast },
+            SessionMsg::Watch { monitors: vec![] },
+        ]);
+        let one = notices_for(vec![SessionMsg::Watch { monitors: vec![1] }]);
+        assert_eq!(screen.join().unwrap(), vec![false], "control session");
+        assert_eq!(shell.join().unwrap(), Vec::<bool>::new(), "shell / files");
+        assert_eq!(one.join().unwrap(), vec![false], "one screen watched");
+    }
 
     #[test]
     fn only_watched_screens_are_captured() {

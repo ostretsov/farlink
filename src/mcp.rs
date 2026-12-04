@@ -691,7 +691,7 @@ impl Mcp {
             wait(h, 15.0, "the remote shell", |s| {
                 s.shell.cwd.is_some().then_some(())
             })
-            .context("The remote shell did not answer (is the helper older than this app?)")?;
+            .context("The remote shell did not answer (is the host older than this app?)")?;
             // A connection closed while idle: back to the folder it was in.
             if let Some(dir) = remembered {
                 go_back_to(h, &dir);
@@ -1161,7 +1161,7 @@ fn tool_list() -> Vec<Value> {
             "Disk health",
             "Health of the physical disks of one computer, or of every computer (worst first): verdict (healthy / watch / replace soon / not known) with the reasons, \
              SSD wear (% of rated life used), temperature, hours in use, errors the disk could not correct, and which drive letters are on it. \
-             From the helper's last check (Windows computers, every 6 hours; kept while a computer is offline). \
+             From the host's last check (Windows computers, every 6 hours; kept while a computer is offline). \
              Use it to find disks that are wearing out or failing before they die.",
             json!({ "computer": { "type": "string", "description": "Only this computer (name, hostname or id); leave out for all" } }),
             &[],
@@ -1240,7 +1240,7 @@ fn tool_list() -> Vec<Value> {
         tool(
             "run_command",
             "Run a shell command",
-            "Run a command on the computer (bash on Linux, PowerShell or cmd on Windows; as the helper's user: SYSTEM on Windows) and get its output and exit code. No terminal: interactive full-screen programs don't work. The shell's folder is kept between calls (`cd` changes it). Administrator only.",
+            "Run a command on the computer (bash on Linux, PowerShell or cmd on Windows; as the Farlink host's user: SYSTEM on Windows) and get its output and exit code. No terminal: interactive full-screen programs don't work. The shell's folder is kept between calls (`cd` changes it). Administrator only.",
             json!({
                 "computer": computer,
                 "command": { "type": "string" },
@@ -1307,7 +1307,7 @@ fn tool_list() -> Vec<Value> {
         tool(
             "wake_computer",
             "Wake up a computer",
-            "Wake a sleeping or switched-off computer with Wake-on-LAN, sent by another Farlink computer that is on in the same network. Works only when Wake-on-LAN is enabled on that computer and its helper was online at least once since being updated.",
+            "Wake a sleeping or switched-off computer with Wake-on-LAN, sent by another Farlink computer that is on in the same network. Works only when Wake-on-LAN is enabled on that computer and its Farlink host was online at least once since being updated.",
             json!({ "computer": computer }),
             &["computer"],
             false,
@@ -1644,7 +1644,7 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
     list.sort_by_key(|m| (!m.online, m.machine.name.to_lowercase()));
     if list.is_empty() {
         return if ov.machines.is_empty() {
-            "No computers yet: install the Farlink helper with the install link from the web admin."
+            "No computers yet: install the Farlink host with the install link from the web admin."
                 .into()
         } else {
             "No computer matches.".into()
@@ -1677,7 +1677,7 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
         if mc.hostname != mc.name {
             out.push_str(&format!(" · hostname: {}", mc.hostname));
         }
-        out.push_str(&format!("\n  system: {} · helper {}\n", mc.os, mc.version));
+        out.push_str(&format!("\n  system: {} · host {}\n", mc.os, mc.version));
         let screens: Vec<String> = mc
             .monitors
             .iter()
@@ -1768,7 +1768,7 @@ pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
     });
     if list.is_empty() {
         return match only {
-            Some(_) => "No UPS is connected to it over USB (or its helper is older than 0.1.59, or not on Windows).".into(),
+            Some(_) => "No UPS is connected to it over USB (or its Farlink host is older than 0.1.59, or not on Windows).".into(),
             None => "No computer reports a UPS connected over USB.".into(),
         };
     }
@@ -1788,7 +1788,9 @@ pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
             if x.on_battery {
                 facts.push(format!(
                     "ON BATTERY{}",
-                    u.on_battery_since.map(|t| format!(" for {}", ago(t))).unwrap_or_default()
+                    u.on_battery_since
+                        .map(|t| format!(" for {}", ago(t)))
+                        .unwrap_or_default()
                 ));
             }
             if let Some(c) = x.charge {
@@ -1806,7 +1808,9 @@ pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
             let test = x.test.map_or("not reported", |t| t.label());
             facts.push(format!(
                 "self-test {test}{}",
-                u.test_at.map(|t| format!(" ({} ago)", ago(t))).unwrap_or_default()
+                u.test_at
+                    .map(|t| format!(" ({} ago)", ago(t)))
+                    .unwrap_or_default()
             ));
             out.push_str(&format!(
                 "  * {} — {}\n    {}\n",
@@ -1915,7 +1919,7 @@ pub fn disk_health(ov: &Overview, only: Option<&str>) -> String {
     if !unknown.is_empty() {
         if only.is_some() {
             out.push_str(&format!(
-                "{}: no disk health yet. Its helper reports it on Windows from version 0.1.36 on, a minute after it starts and then every 6 hours.\n",
+                "{}: no disk health yet. Its Farlink host reports it on Windows from version 0.1.36 on, a minute after it starts and then every 6 hours.\n",
                 unknown[0]
             ));
         } else {

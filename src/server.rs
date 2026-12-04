@@ -56,7 +56,7 @@ const NAV_PAGES: [(&str, &str, &str); 5] = [
     (
         "/logs",
         "Installation logs",
-        "What the installer and helper updates showed on each computer",
+        "What the installer and host updates showed on each computer",
     ),
     (
         "/audit",
@@ -629,7 +629,7 @@ impl Relay {
             .read_store(|s| s.machines.get(machine_id).map(|m| m.wake.clone()))
             .ok_or("Unknown computer")?
             .ok_or(
-                "Farlink does not know this computer's network card yet: its helper must be \
+                "Farlink does not know this computer's network card yet: its Farlink host must be \
                  updated and online once before it can be woken",
             )?;
         if self.is_online(machine_id) {
@@ -669,7 +669,7 @@ impl Relay {
         if senders.is_empty() {
             return Err(
                 "No computer in its network is online to send the wake signal \
-                 (one of the computers in the same LAN must be on and have an updated helper)"
+                 (one of the computers in the same LAN must be on and have an updated Farlink host)"
                     .into(),
             );
         }
@@ -732,7 +732,7 @@ impl Relay {
         let id = update_log_id(machine_id, version);
         let text = if log.trim().is_empty() {
             format!(
-                "Update to {} failed\n(this helper sends no details)\n\nerror:\n  {error}\n",
+                "Update to {} failed\n(this host sends no details)\n\nerror:\n  {error}\n",
                 if version.is_empty() {
                     "the published version"
                 } else {
@@ -1005,7 +1005,7 @@ impl Relay {
             }
             Ok(Ok(Some(e))) => Err(format!("The computer refused: {e}")),
             _ => Err(
-                "The computer did not answer: its helper may be too old for this (update it first)"
+                "The computer did not answer: its Farlink host may be too old for this (update it first)"
                     .into(),
             ),
         }
@@ -1039,7 +1039,7 @@ impl Relay {
             Ok(Ok(None)) => Ok(()),
             Ok(Ok(Some(e))) => Err(format!("Not started: {e}")),
             _ => Err(
-                "The computer did not answer: its helper may be too old for this (update it first)"
+                "The computer did not answer: its Farlink host may be too old for this (update it first)"
                     .into(),
             ),
         }
@@ -1606,7 +1606,7 @@ async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Res
 pub fn linux_script(server: &str, token: &str) -> String {
     format!(
         r#"#!/bin/sh
-# Farlink helper installer for Ubuntu (X11 desktop): a root system service that
+# Farlink host installer for Ubuntu (X11 desktop): a root system service that
 # follows the sign-in screen and whoever is signed in.
 # What it shows is also sent to the server as this computer's installation log
 # (the sudo password is typed straight to sudo and never part of it).
@@ -1625,14 +1625,14 @@ main() {{
   TARGET=x86_64-unknown-linux-gnu
   case "$(uname -m)" in aarch64|arm64) TARGET=aarch64-unknown-linux-gnu;; esac
   TMP=$(mktemp -d) || fail "could not make a temporary folder"
-  echo "Downloading the Farlink helper..."
-  curl -fsSL "$SERVER/download/$TARGET/farlink-host" -o "$TMP/farlink-host" || fail "could not download the helper from $SERVER"
-  chmod +x "$TMP/farlink-host" || fail "could not make the helper runnable"
+  echo "Downloading the Farlink host..."
+  curl -fsSL "$SERVER/download/$TARGET/farlink-host" -o "$TMP/farlink-host" || fail "could not download the host from $SERVER"
+  chmod +x "$TMP/farlink-host" || fail "could not make the host runnable"
   USER_NAME="${{SUDO_USER:-$(id -un)}}"
   echo "Desktop user: $USER_NAME"
   if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; else SUDO=; fi
   $SUDO "$TMP/farlink-host" install --server "$SERVER" --token "$TOKEN" --user "$USER_NAME" --install-id "$ID" \
-    || fail "the helper installer stopped with an error (see above)"
+    || fail "the host installer stopped with an error (see above)"
   rm -rf "$TMP"
   echo "Done."
 }}
@@ -1650,7 +1650,7 @@ exit "$STATUS"
 
 pub fn windows_script(server: &str, token: &str) -> String {
     format!(
-        r#"# Farlink helper installer for Windows 10/11 and Windows Server 2016+.
+        r#"# Farlink host installer for Windows 10/11 and Windows Server 2016+.
 # What it shows is also sent to the server as this computer's installation log.
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -1723,21 +1723,21 @@ $allowed = @("$env:ProgramFiles\Farlink", "$env:ProgramData\Farlink", $dl)
 try {{ Add-MpPreference -ExclusionPath $allowed -ErrorAction Stop }} catch {{ Write-Host "Note: could not add Windows Defender exclusions ($($_.Exception.Message))." }}
 New-Item -ItemType Directory -Force $dl | Out-Null
 $tmp = Join-Path $dl 'farlink-host-setup.exe'
-Write-Host 'Downloading the Farlink helper...'
+Write-Host 'Downloading the Farlink host...'
 try {{
   Invoke-WebRequest -UseBasicParsing -Uri "$server/download/x86_64-pc-windows-gnu/farlink-host.exe" -OutFile $tmp
 }} catch {{
-  Fail "Could not download the Farlink helper from $server : $($_.Exception.Message)"
+  Fail "Could not download the Farlink host from $server : $($_.Exception.Message)"
 }}
 Start-Sleep -Seconds 2
 if (-not (Test-Path $tmp)) {{
-  Fail ("The downloaded helper disappeared - most likely your antivirus (Windows Defender) removed it.`n" +
+  Fail ("The downloaded host disappeared - most likely your antivirus (Windows Defender) removed it.`n" +
         "Open Windows Security > Virus & threat protection > Protection history, allow 'farlink-host', then run this install link again.")
 }}
-# The helper sends its own steps and output to the same log (--install-id).
+# The host sends its own steps and output to the same log (--install-id).
 & $tmp install --server $server --token $token --install-id $id
 $code = $LASTEXITCODE
-Write-Host "Helper installer finished (exit code $code)."
+Write-Host "Host installer finished (exit code $code)."
 Remove-Item $tmp -ErrorAction SilentlyContinue
 try {{ Remove-MpPreference -ExclusionPath $dl -ErrorAction Stop }} catch {{ }}
 if ($code -ne 0) {{
@@ -1764,7 +1764,7 @@ pub fn windows_cmd(server: &str, token: &str) -> String {
         // fltmc only works for an administrator.
         "fltmc >nul 2>&1".to_string(),
         "if errorlevel 1 goto elevate".to_string(),
-        "echo Installing Farlink helper...".to_string(),
+        "echo Installing Farlink host...".to_string(),
         format!(
             "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm '{server}/install/{token}/windows.ps1')\""
         ),
@@ -4641,7 +4641,7 @@ mod tests {
         assert!(sh.contains("$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=$1"));
         assert!(
             sh.contains("--install-id \"$ID\""),
-            "the helper's part joins the same log"
+            "the host's part joins the same log"
         );
         assert!(
             sh.contains("report started"),

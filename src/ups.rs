@@ -165,7 +165,12 @@ impl Ups {
 
     /// "CyberPower CP1500PFCLCD".
     pub fn name(&self) -> String {
-        if self.maker.is_empty() || self.model.to_lowercase().contains(&self.maker.to_lowercase()) {
+        if self.maker.is_empty()
+            || self
+                .model
+                .to_lowercase()
+                .contains(&self.maker.to_lowercase())
+        {
             self.model.clone()
         } else {
             format!("{} {}", self.maker, self.model)
@@ -274,10 +279,7 @@ pub const RUNTIME: &[Field] = &[
     &[POWER_SUMMARY, RUN_TIME_TO_EMPTY],
     &[BATTERY, RUN_TIME_TO_EMPTY],
 ];
-pub const LOAD: &[Field] = &[
-    &[OUTPUT, PERCENT_LOAD],
-    &[POWER_SUMMARY, PERCENT_LOAD],
-];
+pub const LOAD: &[Field] = &[&[OUTPUT, PERCENT_LOAD], &[POWER_SUMMARY, PERCENT_LOAD]];
 pub const WATTS: &[Field] = &[&[OUTPUT, CONFIG_ACTIVE_POWER]];
 pub const INPUT_VOLTS: &[Field] = &[&[INPUT, VOLTAGE]];
 pub const TEMP: &[Field] = &[&[POWER_SUMMARY, TEMPERATURE], &[BATTERY, TEMPERATURE]];
@@ -349,7 +351,11 @@ pub fn decode(dev: &mut dyn HidUps, maker: &str, model: &str, serial: &str) -> O
     };
     let model = model.trim();
     Some(Ups {
-        model: if model.is_empty() { "UPS".into() } else { model.into() },
+        model: if model.is_empty() {
+            "UPS".into()
+        } else {
+            model.into()
+        },
         maker: maker_name(maker),
         serial: real_serial(serial),
         on_battery,
@@ -481,12 +487,18 @@ fn similar_load(a: u8, b: u8) -> bool {
 /// Runtime at full charge now vs. the best one seen at a similar load at
 /// least 30 days earlier: (now, then, share).
 pub fn runtime_trend(days: &[RuntimePoint], now: u64) -> Option<(u32, u32, f64)> {
-    let cur = days.last().filter(|p| now.saturating_sub(p.at) <= 7 * DAY)?;
+    let cur = days
+        .last()
+        .filter(|p| now.saturating_sub(p.at) <= 7 * DAY)?;
     let then = days
         .iter()
         .filter(|p| p.at + 30 * DAY <= cur.at && p.runtime >= 60 && similar_load(p.load, cur.load))
         .max_by_key(|p| p.runtime)?;
-    Some((cur.runtime, then.runtime, cur.runtime as f64 / then.runtime as f64))
+    Some((
+        cur.runtime,
+        then.runtime,
+        cur.runtime as f64 / then.runtime as f64,
+    ))
 }
 
 /// The verdict on a UPS's battery: level, reasons.
@@ -500,9 +512,7 @@ pub fn assess(u: &Ups, h: Option<&UpsHistory>, now: u64) -> (Level, Vec<String>)
         Some(TestResult::Error) => {
             replace.push("the battery failed the UPS's last self-test".into())
         }
-        Some(TestResult::Warning) => {
-            watch.push("the UPS's last self-test gave a warning".into())
-        }
+        Some(TestResult::Warning) => watch.push("the UPS's last self-test gave a warning".into()),
         _ => {}
     }
     if let Some((cur, then, share)) = h.and_then(|h| runtime_trend(&h.days, now)) {
@@ -698,10 +708,17 @@ impl UpsStore {
             if u.full_on_mains()
                 && let (Some(runtime), Some(load)) = (u.runtime, u.load)
             {
-                let point = RuntimePoint { at: now, runtime, load };
+                let point = RuntimePoint {
+                    at: now,
+                    runtime,
+                    load,
+                };
                 match h.days.last_mut() {
                     Some(last) if now.saturating_sub(last.at) < DAY => {
-                        *last = RuntimePoint { at: last.at, ..point };
+                        *last = RuntimePoint {
+                            at: last.at,
+                            ..point
+                        };
                     }
                     _ => {
                         h.days.push(point);
@@ -736,7 +753,13 @@ impl UpsStore {
                 let (level, reasons) = assess(u, h, now);
                 let since = now.saturating_sub(OUTAGE_DAYS * DAY);
                 let mut outages: Vec<Outage> = h
-                    .map(|h| h.outages.iter().filter(|o| o.start >= since).copied().collect())
+                    .map(|h| {
+                        h.outages
+                            .iter()
+                            .filter(|o| o.start >= since)
+                            .copied()
+                            .collect()
+                    })
                     .unwrap_or_default();
                 outages.reverse();
                 UpsView {
@@ -787,7 +810,11 @@ impl Watch {
         let latest = w.latest.clone();
         let demo_test = w.demo_test.clone();
         let fast_until = w.fast_until.clone();
-        let poll = if demo { Duration::from_millis(500) } else { POLL };
+        let poll = if demo {
+            Duration::from_millis(500)
+        } else {
+            POLL
+        };
         let spawned = std::thread::Builder::new()
             .name("ups".into())
             .spawn(move || {
@@ -966,13 +993,17 @@ mod win {
             std::thread::sleep(Duration::from_millis(5));
             let mut buf = vec![0u8; self.report_len.max(2)];
             buf[0] = id;
-            let ok = unsafe { HidD_GetFeature(self.handle, buf.as_mut_ptr().cast(), buf.len() as u32) };
+            let ok =
+                unsafe { HidD_GetFeature(self.handle, buf.as_mut_ptr().cast(), buf.len() as u32) };
             let r = ok.then_some(buf);
             self.reports.insert(id, r.clone());
             r
         }
 
-        fn string(&self, f: unsafe extern "system" fn(HANDLE, *mut core::ffi::c_void, u32) -> bool) -> String {
+        fn string(
+            &self,
+            f: unsafe extern "system" fn(HANDLE, *mut core::ffi::c_void, u32) -> bool,
+        ) -> String {
             let mut buf = [0u16; 128];
             let ok = unsafe { f(self.handle, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) };
             if !ok {
@@ -991,7 +1022,15 @@ mod win {
             let mut caps = vec![HIDP_VALUE_CAPS::default(); 16];
             let mut n = caps.len() as u16;
             let st = unsafe {
-                HidP_GetSpecificValueCaps(HidP_Feature, page, 0, id, caps.as_mut_ptr(), &mut n, self.ppd)
+                HidP_GetSpecificValueCaps(
+                    HidP_Feature,
+                    page,
+                    0,
+                    id,
+                    caps.as_mut_ptr(),
+                    &mut n,
+                    self.ppd,
+                )
             };
             if st == HIDP_STATUS_SUCCESS {
                 for c in caps.iter().take(n as usize) {
@@ -1027,7 +1066,15 @@ mod win {
             let mut caps = vec![HIDP_BUTTON_CAPS::default(); 16];
             let mut n = caps.len() as u16;
             let st = unsafe {
-                HidP_GetSpecificButtonCaps(HidP_Feature, page, 0, id, caps.as_mut_ptr(), &mut n, self.ppd)
+                HidP_GetSpecificButtonCaps(
+                    HidP_Feature,
+                    page,
+                    0,
+                    id,
+                    caps.as_mut_ptr(),
+                    &mut n,
+                    self.ppd,
+                )
             };
             if st != HIDP_STATUS_SUCCESS {
                 return None;
@@ -1080,7 +1127,12 @@ mod win {
         unsafe {
             let mut guid = std::mem::zeroed();
             HidD_GetHidGuid(&mut guid);
-            let set = SetupDiGetClassDevsW(&guid, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+            let set = SetupDiGetClassDevsW(
+                &guid,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            );
             if set as isize == -1 {
                 return out;
             }
@@ -1091,7 +1143,14 @@ mod win {
                     break;
                 }
                 let mut need = 0u32;
-                SetupDiGetDeviceInterfaceDetailW(set, &data, std::ptr::null_mut(), 0, &mut need, std::ptr::null_mut());
+                SetupDiGetDeviceInterfaceDetailW(
+                    set,
+                    &data,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut need,
+                    std::ptr::null_mut(),
+                );
                 if need < 8 {
                     continue;
                 }
@@ -1099,7 +1158,15 @@ mod win {
                 let mut buf = vec![0u32; (need as usize).div_ceil(4) + 1];
                 let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
                 (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-                if SetupDiGetDeviceInterfaceDetailW(set, &data, detail, need, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                if SetupDiGetDeviceInterfaceDetailW(
+                    set,
+                    &data,
+                    detail,
+                    need,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
                     continue;
                 }
                 let path = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
@@ -1118,7 +1185,15 @@ mod win {
             let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
             let mut handle = INVALID_HANDLE_VALUE;
             for access in [GENERIC_READ | GENERIC_WRITE, 0] {
-                handle = CreateFileW(path.as_ptr(), access, share, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+                handle = CreateFileW(
+                    path.as_ptr(),
+                    access,
+                    share,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
                 if handle != INVALID_HANDLE_VALUE {
                     break;
                 }
@@ -1146,12 +1221,20 @@ mod win {
                 return None; // not a UPS (dropping closes it)
             }
             dev.report_len = caps.FeatureReportByteLength as usize;
-            let mut nodes = vec![HIDP_LINK_COLLECTION_NODE::default(); caps.NumberLinkCollectionNodes.max(1) as usize];
+            let mut nodes = vec![
+                HIDP_LINK_COLLECTION_NODE::default();
+                caps.NumberLinkCollectionNodes.max(1) as usize
+            ];
             let mut n = nodes.len() as u32;
             if HidP_GetLinkCollectionNodes(nodes.as_mut_ptr(), &mut n, ppd) == HIDP_STATUS_SUCCESS {
                 dev.nodes = nodes[..n as usize]
                     .iter()
-                    .map(|c| ((c.LinkUsagePage as u32) << 16 | c.LinkUsage as u32, c.Parent))
+                    .map(|c| {
+                        (
+                            (c.LinkUsagePage as u32) << 16 | c.LinkUsage as u32,
+                            c.Parent,
+                        )
+                    })
                     .collect();
             }
             Some(dev)
@@ -1170,7 +1253,15 @@ mod win {
             let mut caps = vec![HIDP_VALUE_CAPS::default(); 16];
             let mut n = caps.len() as u16;
             let st = unsafe {
-                HidP_GetSpecificValueCaps(HidP_Feature, page, 0, id, caps.as_mut_ptr(), &mut n, self.ppd)
+                HidP_GetSpecificValueCaps(
+                    HidP_Feature,
+                    page,
+                    0,
+                    id,
+                    caps.as_mut_ptr(),
+                    &mut n,
+                    self.ppd,
+                )
             };
             if st != HIDP_STATUS_SUCCESS {
                 return Err("this UPS has no self-test that can be started over USB".into());
@@ -1178,15 +1269,21 @@ mod win {
             let cap = caps
                 .iter()
                 .take(n as usize)
-                .find(|c| SELF_TEST.iter().any(|f| field_matches(f, &self.chain(c.LinkCollection), TEST)))
+                .find(|c| {
+                    SELF_TEST
+                        .iter()
+                        .any(|f| field_matches(f, &self.chain(c.LinkCollection), TEST))
+                })
                 .copied()
                 .ok_or("this UPS has no self-test that can be started over USB")?;
             // Nothing else risky in the same report.
             let mut all = vec![HIDP_VALUE_CAPS::default(); 256];
             let mut n = all.len() as u16;
-            if unsafe { HidP_GetValueCaps(HidP_Feature, all.as_mut_ptr(), &mut n, self.ppd) } == HIDP_STATUS_SUCCESS
+            if unsafe { HidP_GetValueCaps(HidP_Feature, all.as_mut_ptr(), &mut n, self.ppd) }
+                == HIDP_STATUS_SUCCESS
                 && all.iter().take(n as usize).any(|c| {
-                    let usage = (c.UsagePage as u32) << 16 | unsafe { c.Anonymous.NotRange.Usage } as u32;
+                    let usage =
+                        (c.UsagePage as u32) << 16 | unsafe { c.Anonymous.NotRange.Usage } as u32;
                     c.ReportID == cap.ReportID && !c.IsRange && DELAYS.contains(&usage)
                 })
             {
@@ -1209,8 +1306,12 @@ mod win {
             if st != HIDP_STATUS_SUCCESS {
                 return Err("could not prepare the self-test request".into());
             }
-            if !unsafe { HidD_SetFeature(self.handle, report.as_ptr().cast(), report.len() as u32) } {
-                return Err(format!("the UPS refused the self-test ({})", std::io::Error::last_os_error()));
+            if !unsafe { HidD_SetFeature(self.handle, report.as_ptr().cast(), report.len() as u32) }
+            {
+                return Err(format!(
+                    "the UPS refused the self-test ({})",
+                    std::io::Error::last_os_error()
+                ));
             }
             Ok(())
         }
@@ -1289,7 +1390,13 @@ mod tests {
 
     #[test]
     fn reads_what_a_cyberpower_reports() {
-        let u = decode(&mut cyberpower(true, 100.0, 1530.0, false, 1.0), "CPS", "CP1500PFCLCD", "000000000000").unwrap();
+        let u = decode(
+            &mut cyberpower(true, 100.0, 1530.0, false, 1.0),
+            "CPS",
+            "CP1500PFCLCD",
+            "000000000000",
+        )
+        .unwrap();
         assert_eq!(
             u,
             Ups {
@@ -1313,14 +1420,23 @@ mod tests {
         assert_eq!(u.name(), "CyberPower CP1500PFCLCD");
         assert_eq!(u.key(), "CP1500PFCLCD", "placeholder serials are not used");
 
-        let u = decode(&mut cyberpower(false, 64.0, 700.0, true, 3.0), "CPS", "CP850PFCLCD", "CDQHW2009217").unwrap();
+        let u = decode(
+            &mut cyberpower(false, 64.0, 700.0, true, 3.0),
+            "CPS",
+            "CP850PFCLCD",
+            "CDQHW2009217",
+        )
+        .unwrap();
         assert!(u.on_battery && u.replace_battery);
         assert_eq!(u.test, Some(TestResult::Error));
         assert_eq!(u.key(), "CP850PFCLCD|CDQHW2009217");
         assert_eq!(u.charge_text(), "64%, about 12 min left");
 
         // A keyboard or anything else that tells nothing about power.
-        assert_eq!(decode(&mut Fake(vec![]), "Logitech", "USB Keyboard", ""), None);
+        assert_eq!(
+            decode(&mut Fake(vec![]), "Logitech", "USB Keyboard", ""),
+            None
+        );
     }
 
     #[test]
@@ -1333,7 +1449,13 @@ mod tests {
             (vec![UPS, BATTERY, TEMPERATURE], 298.15),
             (vec![UPS, PRESENT_STATUS, DISCHARGING], 1.0),
         ]);
-        let u = decode(&mut f, "American Power Conversion", "Back-UPS ES 700", "4B1234P56789").unwrap();
+        let u = decode(
+            &mut f,
+            "American Power Conversion",
+            "Back-UPS ES 700",
+            "4B1234P56789",
+        )
+        .unwrap();
         assert_eq!(u.maker, "APC");
         assert!(u.on_battery);
         assert_eq!(u.charge, Some(100));
@@ -1347,10 +1469,22 @@ mod tests {
         // Output.Voltage is not Input.Voltage, nor the battery's.
         assert!(field_matches(&[INPUT, VOLTAGE], &[UPS, INPUT], VOLTAGE));
         assert!(!field_matches(&[INPUT, VOLTAGE], &[UPS, OUTPUT], VOLTAGE));
-        assert!(!field_matches(&[INPUT, VOLTAGE], &[UPS, POWER_SUMMARY], VOLTAGE));
+        assert!(!field_matches(
+            &[INPUT, VOLTAGE],
+            &[UPS, POWER_SUMMARY],
+            VOLTAGE
+        ));
         // Collections between the named ones don't matter; order does.
-        assert!(field_matches(&[POWER_SUMMARY, AC_PRESENT], &[UPS, POWER_SUMMARY, PRESENT_STATUS], AC_PRESENT));
-        assert!(!field_matches(&[PRESENT_STATUS, POWER_SUMMARY, AC_PRESENT], &[UPS, POWER_SUMMARY, PRESENT_STATUS], AC_PRESENT));
+        assert!(field_matches(
+            &[POWER_SUMMARY, AC_PRESENT],
+            &[UPS, POWER_SUMMARY, PRESENT_STATUS],
+            AC_PRESENT
+        ));
+        assert!(!field_matches(
+            &[PRESENT_STATUS, POWER_SUMMARY, AC_PRESENT],
+            &[UPS, POWER_SUMMARY, PRESENT_STATUS],
+            AC_PRESENT
+        ));
         assert!(!field_matches(&[], &[UPS], AC_PRESENT));
     }
 
@@ -1358,24 +1492,45 @@ mod tests {
     fn sends_power_cuts_at_once_and_small_changes_seldom() {
         let a = demo_ups();
         let soon = Duration::from_secs(15);
-        assert!(!changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&a), REFRESH), "nothing new");
+        assert!(
+            !changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&a), REFRESH),
+            "nothing new"
+        );
         let mut b = a.clone();
         b.runtime = Some(1500);
         b.load = Some(27);
-        assert!(!changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&b), soon), "a little");
-        assert!(changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&b), REFRESH), "now and then");
+        assert!(
+            !changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&b), soon),
+            "a little"
+        );
+        assert!(
+            changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&b), REFRESH),
+            "now and then"
+        );
         b.load = Some(40);
-        assert!(changed_enough(std::slice::from_ref(&a), &[b], soon), "a big load change");
+        assert!(
+            changed_enough(std::slice::from_ref(&a), &[b], soon),
+            "a big load change"
+        );
         let mut cut = a.clone();
         cut.on_battery = true;
-        assert!(changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&cut), soon), "power cut");
+        assert!(
+            changed_enough(std::slice::from_ref(&a), std::slice::from_ref(&cut), soon),
+            "power cut"
+        );
         let mut lower = cut.clone();
         lower.charge = Some(99);
-        assert!(changed_enough(&[cut], &[lower], soon), "every step on battery");
+        assert!(
+            changed_enough(&[cut], &[lower], soon),
+            "every step on battery"
+        );
         let mut bad = a.clone();
         bad.test = Some(TestResult::Error);
         assert!(changed_enough(std::slice::from_ref(&a), &[bad], soon));
-        assert!(changed_enough(std::slice::from_ref(&a), &[], soon), "unplugged");
+        assert!(
+            changed_enough(std::slice::from_ref(&a), &[], soon),
+            "unplugged"
+        );
         assert!(changed_enough(&[], &[a], soon), "plugged in");
     }
 
@@ -1404,7 +1559,11 @@ mod tests {
         assert_eq!(l, Level::Watch);
         assert_eq!(why, ["only 2 min of runtime at full charge with 25% load"]);
         u.load = Some(90);
-        assert_eq!(assess(&u, None, now).0, Level::Ok, "a heavy load explains it");
+        assert_eq!(
+            assess(&u, None, now).0,
+            Level::Ok,
+            "a heavy load explains it"
+        );
 
         // Old.
         let h = UpsHistory {
@@ -1413,12 +1572,18 @@ mod tests {
         };
         let (l, why) = assess(&ok, Some(&h), now);
         assert_eq!(l, Level::Watch);
-        assert!(why[0].starts_with("in use for at least 4.0 years"), "{why:?}");
+        assert!(
+            why[0].starts_with("in use for at least 4.0 years"),
+            "{why:?}"
+        );
 
         let mut u = ok.clone();
         u.overload = true;
         u.load = Some(112);
-        assert_eq!(assess(&u, None, now).1, ["overloaded (112% load): too much is plugged into it"]);
+        assert_eq!(
+            assess(&u, None, now).1,
+            ["overloaded (112% load): too much is plugged into it"]
+        );
 
         let nothing = Ups {
             model: "UPS".into(),
@@ -1444,14 +1609,29 @@ mod tests {
         // 25 min → 10 min at ~25 % load: replace.
         let (l, why) = assess(&u, Some(&h(vec![p(200, 1500, 24), p(1, 600, 26)])), now);
         assert_eq!(l, Level::Replace);
-        assert_eq!(why, ["runtime at full charge fell from 25 min to 10 min at a similar load (40% left)"]);
+        assert_eq!(
+            why,
+            ["runtime at full charge fell from 25 min to 10 min at a similar load (40% left)"]
+        );
         // To 65 %: watch.
-        assert_eq!(assess(&u, Some(&h(vec![p(200, 1500, 25), p(1, 975, 25)])), now).0, Level::Watch);
+        assert_eq!(
+            assess(&u, Some(&h(vec![p(200, 1500, 25), p(1, 975, 25)])), now).0,
+            Level::Watch
+        );
         // A different load says nothing; nor does a recent first point.
-        assert_eq!(assess(&u, Some(&h(vec![p(200, 1500, 10), p(1, 600, 40)])), now).0, Level::Ok);
-        assert_eq!(assess(&u, Some(&h(vec![p(20, 1500, 25), p(1, 600, 25)])), now).0, Level::Ok);
+        assert_eq!(
+            assess(&u, Some(&h(vec![p(200, 1500, 10), p(1, 600, 40)])), now).0,
+            Level::Ok
+        );
+        assert_eq!(
+            assess(&u, Some(&h(vec![p(20, 1500, 25), p(1, 600, 25)])), now).0,
+            Level::Ok
+        );
         // Nothing recent: no verdict from old numbers.
-        assert_eq!(runtime_trend(&[p(200, 1500, 25), p(30, 600, 25)], now), None);
+        assert_eq!(
+            runtime_trend(&[p(200, 1500, 25), p(30, 600, 25)], now),
+            None
+        );
     }
 
     #[test]
@@ -1464,7 +1644,10 @@ mod tests {
 
         let u = demo_ups();
         assert!(s.record("pc", vec![u.clone()], t0), "a new UPS is saved");
-        assert!(!s.record("pc", vec![u.clone()], t0 + 60), "same day, same state");
+        assert!(
+            !s.record("pc", vec![u.clone()], t0 + 60),
+            "same day, same state"
+        );
         assert_eq!(s.machines["pc"].history["CP1500PFCLCD"].days.len(), 1);
         assert!(s.record("pc", vec![u.clone()], t0 + DAY), "a new day");
 
@@ -1479,7 +1662,11 @@ mod tests {
         assert!(s.record("pc", vec![on_batt(95)], t));
         let r = s.report("pc", t + 30).unwrap();
         assert_eq!(r.units[0].on_battery_since, Some(t));
-        assert!(r.summary()[0].contains("ON BATTERY (95%, about 15 min left)"), "{:?}", r.summary());
+        assert!(
+            r.summary()[0].contains("ON BATTERY (95%, about 15 min left)"),
+            "{:?}",
+            r.summary()
+        );
         s.record("pc", vec![on_batt(80)], t + 60);
         s.record("pc", vec![on_batt(70)], t + 120);
         assert!(s.record("pc", vec![u.clone()], t + 135));
@@ -1495,7 +1682,11 @@ mod tests {
         );
         assert_eq!(r.units[0].first_seen, t0);
         // Older cuts are not listed.
-        assert!(s.report("pc", t + 40 * DAY).unwrap().units[0].outages.is_empty());
+        assert!(
+            s.report("pc", t + 40 * DAY).unwrap().units[0]
+                .outages
+                .is_empty()
+        );
 
         // A self-test: running, then failed; when it changed is kept.
         let mut testing = u.clone();
@@ -1506,7 +1697,10 @@ mod tests {
         assert!(s.record("pc", vec![failed.clone()], t + 165));
         assert!(!s.record("pc", vec![failed], t + 180), "same result");
         let r = s.report("pc", t + 190).unwrap();
-        assert_eq!((r.units[0].test_at, r.level), (Some(t + 165), Level::Replace));
+        assert_eq!(
+            (r.units[0].test_at, r.level),
+            (Some(t + 165), Level::Replace)
+        );
         s.record("pc", vec![u.clone()], t + 195);
 
         // Unplugged: no report, the history stays.
@@ -1547,7 +1741,11 @@ mod tests {
         assert!(may_start_test(&[cut]).unwrap_err().contains("power cut"));
         let mut busy = ok.clone();
         busy.test = Some(TestResult::InProgress);
-        assert!(may_start_test(&[busy]).unwrap_err().contains("running already"));
+        assert!(
+            may_start_test(&[busy])
+                .unwrap_err()
+                .contains("running already")
+        );
         let mut low = ok.clone();
         low.charge = Some(30);
         assert!(may_start_test(&[low]).unwrap_err().contains("not charged"));
@@ -1556,7 +1754,10 @@ mod tests {
     #[test]
     fn the_demo_ups_runs_its_test_then_passes() {
         assert_eq!(demo_reading(None).test, Some(TestResult::Passed));
-        assert_eq!(demo_reading(Some(Duration::ZERO)).test, Some(TestResult::InProgress));
+        assert_eq!(
+            demo_reading(Some(Duration::ZERO)).test,
+            Some(TestResult::InProgress)
+        );
         assert_eq!(demo_reading(Some(DEMO_TEST)).test, Some(TestResult::Passed));
         let w = Watch {
             demo: true,

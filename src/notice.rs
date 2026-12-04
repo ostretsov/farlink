@@ -3,13 +3,21 @@
 //! by the relay in `AgentMsg::OpenSession`) and whether they can only watch
 //! or also use the mouse and keyboard.
 //!
-//! Only Windows shows it, the same way as Locate's "thank you": a tray balloon
-//! (a Windows notification) without sound, from a tray icon that is there only
-//! while the notice is ([`NOTICE_FOR`]). Other systems only log it for now
-//! ([`show`]). [`Notices`] keeps the same viewer from being announced again
-//! and again, and never announces the administrator's AI assistant
-//! (`farlink mcp`): it does checks and background commands, often without
-//! touching the screen, and shouldn't distract the person.
+//! It is about the screen: a session is announced only once its viewer has
+//! been watching a screen for a moment ([`SessionNotice`], [`WATCHING_FOR`]),
+//! so the desktop app's shell and file windows (which watch no screens) stay
+//! quiet; a watching session that gets the mouse and keyboard later is
+//! announced again.
+//!
+//! Only Windows shows it: a small window of its own in the bottom-right
+//! corner ([`NOTICE_FOR`], a click closes it), not a Windows notification:
+//! those are dropped when the person turned notifications off or "Do not
+//! disturb" is on, and a person who turned them off must still be told.
+//! Other systems only log it for now ([`show`]). [`Notices`] keeps the same
+//! viewer from being announced again and again, and never announces the
+//! administrator's AI assistant (`farlink mcp`): it does checks and background
+//! commands, often without touching the screen, and shouldn't distract the
+//! person.
 
 use crate::proto::ConnectedBy;
 use std::collections::HashMap;
@@ -18,11 +26,14 @@ use std::time::{Duration, Instant};
 /// The same viewer (and the same view-only/control) is not announced again
 /// within this time.
 pub const REPEAT_AFTER: Duration = Duration::from_secs(10 * 60);
-/// How long the notice's tray icon stays (Windows hides the balloon itself
-/// after a few seconds).
+/// How long the notice stays on screen.
 pub const NOTICE_FOR: Duration = Duration::from_secs(30);
-/// Windows' limits for a balloon's title and text, in UTF-16 units (without
-/// the closing zero).
+/// How long after the hello a session must (still) be watching a screen
+/// before it is announced: the desktop app's shell and file windows tell the
+/// helper "no screens" right after the hello.
+pub const WATCHING_FOR: Duration = Duration::from_secs(3);
+/// Limits for the notice's title and text, in UTF-16 units (Windows' balloon
+/// limits, kept so the notice stays short).
 pub const TITLE_MAX: usize = 63;
 pub const TEXT_MAX: usize = 255;
 
@@ -107,6 +118,40 @@ impl Notices {
     }
 }
 
+/// When one session's notice is due: once its viewer is watching a screen
+/// [`WATCHING_FOR`] after the hello, and again when a watching session that
+/// could only watch gets the mouse and keyboard.
+pub struct SessionNotice {
+    since: Instant,
+    /// The view-only of the last notice (`None` = none yet).
+    said: Option<bool>,
+}
+
+impl SessionNotice {
+    /// The hello went to the viewer at `now`.
+    pub fn new(now: Instant) -> SessionNotice {
+        SessionNotice {
+            since: now,
+            said: None,
+        }
+    }
+
+    /// `Some(view_only)` when the person here should be told now.
+    pub fn due(&mut self, now: Instant, watching: bool, view_only: bool) -> Option<bool> {
+        if !watching || now.saturating_duration_since(self.since) < WATCHING_FOR {
+            return None;
+        }
+        match self.said {
+            Some(false) => None,
+            Some(true) if view_only => None,
+            _ => {
+                self.said = Some(view_only);
+                Some(view_only)
+            }
+        }
+    }
+}
+
 /// Shows the notice (Windows), without waiting for it.
 pub fn show(notice: &Notice) {
     log::info!("notice: {} — {}", notice.title, notice.text);
@@ -116,30 +161,54 @@ pub fn show(notice: &Notice) {
 
 #[cfg(windows)]
 mod win {
-    //! A tray icon of its own on its own thread, with the balloon; removed
-    //! after [`super::NOTICE_FOR`] or once the balloon goes away. Never run
-    //! on real Windows yet.
+    //! The notice as a small topmost window of its own in the bottom-right
+    //! corner of the main screen's work area, on its own thread: never takes
+    //! the focus, closed by a click or after [`super::NOTICE_FOR`]. A newer
+    //! notice replaces one still on screen. Not a Windows notification on
+    //! purpose (see the module doc). Never run on real Windows yet.
 
     use super::{NOTICE_FOR, Notice};
     use crate::desktop::windows::wide;
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
-        NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+    use std::cell::RefCell;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+        DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject,
+        DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, HGDIOBJ,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, MSG, PostQuitMessage, RegisterClassW, SM_CXSMICON, SetTimer,
-        TranslateMessage, WM_APP, WM_DESTROY, WM_TIMER, WNDCLASSW,
+        CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
+        DrawIconEx, GetClientRect, GetMessageW, HICON, IDC_HAND, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SetTimer, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_PAINT,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
-    const WM_TRAY: u32 = WM_APP + 3;
-    const ICON_ID: u32 = 8;
-    /// Right after sign-in Explorer may not be up yet; a notice later than
-    /// this would be about a session long started.
-    const ADD_FOR: Duration = Duration::from_secs(15);
+    /// Size and margins in pixels at 100 % (96 dpi).
+    const WIDTH: i32 = 380;
+    const HEIGHT: i32 = 96;
+    const MARGIN: i32 = 16;
+    const ICON: i32 = 32;
+
+    /// The notice window on screen, if any (a newer one closes it).
+    static SHOWN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+
+    struct Shown {
+        title: Vec<u16>,
+        text: Vec<u16>,
+        icon: HICON,
+    }
+
+    thread_local! {
+        /// What this thread's window draws (one window per thread).
+        static SHOWING: RefCell<Option<Shown>> = const { RefCell::new(None) };
+    }
 
     pub fn show(notice: Notice) {
         let _ = std::thread::Builder::new()
@@ -147,86 +216,166 @@ mod win {
             .spawn(move || unsafe { run(notice) });
     }
 
-    fn copy_into(dst: &mut [u16], text: &str) {
-        let room = dst.len() - 1;
-        for (d, c) in dst.iter_mut().take(room).zip(text.encode_utf16()) {
-            *d = c;
-        }
+    fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        r as u32 | (g as u32) << 8 | (b as u32) << 16
     }
 
     unsafe fn run(notice: Notice) {
         unsafe {
-            let instance = GetModuleHandleW(std::ptr::null());
+            let instance = GetModuleHandleW(null());
             let class = wide("FarlinkNotice");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance,
                 lpszClassName: class.as_ptr(),
+                hCursor: LoadCursorW(null_mut(), IDC_HAND),
                 ..std::mem::zeroed()
             };
             // Fails harmlessly when an earlier notice registered it.
             RegisterClassW(&wc);
-            let title = wide("Farlink notice");
+            let dpi = GetDpiForSystem().max(96) as i32;
+            let s = |v: i32| v * dpi / 96;
+            let mut work: RECT = std::mem::zeroed();
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+            let (w, h) = (s(WIDTH), s(HEIGHT));
+            let x = work.right - w - s(MARGIN);
+            let y = work.bottom - h - s(MARGIN);
+            let title = wide("Farlink");
             let hwnd = CreateWindowExW(
-                0,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class.as_ptr(),
                 title.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                null_mut(),
+                null_mut(),
                 instance,
-                std::ptr::null(),
+                null(),
             );
             if hwnd.is_null() {
                 log::warn!("notice: could not create its window");
                 return;
             }
-            let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as u32;
+            let size = s(ICON) as u32;
             let icon = crate::tray::icon_from_rgba(crate::tray::icon::rgba(size), size);
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = ICON_ID;
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_INFO;
-            nid.uCallbackMessage = WM_TRAY;
-            nid.hIcon = icon;
-            copy_into(&mut nid.szTip, &format!("Farlink: {}", notice.title));
-            // Quiet, like Locate's: no sound.
-            nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
-            copy_into(&mut nid.szInfoTitle, &notice.title);
-            copy_into(&mut nid.szInfo, &notice.text);
-            let started = Instant::now();
-            while Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
-                if started.elapsed() >= ADD_FOR {
-                    log::info!("notice: no tray to show it in (nobody signed in?)");
-                    DestroyWindow(hwnd);
-                    DestroyIcon(icon);
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(1));
+            SHOWING.with(|v| {
+                *v.borrow_mut() = Some(Shown {
+                    title: wide(&notice.title),
+                    text: wide(&notice.text),
+                    icon,
+                })
+            });
+            let older = SHOWN.swap(hwnd, Ordering::SeqCst);
+            if !older.is_null() {
+                PostMessageW(older, WM_CLOSE, 0, 0);
             }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetTimer(hwnd, 1, NOTICE_FOR.as_millis() as u32, None);
             let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            let _ = SHOWN.compare_exchange(hwnd, null_mut(), Ordering::SeqCst, Ordering::SeqCst);
             DestroyIcon(icon);
         }
     }
 
-    unsafe fn remove(hwnd: HWND) {
+    unsafe fn paint(hwnd: HWND) {
         unsafe {
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = ICON_ID;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-            DestroyWindow(hwnd);
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let s = |v: i32| v * dpi / 96;
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let fill = |r: &RECT, color: u32| {
+                let b = CreateSolidBrush(color);
+                FillRect(dc, r, b);
+                DeleteObject(b as HGDIOBJ);
+            };
+            fill(&rc, rgb(255, 255, 255));
+            // Farlink's purple along the left edge, a thin grey border.
+            fill(&RECT { right: s(6), ..rc }, rgb(0x6d, 0x4a, 0xd8));
+            let border = CreateSolidBrush(rgb(0xb8, 0xb8, 0xc4));
+            FrameRect(dc, &rc, border);
+            DeleteObject(border as HGDIOBJ);
+            SHOWING.with(|v| {
+                let v = v.borrow();
+                let Some(shown) = v.as_ref() else { return };
+                DrawIconEx(
+                    dc,
+                    s(20),
+                    s(18),
+                    shown.icon,
+                    s(ICON),
+                    s(ICON),
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                );
+                SetBkMode(dc, TRANSPARENT as i32);
+                let face = wide("Segoe UI");
+                let font = |px: i32, weight: u32| {
+                    CreateFontW(
+                        -s(px),
+                        0,
+                        0,
+                        0,
+                        weight as i32,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET as u32,
+                        OUT_DEFAULT_PRECIS as u32,
+                        CLIP_DEFAULT_PRECIS as u32,
+                        CLEARTYPE_QUALITY as u32,
+                        0,
+                        face.as_ptr(),
+                    )
+                };
+                let left = s(20 + ICON + 14);
+                let right = rc.right - s(14);
+                let bold = font(15, FW_SEMIBOLD);
+                let old = SelectObject(dc, bold as HGDIOBJ);
+                SetTextColor(dc, rgb(0x1e, 0x1e, 0x28));
+                let mut r = RECT {
+                    left,
+                    top: s(14),
+                    right,
+                    bottom: s(36),
+                };
+                DrawTextW(
+                    dc,
+                    shown.title.as_ptr(),
+                    -1,
+                    &mut r,
+                    DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                let normal = font(13, FW_NORMAL);
+                SelectObject(dc, normal as HGDIOBJ);
+                SetTextColor(dc, rgb(0x44, 0x44, 0x50));
+                let mut r = RECT {
+                    left,
+                    top: s(38),
+                    right,
+                    bottom: rc.bottom - s(8),
+                };
+                DrawTextW(
+                    dc,
+                    shown.text.as_ptr(),
+                    -1,
+                    &mut r,
+                    DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                SelectObject(dc, old);
+                DeleteObject(bold as HGDIOBJ);
+                DeleteObject(normal as HGDIOBJ);
+            });
+            EndPaint(hwnd, &ps);
         }
     }
 
@@ -238,17 +387,12 @@ mod win {
     ) -> LRESULT {
         unsafe {
             match msg {
-                WM_TIMER => {
-                    remove(hwnd);
+                WM_PAINT => {
+                    paint(hwnd);
                     0
                 }
-                WM_TRAY
-                    if matches!(
-                        (lparam & 0xffff) as u32,
-                        NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK
-                    ) =>
-                {
-                    remove(hwnd);
+                WM_TIMER | WM_LBUTTONUP | WM_RBUTTONUP | WM_CLOSE => {
+                    DestroyWindow(hwnd);
                     0
                 }
                 WM_DESTROY => {
@@ -403,6 +547,33 @@ mod tests {
             n.opened(&admin(), false, t).is_some(),
             "the administrator themselves still is"
         );
+    }
+
+    #[test]
+    fn a_session_is_announced_once_it_watches_a_screen() {
+        let t = Instant::now();
+        let later = t + WATCHING_FOR;
+        let mut n = SessionNotice::new(t);
+        assert_eq!(n.due(t, true, false), None, "not right at the hello");
+        assert_eq!(
+            n.due(later, false, false),
+            None,
+            "shell / files: no screens"
+        );
+        assert_eq!(n.due(later, true, false), Some(false));
+        assert_eq!(n.due(later, true, false), None, "once");
+        assert_eq!(n.due(later, true, true), None, "less rights: nothing new");
+
+        let mut n = SessionNotice::new(t);
+        assert_eq!(n.due(later, true, true), Some(true), "watching");
+        assert_eq!(n.due(later, true, true), None);
+        assert_eq!(
+            n.due(later, true, false),
+            Some(false),
+            "now with mouse and keyboard"
+        );
+        assert_eq!(n.due(later, true, true), None);
+        assert_eq!(n.due(later, true, false), None);
     }
 
     #[test]

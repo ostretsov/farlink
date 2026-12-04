@@ -448,7 +448,7 @@ pub fn host_linux_plan(
             "Installed. The computer appears in Farlink in a few seconds.".into()
         }),
         Step::Note(
-            "The helper now runs all the time as a system service: the sign-in screen, the lock screen \
+            "The host now runs all the time as a system service: the sign-in screen, the lock screen \
              and whoever is signed in to the X11 desktop can be seen and used."
                 .into(),
         ),
@@ -866,9 +866,7 @@ pub fn send_install_log(
             .build(),
     );
     agent
-        .post(&install_log_url(
-            server, token, install_id, "helper", outcome,
-        ))
+        .post(&install_log_url(server, token, install_id, "host", outcome))
         .header("Content-Type", "text/plain; charset=utf-8")
         .send(text.as_bytes())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -898,7 +896,7 @@ pub fn install_log_header(args: &[String], dry_run: bool) -> String {
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_default();
     let mut s = format!(
-        "Farlink helper {} installer\nComputer: {}\nSystem:   {}\nTarget:   {}\nRun by:   {}\nCommand:  farlink-host {}\n",
+        "Farlink host {} installer\nComputer: {}\nSystem:   {}\nTarget:   {}\nRun by:   {}\nCommand:  farlink-host {}\n",
         crate::VERSION,
         crate::util::hostname(),
         crate::util::os_label(),
@@ -1193,7 +1191,7 @@ mod tests {
             .unwrap();
         assert!(
             stop < kill && kill < start,
-            "the old helper is gone before the new one starts"
+            "the old host is gone before the new one starts"
         );
         assert!(cmds.contains(&"systemctl --global disable farlink-host.service".to_string()));
         assert!(cmds.contains(&format!("rm -f {LINUX_USER_UNIT}")));
@@ -1498,11 +1496,9 @@ mod tests {
 
     #[test]
     fn log_url_is_encoded() {
-        let u = install_log_url("https://x.y/", "t o", "id-1234", "helper", "ok");
+        let u = install_log_url("https://x.y/", "t o", "id-1234", "host", "ok");
         assert!(
-            u.starts_with(
-                "https://x.y/install/t%20o/log?id=id-1234&source=helper&outcome=ok&host="
-            ),
+            u.starts_with("https://x.y/install/t%20o/log?id=id-1234&source=host&outcome=ok&host="),
             "{u}"
         );
     }

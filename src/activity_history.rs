@@ -350,10 +350,7 @@ impl Db {
 
     fn prune(&mut self, now: u64) {
         self.with("deleting old slots", |c| {
-            let n = c.execute(
-                "DELETE FROM slots WHERE start < ?1",
-                [cutoff(now) as i64],
-            )?;
+            let n = c.execute("DELETE FROM slots WHERE start < ?1", [cutoff(now) as i64])?;
             if n > 0 {
                 log::debug!("activity history: {n} old slots deleted");
                 // Give the freed pages back (auto_vacuum = INCREMENTAL): each
@@ -480,7 +477,11 @@ impl HistoryView {
 
     /// "UTC+2", "UTC-3:30".
     pub fn zone(&self) -> String {
-        let (sign, o) = if self.offset < 0 { ('-', -self.offset) } else { ('+', self.offset) };
+        let (sign, o) = if self.offset < 0 {
+            ('-', -self.offset)
+        } else {
+            ('+', self.offset)
+        };
         match (o / 60, o % 60) {
             (0, 0) => "UTC".into(),
             (h, 0) => format!("UTC{sign}{h}"),
@@ -570,7 +571,11 @@ pub fn summarize(slots: &[Slot], now: u64) -> HistoryView {
             DayRow {
                 date: format!("{y:04}-{m:02}-{d:02}"),
                 weekday: WEEKDAYS[(day + 4).rem_euclid(7) as usize].into(),
-                slots: if slots.iter().all(|&s| s == 0) { Vec::new() } else { slots },
+                slots: if slots.iter().all(|&s| s == 0) {
+                    Vec::new()
+                } else {
+                    slots
+                },
             }
         })
         .collect();
@@ -691,10 +696,8 @@ mod tests {
     }
 
     fn temp() -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "farlink-acthist-{}",
-            crate::util::random_token(8)
-        ));
+        let d =
+            std::env::temp_dir().join(format!("farlink-acthist-{}", crate::util::random_token(8)));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -713,11 +716,20 @@ mod tests {
     #[test]
     fn a_day_runs_from_six_to_six_on_the_computers_clock() {
         // 05:50 UTC belongs to the day before; with UTC+1 it is 06:50 = slot 5.
-        assert_eq!(day_and_slot(DEC1 + 5 * 3600 + 3000, 0), ((DEC1 / DAY) as i64 - 1, 143));
-        assert_eq!(day_and_slot(DEC1 + 5 * 3600 + 3000, 60), ((DEC1 / DAY) as i64, 5));
+        assert_eq!(
+            day_and_slot(DEC1 + 5 * 3600 + 3000, 0),
+            ((DEC1 / DAY) as i64 - 1, 143)
+        );
+        assert_eq!(
+            day_and_slot(DEC1 + 5 * 3600 + 3000, 60),
+            ((DEC1 / DAY) as i64, 5)
+        );
         assert_eq!(day_and_slot(DEC1 + 6 * 3600, 0), ((DEC1 / DAY) as i64, 0));
         // West of UTC: 03:00 UTC with UTC-5 is 22:00 the day before.
-        assert_eq!(day_and_slot(DEC1 + 3 * 3600, -300), ((DEC1 / DAY) as i64 - 1, 96));
+        assert_eq!(
+            day_and_slot(DEC1 + 3 * 3600, -300),
+            ((DEC1 / DAY) as i64 - 1, 96)
+        );
         assert_eq!(HistoryView::slot_time(0), "06:00");
         assert_eq!(HistoryView::slot_time(96), "22:00");
         assert_eq!(HistoryView::slot_time(143), "05:50");
@@ -727,9 +739,9 @@ mod tests {
     fn the_profile_is_the_average_day_and_empty_days_count() {
         let now = DEC1 + 2 * DAY + 12 * 3600; // Dec 3, noon
         let slots = vec![
-            slot(DEC1 + 9 * 3600, 0, 30),          // Dec 1, 09:00 → slot 18
+            slot(DEC1 + 9 * 3600, 0, 30), // Dec 1, 09:00 → slot 18
             slot(DEC1 + 2 * DAY + 9 * 3600, 0, 60), // Dec 3, 09:00
-            // Dec 2 had nothing.
+                                          // Dec 2 had nothing.
         ];
         let v = summarize(&slots, now);
         assert_eq!(v.days.len(), 3);
@@ -770,7 +782,11 @@ mod tests {
         for x in &mut p[120..] {
             *x = 0.0;
         }
-        assert_eq!(quietest(&p), Some(126), "03:00–05:00, an hour from each busy edge");
+        assert_eq!(
+            quietest(&p),
+            Some(126),
+            "03:00–05:00, an hour from each busy edge"
+        );
         // A calm stretch across the end of the day (05:00–08:00) is found too.
         let mut p = vec![5.0; SLOTS_PER_DAY];
         for i in (138..144).chain(0..12) {
@@ -798,7 +814,13 @@ mod tests {
 
     #[test]
     fn the_time_zone_is_written_like_people_say_it() {
-        let z = |offset| HistoryView { offset, ..Default::default() }.zone();
+        let z = |offset| {
+            HistoryView {
+                offset,
+                ..Default::default()
+            }
+            .zone()
+        };
         assert_eq!(z(0), "UTC");
         assert_eq!(z(120), "UTC+2");
         assert_eq!(z(-210), "UTC-3:30");
@@ -842,7 +864,10 @@ mod tests {
         assert!(v.days.len() >= 60);
         let q = v.quietest.unwrap();
         let t = HistoryView::slot_time(q);
-        assert!(t.as_str() >= "00:00" && t.as_str() < "06:00", "quiet at night, got {t}");
+        assert!(
+            t.as_str() >= "00:00" && t.as_str() < "06:00",
+            "quiet at night, got {t}"
+        );
         let ten = (10 - DAY_STARTS_AT) as usize * 6;
         assert!(v.profile[ten] > 0.0);
     }

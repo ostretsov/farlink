@@ -131,7 +131,7 @@ computer (Windows: download and run the installer; Ubuntu: paste one line into a
 5. You can move any computer to a person (or back to *Administrator only*) with the *Belongs to* menu,
    reset her password, or remove her — her sessions end immediately.
 
-**Temporary access** for a helper: *Temporary link* next to a computer → only watch or watch and
+**Temporary access** for a Farlink host: *Temporary link* next to a computer → only watch or watch and
 control → how long. *Withdraw* ends it immediately.
 
 **Desktop app.** Download it from `https://remote.example.com/app`, enter the

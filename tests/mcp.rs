@@ -75,7 +75,7 @@ impl TestServer {
 
 /// A real helper with the demo desktop (its shell and files are this computer's).
 async fn real_helper(s: &TestServer) -> String {
-    let dir = farlink::util::unique_temp_dir("farlink-mcp-helper");
+    let dir = farlink::util::unique_temp_dir("farlink-mcp-host");
     let cfg = HostConfig {
         server_url: s.url.clone(),
         enroll_token: Some(s.relay.enroll_token()),
@@ -97,7 +97,7 @@ async fn real_helper(s: &TestServer) -> String {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("helper never came online");
+    panic!("host never came online");
 }
 
 /// One tool call through the JSON-RPC front door: (text of the answer,
@@ -571,8 +571,16 @@ async fn ups_status_and_self_test() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(status.contains("CyberPower CP1500PFCLCD — battery healthy"), "{status}");
-    assert!(status.contains("charge 100% · runtime about 26 min · load 25% · rated 900 W · self-test passed"), "{status}");
+    assert!(
+        status.contains("CyberPower CP1500PFCLCD — battery healthy"),
+        "{status}"
+    );
+    assert!(
+        status.contains(
+            "charge 100% · runtime about 26 min · load 25% · rated 900 W · self-test passed"
+        ),
+        "{status}"
+    );
 
     // The self-test runs and its result comes back in the same call.
     let id2 = id.clone();
@@ -582,7 +590,10 @@ async fn ups_status_and_self_test() {
     })
     .await;
     assert!(text.starts_with("UPS self-test of "), "{text}");
-    assert!(text.contains(" finished.") && text.contains("self-test passed ("), "{text}");
+    assert!(
+        text.contains(" finished.") && text.contains("self-test passed ("),
+        "{text}"
+    );
     drop(m);
 
     // A computer without a UPS: a clear refusal, not a hang.
@@ -596,8 +607,14 @@ async fn ups_status_and_self_test() {
     assert!(err && text.contains("reports no UPS"), "{text}");
     // Read-only MCP servers may look, not test.
     let mut look = Mcp::new(s.api(), true, true);
-    let names: Vec<String> = look.tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert!(names.contains(&"ups_status".to_string()) && !names.contains(&"ups_self_test".to_string()));
+    let names: Vec<String> = look
+        .tools()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        names.contains(&"ups_status".to_string()) && !names.contains(&"ups_self_test".to_string())
+    );
     let (text, err) = blocking(move || {
         let (t, e, _) = call(&mut look, "ups_self_test", json!({ "computer": id }));
         (t, e)

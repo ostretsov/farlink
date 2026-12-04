@@ -38,6 +38,10 @@ pub struct SystemStats {
     /// VM bridges (helpers from 0.1.23 on).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ifaces: Vec<NetIface>,
+    /// Seconds since the computer started (helpers from 0.1.63 on; Windows
+    /// counts like Task Manager, so a "fast startup" shutdown doesn't reset it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime: Option<u64>,
 }
 
 /// One network interface and its addresses (IPv4 first).
@@ -258,6 +262,7 @@ impl Sampler {
             joined: joined(),
             net,
             ifaces: net_interfaces(),
+            uptime: uptime(),
         }
     }
 }
@@ -388,6 +393,7 @@ pub fn demo_stats() -> SystemStats {
             free: 201 * G,
         }],
         user: Some("demo".into()),
+        uptime: Some(3 * 86_400 + 4 * 3600 + 12 * 60),
         joined: None,
         net: Some(NetRate {
             rx: 120_000.0,
@@ -543,6 +549,25 @@ fn interface_addrs() -> Vec<IfAddr> {
     }
     unsafe { libc::freeifaddrs(list) };
     out
+}
+
+/// Seconds since boot.
+#[cfg(not(windows))]
+fn uptime() -> Option<u64> {
+    parse_uptime(&std::fs::read_to_string("/proc/uptime").ok()?)
+}
+
+/// `/proc/uptime`: "354562.51 1385010.83" (seconds up, seconds idle).
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_uptime(s: &str) -> Option<u64> {
+    let secs: f64 = s.split_whitespace().next()?.parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then_some(secs as u64)
+}
+
+#[cfg(windows)]
+fn uptime() -> Option<u64> {
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    Some(ms / 1000)
 }
 
 /// (total, used) bytes.
@@ -1099,7 +1124,7 @@ mod tests {
             Some("Nobody signed in · Workgroup WORKGROUP")
         );
         s.joined = None;
-        assert_eq!(user_line(&s), None, "older helpers tell neither");
+        assert_eq!(user_line(&s), None, "older hosts tell neither");
         let json = serde_json::to_string(&Joined::Domain("corp".into())).unwrap();
         assert_eq!(json, r#"{"kind":"domain","name":"corp"}"#);
         // Stats from older helpers still read.
@@ -1168,10 +1193,26 @@ mod tests {
     }
 
     #[test]
+    fn reads_proc_uptime() {
+        assert_eq!(parse_uptime("354562.51 1385010.83\n"), Some(354_562));
+        assert_eq!(parse_uptime("12 30"), Some(12));
+        assert_eq!(parse_uptime(""), None);
+        assert_eq!(parse_uptime("-1 2"), None);
+        assert_eq!(parse_uptime("x 2"), None);
+        // Older helpers don't send it, and nothing is written when unknown.
+        let old: SystemStats =
+            serde_json::from_str(r#"{"cpu":1,"cores":2,"mem_total":3,"mem_used":1,"disks":[]}"#)
+                .unwrap();
+        assert_eq!(old.uptime, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("uptime"));
+    }
+
+    #[test]
     fn samples_this_computer() {
         let mut sampler = Sampler::default();
         let s = sampler.sample();
         assert!(s.mem_total > 0 && s.mem_used <= s.mem_total);
+        assert!(s.uptime.is_some_and(|u| u > 0), "uptime: {:?}", s.uptime);
         assert!((0.0..=100.0).contains(&s.cpu));
         // Network: measured over the first pause already (if this computer has a real card).
         if net_counters().is_some() {

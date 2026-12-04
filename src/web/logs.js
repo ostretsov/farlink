@@ -38,7 +38,7 @@ function result(l) {
 }
 
 function record(l) {
-  if (!l.machine_id) return '<span class="muted" title="The helper never connected to this server">none</span>';
+  if (!l.machine_id) return '<span class="muted" title="The host never connected to this server">none</span>';
   if (!l.machine_name) return '<span class="muted">removed</span>';
   return esc(l.machine_name);
 }

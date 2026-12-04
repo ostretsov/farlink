@@ -17,7 +17,7 @@ use farlink::host::{FileLogger, HostOptions, run_agent};
 use farlink::instance::HelperLock;
 use farlink::util::Args;
 
-const HELP: &str = "farlink-host — Farlink helper for remote computers
+const HELP: &str = "farlink-host — Farlink host for remote computers
 
 USAGE:
   farlink-host install --server URL --token TOKEN [--user NAME] [--install-id ID] [--dry-run]
@@ -67,7 +67,7 @@ fn real_main(args: &Args) -> Result<i32> {
                     .map(|p| format!(" (process {p})"))
                     .unwrap_or_default();
                 let msg = format!(
-                    "another Farlink helper is already running on this computer{pid}; this copy stops. \
+                    "another Farlink host is already running on this computer{pid}; this copy stops. \
                      To run one by hand, stop the installed one first ({STOP_HINT})"
                 );
                 log::warn!("{msg}");
@@ -82,7 +82,7 @@ fn real_main(args: &Args) -> Result<i32> {
                 };
                 save_json(&path, &cfg)?;
             }
-            log::info!("Farlink helper {} starting", farlink::VERSION);
+            log::info!("Farlink host {} starting", farlink::VERSION);
             let opts = HostOptions {
                 demo: args.has("demo"),
                 no_update: args.has("no-update"),
@@ -227,7 +227,7 @@ fn install_helper(
             None => None,
         };
         if !dry && unsafe { libc::geteuid() } != 0 {
-            anyhow::bail!("the helper is installed as root: run the install command with sudo");
+            anyhow::bail!("the host is installed as root: run the install command with sudo");
         }
         if !dry && detach_if_inside_helper(args, server, token, install_id, old_user.as_ref(), log)?
         {
@@ -320,7 +320,7 @@ fn detach_if_inside_helper(
     }
     let msg = format!(
         "Started from Farlink's own shell: the installation goes on in the background \
-         (systemd unit {unit}), because it replaces the helper this shell runs in.\n\
+         (systemd unit {unit}), because it replaces the host this shell runs in.\n\
          This connection ends in a moment; the computer is back in Farlink about 10 seconds later.\n\
          The rest of the installation log appears in the web admin's Logs page."
     );

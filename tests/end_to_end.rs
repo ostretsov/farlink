@@ -232,7 +232,7 @@ async fn real_helper_streams_both_monitors_to_admin_viewer() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let machine = machine.expect("helper never came online");
+    let machine = machine.expect("host never came online");
     assert_eq!(machine.machine.monitors.len(), 2);
     // It saved its identity and dropped the one-time install token.
     let mut saved: HostConfig = farlink::config::load_json(&cfg_path);
@@ -585,7 +585,7 @@ async fn a_replaced_helper_connection_is_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_helper_on_the_same_computer_stops() {
     let s = start_server().await;
-    let dir = std::env::temp_dir().join(format!("farlink-two-helpers-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("farlink-two-hosts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = dir.join("host.json");
     let helper = |extra: &[&str]| {
@@ -605,7 +605,7 @@ async fn a_second_helper_on_the_same_computer_stops() {
     let online = |o: &Overview| o.machines.iter().filter(|m| m.online).count();
     let mut waited = 0;
     while online(&s.overview().await) == 0 {
-        assert!(waited < 150, "the first helper never came online");
+        assert!(waited < 150, "the first host never came online");
         tokio::time::sleep(Duration::from_millis(100)).await;
         waited += 1;
     }
@@ -620,7 +620,7 @@ async fn a_second_helper_on_the_same_computer_stops() {
         if waited == 100 {
             let _ = second.kill();
             let _ = first.kill();
-            panic!("the second helper kept running");
+            panic!("the second host kept running");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         waited += 1;
@@ -646,7 +646,7 @@ async fn a_second_helper_on_the_same_computer_stops() {
     assert_eq!(online(&o), 1);
     assert!(
         first.try_wait().unwrap().is_none(),
-        "the first helper keeps running"
+        "the first host keeps running"
     );
 
     // Once it is gone, a new copy may run.
@@ -656,7 +656,7 @@ async fn a_second_helper_on_the_same_computer_stops() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         third.try_wait().unwrap().is_none(),
-        "the lock was left behind by a killed helper"
+        "the lock was left behind by a killed host"
     );
     third.kill().unwrap();
     third.wait().unwrap();
@@ -669,7 +669,7 @@ async fn published_updates_are_offered_and_verified() {
     let target = "x86_64-pc-windows-gnu";
     let rel = s.relay.cfg.releases_dir.join(target);
     std::fs::create_dir_all(&rel).unwrap();
-    std::fs::write(rel.join("farlink-host.exe"), b"new helper build").unwrap();
+    std::fs::write(rel.join("farlink-host.exe"), b"new host build").unwrap();
     std::fs::write(s.relay.cfg.releases_dir.join("version.txt"), "9.1.0\n").unwrap();
 
     let url = s.url.clone();
@@ -678,7 +678,7 @@ async fn published_updates_are_offered_and_verified() {
         let same = farlink::update::check(&url, "farlink-host", target, "9.1.0").unwrap();
         let info = older.clone().unwrap();
         let bytes = farlink::update::download(&url, &info).unwrap();
-        assert_eq!(bytes, b"new helper build");
+        assert_eq!(bytes, b"new host build");
         (info, older, same)
     })
     .await;
@@ -1592,7 +1592,7 @@ async fn view_only_can_be_switched_during_a_session_unless_the_link_forbids_it()
     assert_eq!(
         next_json::<SessionMsg>(&mut host).await,
         SessionMsg::SetViewOnly { view_only: true },
-        "helper is told"
+        "host is told"
     );
     assert_eq!(
         s.overview().await.sessions[0]["view_only"],
@@ -1642,7 +1642,7 @@ async fn view_only_can_be_switched_during_a_session_unless_the_link_forbids_it()
     assert_eq!(
         next_json::<SessionMsg>(&mut host).await,
         SessionMsg::Ack { seq: 2 },
-        "no switch and no input reached the helper"
+        "no switch and no input reached the host"
     );
 }
 
@@ -1999,7 +1999,7 @@ async fn real_helper_sends_previews_of_every_screen() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let id = id.expect("helper never came online");
+    let id = id.expect("host never came online");
 
     let (api, pc) = (s.api(), id.clone());
     let p = blocking(move || api.preview(&pc).unwrap()).await;
@@ -2405,7 +2405,7 @@ async fn disk_health_is_reported_kept_and_forgotten_with_the_computer() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let report = report.expect("the demo helper reports disk health");
+    let report = report.expect("the demo host reports disk health");
     assert_eq!(
         report.level,
         Level::Watch,
@@ -2509,10 +2509,19 @@ async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
     // A real (demo) helper reports its UPS right after connecting.
     let id = real_helper(&s).await;
     let o = wait_overview(&s, |o| {
-        o.machines.iter().any(|m| m.machine.id == id && m.ups.is_some())
+        o.machines
+            .iter()
+            .any(|m| m.machine.id == id && m.ups.is_some())
     })
     .await;
-    let r = o.machines.iter().find(|m| m.machine.id == id).unwrap().ups.clone().unwrap();
+    let r = o
+        .machines
+        .iter()
+        .find(|m| m.machine.id == id)
+        .unwrap()
+        .ups
+        .clone()
+        .unwrap();
     assert_eq!(r.level, Level::Ok);
     assert_eq!(r.units[0].ups, demo_ups());
 
@@ -2527,15 +2536,18 @@ async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
     };
     // Then one is plugged in, the power goes and comes back.
     let ups = demo_ups();
-    send(&mut agent, &AgentMsg::Ups { units: vec![ups.clone()] }).await;
+    send(
+        &mut agent,
+        &AgentMsg::Ups {
+            units: vec![ups.clone()],
+        },
+    )
+    .await;
     let mut cut = ups.clone();
     cut.on_battery = true;
     cut.charge = Some(81);
     send(&mut agent, &AgentMsg::Ups { units: vec![cut] }).await;
-    let o = wait_overview(&s, |o| {
-        ups_of(o).is_some_and(|r| r.units[0].ups.on_battery)
-    })
-    .await;
+    let o = wait_overview(&s, |o| ups_of(o).is_some_and(|r| r.units[0].ups.on_battery)).await;
     assert!(ups_of(&o).unwrap().units[0].on_battery_since.is_some());
     // Back on mains, and the self-test failed: replace the battery.
     let mut bad = ups.clone();
@@ -2546,7 +2558,10 @@ async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
     assert!(!r.units[0].ups.on_battery);
     assert_eq!(r.units[0].outages.len(), 1, "the power cut is kept");
     assert_eq!(r.units[0].outages[0].lowest, Some(81));
-    assert_eq!(r.units[0].reasons, ["the battery failed the UPS's last self-test"]);
+    assert_eq!(
+        r.units[0].reasons,
+        ["the battery failed the UPS's last self-test"]
+    );
 
     // Offline: still shown, and still there after a relay restart.
     drop(agent);
@@ -2554,7 +2569,10 @@ async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
         o.machines.iter().any(|m| m.machine.id == pc && !m.online)
     })
     .await;
-    assert_eq!(ups_of(&s.overview().await).map(|r| r.level), Some(Level::Replace));
+    assert_eq!(
+        ups_of(&s.overview().await).map(|r| r.level),
+        Some(Level::Replace)
+    );
     let cfg = s.relay.cfg.clone();
     let again = blocking(move || {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2567,7 +2585,10 @@ async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
     })
     .await;
     let kept = ups_of(&again).expect("kept over a restart");
-    assert_eq!((kept.level, kept.units[0].outages.len()), (Level::Replace, 1));
+    assert_eq!(
+        (kept.level, kept.units[0].outages.len()),
+        (Level::Replace, 1)
+    );
 
     // Removing the computer forgets its UPS.
     let (base, admin, id2) = (s.url.clone(), s.admin.clone(), pc.clone());
@@ -2627,22 +2648,48 @@ async fn the_administrator_runs_a_ups_self_test() {
     let api = s.api();
     let id2 = id.clone();
     let err = blocking(move || api.ups_test(&id2)).await.unwrap_err();
-    assert!(err.to_string().contains("a self-test is running already"), "{err}");
+    assert!(
+        err.to_string().contains("a self-test is running already"),
+        "{err}"
+    );
     let o = wait_overview(&s, |o| {
-        test_of(o).is_some_and(|(t, at)| t == Some(TestResult::Passed) && at.is_some_and(|at| at >= started))
+        test_of(o).is_some_and(|(t, at)| {
+            t == Some(TestResult::Passed) && at.is_some_and(|at| at >= started)
+        })
     })
     .await;
-    assert_eq!(o.machines.iter().find(|m| m.machine.id == id).unwrap().ups.as_ref().unwrap().level, farlink::disk_health::Level::Ok);
+    assert_eq!(
+        o.machines
+            .iter()
+            .find(|m| m.machine.id == id)
+            .unwrap()
+            .ups
+            .as_ref()
+            .unwrap()
+            .level,
+        farlink::disk_health::Level::Ok
+    );
 
     // Both clicks are in the audit log, the refused one with its reason.
     let audit: Vec<serde_json::Value> = std::fs::read_dir(s.relay.cfg.data_dir.join("audit"))
         .unwrap()
-        .flat_map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+        .flat_map(|f| {
+            std::fs::read_to_string(f.unwrap().path())
+                .unwrap_or_default()
+                .lines()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
         .filter_map(|l| serde_json::from_str(&l).ok())
         .filter(|e: &serde_json::Value| e["event"] == "ups_test")
         .collect();
     assert_eq!(audit.len(), 2, "{audit:?}");
-    assert!(audit[1]["error"].as_str().unwrap().contains("running already"));
+    assert!(
+        audit[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("running already")
+    );
 
     // A helper that refuses (a power cut): the reason reaches the administrator.
     let (mut agent, pc, _) = fake_host(&s).await;
@@ -2663,7 +2710,11 @@ async fn the_administrator_runs_a_ups_self_test() {
     )
     .await;
     let err = ask.await.unwrap().unwrap_err();
-    assert!(err.to_string().contains("Not started: the computer runs on battery now"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("Not started: the computer runs on battery now"),
+        "{err}"
+    );
 }
 
 /// The administrator's overview once `check` is true of it (≤ 10 s).
@@ -2701,7 +2752,7 @@ async fn real_helper(s: &TestServer) -> String {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("helper never came online");
+    panic!("host never came online");
 }
 
 /// Wait until `check` holds for the viewer's session state.
@@ -2935,7 +2986,7 @@ async fn view_only_switches_reach_the_helper_on_the_direct_path() {
             break;
         }
     }
-    assert!(listed, "the helper still treats the session as view-only");
+    assert!(listed, "the host still treats the session as view-only");
     assert!(
         h.shared.lock().unwrap().route.is_direct(),
         "all of this on the direct path"
@@ -3103,7 +3154,7 @@ async fn when_no_direct_path_works_the_session_stays_on_the_relay() {
             _ => {}
         }
     }
-    assert!(offered, "the helper tried");
+    assert!(offered, "the host tried");
     assert!(
         pictures_late > 0,
         "still streaming after the direct attempt gave up"
@@ -3155,7 +3206,7 @@ async fn helper_with(s: &TestServer, token: String, name: &str) -> String {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("helper never came online");
+    panic!("host never came online");
 }
 
 /// Run one shell command; its output and the final answer (`None`: no
@@ -3588,11 +3639,11 @@ async fn installation_logs_are_kept_and_follow_the_new_computer() {
     assert_eq!(logs[0]["id"], id);
     assert_eq!(logs[0]["outcome"], "ok");
     assert_eq!(logs[0]["hostname"], "SRV2016");
-    assert_eq!(logs[0]["sources"], serde_json::json!(["script", "helper"]));
+    assert_eq!(logs[0]["sources"], serde_json::json!(["script", "host"]));
     assert!(logs[0]["machine_id"].is_null());
     assert!(
         logs[0]["os"].as_str().unwrap().len() > 1,
-        "the helper tells its system"
+        "the host tells its system"
     );
 
     // The helper from that install enrols: the log belongs to it now.
@@ -3793,7 +3844,7 @@ async fn run_linux_script(s: &TestServer, helper_exit: i32) -> (i32, String) {
         std::fs::create_dir_all(&rel).unwrap();
         std::fs::write(
             rel.join("farlink-host"),
-            format!("#!/bin/sh\necho \"stand-in helper: $*\"\necho 'something went wrong' >&2\nexit {helper_exit}\n"),
+            format!("#!/bin/sh\necho \"stand-in host: $*\"\necho 'something went wrong' >&2\nexit {helper_exit}\n"),
         )
         .unwrap();
     }
@@ -3848,11 +3899,11 @@ async fn linux_install_script_sends_what_it_showed() {
     let id = logs[0]["id"].as_str().unwrap().to_string();
     let text = install_log_text(&s, &id).await;
     assert!(text.contains("Install started on"), "{text}");
-    assert!(text.contains("Downloading the Farlink helper..."), "{text}");
-    assert!(text.contains("stand-in helper: install --server"), "{text}");
+    assert!(text.contains("Downloading the Farlink host..."), "{text}");
+    assert!(text.contains("stand-in host: install --server"), "{text}");
     assert!(
         text.contains(&format!("--install-id {id}")),
-        "the helper is told the same id: {text}"
+        "the host is told the same id: {text}"
     );
     assert!(
         text.contains("something went wrong"),
@@ -3871,7 +3922,7 @@ async fn linux_install_script_sends_what_it_showed() {
     assert_eq!(failed["outcome"], "failed");
     let text = install_log_text(&s, failed["id"].as_str().unwrap()).await;
     assert!(
-        text.contains("Install failed: the helper installer stopped with an error"),
+        text.contains("Install failed: the host installer stopped with an error"),
         "{text}"
     );
     assert!(!text.contains("Done."), "{text}");
@@ -3905,11 +3956,11 @@ async fn helper_installer_sends_its_error() {
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0]["id"], id);
     assert_eq!(logs[0]["outcome"], "failed");
-    assert_eq!(logs[0]["sources"], serde_json::json!(["helper"]));
+    assert_eq!(logs[0]["sources"], serde_json::json!(["host"]));
     assert_eq!(logs[0]["hostname"], farlink::util::hostname().as_str());
     let text = install_log_text(&s, id).await;
     assert!(
-        text.contains(&format!("Farlink helper {} installer", farlink::VERSION)),
+        text.contains(&format!("Farlink host {} installer", farlink::VERSION)),
         "{text}"
     );
     assert!(text.contains("--user no-such-user-farlink-test"), "{text}");
@@ -3954,7 +4005,7 @@ async fn the_helper_sends_its_sound_only_while_the_viewer_listens() {
     wait_for(&h, "session live", |sh| sh.state == ConnState::Live).await;
     assert!(
         h.shared.lock().unwrap().helper_audio,
-        "the helper says it can send sound"
+        "the host says it can send sound"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
@@ -4755,7 +4806,7 @@ async fn real_helper_reports_its_persons_mouse_and_keyboard_use() {
         }
         assert!(
             start.elapsed() < wait,
-            "no activity from the helper within {wait:?}"
+            "no activity from the host within {wait:?}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
@@ -5916,9 +5967,24 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
     let yesterday = now - now % 86_400 - 86_400;
     let ten = yesterday + 10 * 3600;
     let slots = vec![
-        Slot { start: now - (KEEP_DAYS + 5) * 86_400, offset: 60, mouse: 1.0, keys: 1 },
-        Slot { start: ten, offset: 60, mouse: 2.0, keys: 40 },
-        Slot { start: ten + SLOT_SECS, offset: 60, mouse: 0.0, keys: 7 },
+        Slot {
+            start: now - (KEEP_DAYS + 5) * 86_400,
+            offset: 60,
+            mouse: 1.0,
+            keys: 1,
+        },
+        Slot {
+            start: ten,
+            offset: 60,
+            mouse: 2.0,
+            keys: 40,
+        },
+        Slot {
+            start: ten + SLOT_SECS,
+            offset: 60,
+            mouse: 0.0,
+            keys: 7,
+        },
     ];
     send(&mut agent, &AgentMsg::ActivitySlots { slots }).await;
     let mut view = None;
@@ -5941,7 +6007,11 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
         .expect("a day with use");
     assert_eq!(day.slots[slot], 50, "40 keys + 5 per screen height");
     assert_eq!(day.slots[slot + 1], 7);
-    assert!(view.days.len() <= 3, "the old slot was dropped: {}", view.days.len());
+    assert!(
+        view.days.len() <= 3,
+        "the old slot was dropped: {}",
+        view.days.len()
+    );
     assert!(view.quietest.is_some());
     assert!(s._dir.join(farlink::activity_history::FILE).exists());
 
@@ -5949,7 +6019,10 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
     let url = s.url.clone();
     let anna =
         blocking(move || farlink::net::Api::login(&url, "anna", "anna-pass-1").unwrap()).await;
-    let api = farlink::net::Api { server: s.url.clone(), token: anna };
+    let api = farlink::net::Api {
+        server: s.url.clone(),
+        token: anna,
+    };
     let id = pc.clone();
     assert!(blocking(move || api.activity_history(&id)).await.is_err());
     // An unknown computer has none.

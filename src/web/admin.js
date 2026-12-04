@@ -163,7 +163,7 @@ function render() {
   const outdated = data.machines.filter((m) => m.online && !m.up_to_date && !m.updating).length;
   $('updAll').classList.toggle('hidden', !admin || !outdated);
   $('updAll').textContent = 'Update ' + outdated + ' out of date';
-  $('updAll').title = 'Install ' + (data.release_version || '') + ' on every connected computer with an older helper';
+  $('updAll').title = 'Install ' + (data.release_version || '') + ' on every connected computer with an older Farlink host';
   $('mcount').textContent = (ms.length < data.machines.length ? ms.length + ' shown · ' : '') + data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
   if (!admin) { $('mcount').textContent = ''; renderSimple(ms); return; }
   $('mhead').innerHTML = '<tr><th>Name</th><th>System</th><th>Load and disks</th><th>Users</th><th>Version</th><th></th></tr>';
@@ -315,7 +315,7 @@ function versionCell(m, admin) {
   else if (m.update_error) html += ` <span class="tag bad" title="${esc(m.update_error)}">update failed</span>`;
   else if (!m.up_to_date) html += ' <span class="tag view">out of date</span>';
   if (admin && m.online && rel && m.version !== rel && !m.updating) {
-    html += ` <button class="small" onclick="updateMachine('${m.id}')" title="Install ${esc(rel)} now; the helper restarts">${m.update_error ? 'Try again' : 'Update'}</button>`;
+    html += ` <button class="small" onclick="updateMachine('${m.id}')" title="Install ${esc(rel)} now; the host restarts">${m.update_error ? 'Try again' : 'Update'}</button>`;
   }
   if (m.update_error && !m.updating) {
     html += `<div class="muted">${esc(m.update_error)}</div>`;
@@ -694,7 +694,7 @@ function renderHistory() {
   const v = hist.view;
   if (!v) { $('histBody').innerHTML = `<p class="muted">${esc(hist.error || 'Loading…')}</p>`; return; }
   if (!v.days.length) {
-    $('histBody').innerHTML = '<p class="muted">Nothing recorded yet. Its helper reports mouse and keyboard use every 10 minutes (administrators\' own sessions don\'t count, people\'s do).</p>';
+    $('histBody').innerHTML = '<p class="muted">Nothing recorded yet. Its Farlink host reports mouse and keyboard use every 10 minutes (administrators\' own sessions don\'t count, people\'s do).</p>';
     return;
   }
   const pmax = Math.max(0, ...v.profile);

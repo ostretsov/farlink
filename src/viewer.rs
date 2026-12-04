@@ -528,7 +528,7 @@ fn shell_ui(ui: &mut egui::Ui, view: &mut ShellView, handle: &SessionHandle, id:
             if silent {
                 ui.label(
                     RichText::new(
-                        "The helper on this computer does not answer: update it to use the shell.",
+                        "The Farlink host on this computer does not answer: update it to use the shell.",
                     )
                     .color(AMBER),
                 );
@@ -2013,6 +2013,18 @@ pub struct ViewerApp {
 }
 
 /// Sample computers for the demo mode and screenshots.
+/// "up 12 min", "up 5 h 3 min", "up 3 d 4 h": how long a computer has been running.
+fn uptime_text(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    match (d, h) {
+        (0, 0) => format!("up {m} min"),
+        (0, _) if m == 0 => format!("up {h} h"),
+        (0, _) => format!("up {h} h {m} min"),
+        (_, 0) => format!("up {d} d"),
+        _ => format!("up {d} d {h} h"),
+    }
+}
+
 pub fn sample_overview() -> Overview {
     let mon = |i: u8, x: i32, w: u32, h: u32| MonitorInfo {
         index: i,
@@ -2234,7 +2246,16 @@ pub fn sample_overview() -> Overview {
             test: None,
             ..demo_ups()
         };
-        ups.record("demo-anna", vec![Ups { on_battery: false, charge: Some(100), runtime: Some(1900), ..cut.clone() }], now - 20 * DAY);
+        ups.record(
+            "demo-anna",
+            vec![Ups {
+                on_battery: false,
+                charge: Some(100),
+                runtime: Some(1900),
+                ..cut.clone()
+            }],
+            now - 20 * DAY,
+        );
         ups.record("demo-anna", vec![cut], now - 7 * 60);
         for m in [&mut office, &mut anna, &mut srv] {
             m.ups = ups.report(&m.machine.id, now);
@@ -3669,10 +3690,10 @@ impl ViewerApp {
                 let outdated = ov.machines.iter().filter(|m| m.online && !m.up_to_date && !m.updating).count();
                 let mut update_all = false;
                 if ov.role == "admin" && outdated > 0 {
-                    let text = format!("{outdated} helper{} out of date · Update all", if outdated == 1 { " is" } else { "s are" });
+                    let text = format!("{outdated} host{} out of date · Update all", if outdated == 1 { " is" } else { "s are" });
                     update_all = ui
                         .add_enabled(self.job_update.is_none(), egui::Link::new(RichText::new(text).size(12.0).color(AMBER)))
-                        .on_hover_text(format!("Install {} on every connected computer with an older helper", ov.release_version.as_deref().unwrap_or("?")))
+                        .on_hover_text(format!("Install {} on every connected computer with an older Farlink host", ov.release_version.as_deref().unwrap_or("?")))
                         .clicked();
                 }
                 ui.add_space(2.0);
@@ -3711,7 +3732,7 @@ impl ViewerApp {
                         }
                         if !m.up_to_date {
                             let state = if m.updating { "updating" } else if m.update_error.is_some() { "update failed" } else { "out of date" };
-                            resp = resp.on_hover_text(format!("Helper {}: {state}", m.machine.version));
+                            resp = resp.on_hover_text(format!("Host {}: {state}", m.machine.version));
                         }
                         if resp.clicked() {
                             clicked = Some(m.machine.id.clone());
@@ -3844,19 +3865,19 @@ impl ViewerApp {
         ui.horizontal(|ui| {
             if mv.updating {
                 ui.add(egui::Spinner::new().size(12.0));
-                ui.label(RichText::new(format!("Updating the helper to {release}...")).color(ACCENT));
+                ui.label(RichText::new(format!("Updating the host to {release}...")).color(ACCENT));
             } else if let Some(e) = &mv.update_error {
                 ui.label(RichText::new(format!("Update to {release} failed: {e}")).color(DANGER));
             } else if !mv.up_to_date {
-                ui.label(RichText::new(format!("Helper {} is older than the published {release}", m.version)).color(AMBER));
+                ui.label(RichText::new(format!("Host {} is older than the published {release}", m.version)).color(AMBER));
             } else {
-                ui.label(RichText::new(format!("Helper {} is newer than the published {release}", m.version)).color(MUTED));
+                ui.label(RichText::new(format!("Host {} is newer than the published {release}", m.version)).color(MUTED));
             }
             if is_admin && mv.online && !mv.updating {
                 let text = if mv.update_error.is_some() { "Try again" } else { "Update now" };
                 let button = ui
                     .add_enabled(self.job_update.is_none(), egui::Button::new(text).small())
-                    .on_hover_text(format!("Install {release} on this computer now; the helper restarts (open sessions reconnect)"));
+                    .on_hover_text(format!("Install {release} on this computer now; the host restarts (open sessions reconnect)"));
                 if button.clicked() {
                     self.start_update(ctx, Some(m.id.clone()));
                 }
@@ -3874,9 +3895,9 @@ impl ViewerApp {
         self.job_update = Some(spawn_job(ctx, move || match machine_id {
             Some(id) => api
                 .update_machine(&id)
-                .map(|v| format!("Updating to {v}; the helper restarts in a moment")),
+                .map(|v| format!("Updating to {v}; the host restarts in a moment")),
             None => api.update_all().map(|n| match n {
-                0 => "Every connected helper is up to date".to_string(),
+                0 => "Every connected host is up to date".to_string(),
                 1 => "Updating 1 computer".to_string(),
                 n => format!("Updating {n} computers"),
             }),
@@ -3986,7 +4007,9 @@ impl ViewerApp {
                 self.ups_note = Some(UpsTestNote {
                     machine_id: id,
                     at: Instant::now(),
-                    text: format!("{name}'s UPS would test itself now (sample computers stay as they are)"),
+                    text: format!(
+                        "{name}'s UPS would test itself now (sample computers stay as they are)"
+                    ),
                     ok: true,
                 });
                 return;
@@ -4376,9 +4399,17 @@ impl ViewerApp {
                 };
                 // Users see no hostname or helper version (the relay leaves them out).
                 let helper = (!m.version.is_empty()).then(|| format!("helper {}", m.version));
+                // Only while online: an offline computer's last stats are gone anyway.
+                let up = mv
+                    .stats
+                    .as_ref()
+                    .filter(|_| mv.online)
+                    .and_then(|s| s.uptime)
+                    .map(uptime_text);
                 let parts: Vec<&str> = [m.hostname.as_str(), m.os.as_str()]
                     .into_iter()
                     .chain(helper.as_deref())
+                    .chain(up.as_deref())
                     .filter(|p| !p.is_empty())
                     .collect();
                 ui.label(RichText::new(format!("{}{seen}", parts.join(" · "))).color(MUTED));
@@ -4490,7 +4521,7 @@ impl ViewerApp {
                         "This computer is switched off or not connected to the internet."
                     };
                     ui.label(RichText::new(text).color(MUTED))
-                    .on_hover_text("To wake it from here, its helper must be updated and online once (Farlink then knows its network card)");
+                    .on_hover_text("To wake it from here, its Farlink host must be updated and online once (Farlink then knows its network card)");
                 }
             });
         }
@@ -4506,7 +4537,6 @@ impl ViewerApp {
             self.connect_machine(ctx, m, false);
         }
 
-
         if let Some(r) = &mv.ups {
             ui.add_space(14.0);
             let note = self
@@ -4515,7 +4545,10 @@ impl ViewerApp {
                 .filter(|n| n.machine_id == m.id && n.at.elapsed() < Duration::from_secs(120))
                 .map(|n| (n.text.clone(), n.ok));
             let test = UpsTestButton {
-                busy: self.job_ups_test.as_ref().is_some_and(|(id, _)| *id == m.id),
+                busy: self
+                    .job_ups_test
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == m.id),
                 note,
             };
             if ups_card(ui, r, mv.online, now_secs(), &test) {
@@ -4569,7 +4602,10 @@ impl ViewerApp {
             .as_ref()
             .is_none_or(|h| h.machine != machine_id || h.at.elapsed() > HISTORY_REFRESH);
         if stale && self.job_history.is_none() {
-            let same = self.history.as_ref().is_some_and(|h| h.machine == machine_id);
+            let same = self
+                .history
+                .as_ref()
+                .is_some_and(|h| h.machine == machine_id);
             if !same {
                 self.history = Some(HistoryState {
                     machine: machine_id.to_string(),
@@ -4583,7 +4619,11 @@ impl ViewerApp {
             if self.demo {
                 let now = now_secs();
                 let offset = if machine_id == "demo-office" { 60 } else { 0 };
-                let days = if machine_id == "demo-office" { hist::KEEP_DAYS } else { 9 };
+                let days = if machine_id == "demo-office" {
+                    hist::KEEP_DAYS
+                } else {
+                    9
+                };
                 h.view = Some(hist::summarize(&hist::sample_slots(now, days, offset), now));
             } else if let Some(api) = self.api() {
                 let id = machine_id.to_string();
@@ -4595,7 +4635,13 @@ impl ViewerApp {
         let h = self.history.as_ref().filter(|h| h.machine == machine_id);
         let view = h.and_then(|h| h.view.as_ref());
         let error = h.and_then(|h| h.error.as_deref());
-        history_card_ui(ui, view, error, &mut self.history_open, &mut self.history_all);
+        history_card_ui(
+            ui,
+            view,
+            error,
+            &mut self.history_open,
+            &mut self.history_all,
+        );
     }
 
     fn grant_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, m: &MachineSummary) {
@@ -6087,7 +6133,7 @@ fn quality_controls(ui: &mut egui::Ui, q: &mut Quality, helper_video: bool) {
                 if helper_video {
                     video.on_hover_text(Codec::Video.hint());
                 } else {
-                    video.on_disabled_hover_text("The helper on this computer is too old for video: it updates itself with the server");
+                    video.on_disabled_hover_text("The Farlink host on this computer is too old for video: it updates itself with the server");
                 }
             });
         });
@@ -6104,7 +6150,7 @@ fn quality_controls(ui: &mut egui::Ui, q: &mut Quality, helper_video: bool) {
     });
     let note = match q.codec {
         Codec::Video if !helper_video => {
-            "This computer's helper can't send video yet: Auto is used meanwhile."
+            "This computer's Farlink host can't send video yet: Auto is used meanwhile."
         }
         Codec::Video => {
             "Video while things move (much less data for scrolling, video, dragging windows); what stops moving is sent again lossless. Remembered for this computer."
@@ -6858,17 +6904,20 @@ fn history_card_ui(
         let Some(v) = view else {
             match error {
                 Some(e) => ui.label(RichText::new(e).color(MUTED)),
-                None => ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading...").color(MUTED));
-                }).response,
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading...").color(MUTED));
+                    })
+                    .response
+                }
             };
             return;
         };
         if v.days.is_empty() {
             ui.label(
                 RichText::new(
-                    "Nothing recorded yet. Its helper reports mouse and keyboard use every 10 minutes \
+                    "Nothing recorded yet. Its Farlink host reports mouse and keyboard use every 10 minutes \
                      (your own administrator sessions don't count, people's do).",
                 )
                 .color(MUTED),
@@ -6876,14 +6925,20 @@ fn history_card_ui(
             return;
         }
         let max = v.profile_max();
-        let profile = activity_strip(ui, 30.0, |i| v.profile.get(i).copied().unwrap_or(0.0), max, |i| {
-            format!(
-                "{}–{} · on average {}\nClick to see every day",
-                HistoryView::slot_time(i),
-                HistoryView::slot_time((i + 1) % SLOTS_PER_DAY),
-                use_text(v.profile.get(i).copied().unwrap_or(0.0))
-            )
-        });
+        let profile = activity_strip(
+            ui,
+            30.0,
+            |i| v.profile.get(i).copied().unwrap_or(0.0),
+            max,
+            |i| {
+                format!(
+                    "{}–{} · on average {}\nClick to see every day",
+                    HistoryView::slot_time(i),
+                    HistoryView::slot_time((i + 1) % SLOTS_PER_DAY),
+                    use_text(v.profile.get(i).copied().unwrap_or(0.0))
+                )
+            },
+        );
         if profile.clicked() {
             *open = !*open;
         }
@@ -6891,7 +6946,11 @@ fn history_card_ui(
         ui.horizontal(|ui| {
             match v.quietest_text() {
                 Some(q) => {
-                    ui.label(RichText::new(format!("Quietest 2 hours: {q}")).color(ACCENT).strong());
+                    ui.label(
+                        RichText::new(format!("Quietest 2 hours: {q}"))
+                            .color(ACCENT)
+                            .strong(),
+                    );
                     ui.label(RichText::new("a good time for maintenance").color(MUTED));
                 }
                 None => {
@@ -6910,7 +6969,11 @@ fn history_card_ui(
         }
         ui.add_space(6.0);
         let dmax = v.days_max() as f32;
-        let shown = if *all { v.days.len() } else { v.days.len().min(HISTORY_MONTH) };
+        let shown = if *all {
+            v.days.len()
+        } else {
+            v.days.len().min(HISTORY_MONTH)
+        };
         for d in &v.days[..shown] {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -6923,16 +6986,22 @@ fn history_card_ui(
                     egui::FontId::monospace(11.0),
                     if weekend { AMBER } else { MUTED },
                 );
-                activity_strip(ui, 14.0, |i| d.slots.get(i).copied().unwrap_or(0) as f32, dmax, |i| {
-                    format!(
-                        "{} {} {}–{} · {}",
-                        d.weekday,
-                        d.date,
-                        HistoryView::slot_time(i),
-                        HistoryView::slot_time((i + 1) % SLOTS_PER_DAY),
-                        use_text(d.slots.get(i).copied().unwrap_or(0) as f32)
-                    )
-                });
+                activity_strip(
+                    ui,
+                    14.0,
+                    |i| d.slots.get(i).copied().unwrap_or(0) as f32,
+                    dmax,
+                    |i| {
+                        format!(
+                            "{} {} {}–{} · {}",
+                            d.weekday,
+                            d.date,
+                            HistoryView::slot_time(i),
+                            HistoryView::slot_time((i + 1) % SLOTS_PER_DAY),
+                            use_text(d.slots.get(i).copied().unwrap_or(0) as f32)
+                        )
+                    },
+                );
             });
         }
         if v.days.len() > HISTORY_MONTH {
@@ -6980,11 +7049,19 @@ fn activity_strip(
         let v = value(i);
         if v > 0.0 {
             let x = rect.left() + i as f32 * sw;
-            let r = Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + sw + 0.5, rect.bottom()));
+            let r = Rect::from_min_max(
+                egui::pos2(x, rect.top()),
+                egui::pos2(x + sw + 0.5, rect.bottom()),
+            );
             p.rect_filled(r.intersect(rect), CornerRadius::ZERO, rgb(level(v, max)));
         }
     }
-    p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, LINE), egui::StrokeKind::Outside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, LINE),
+        egui::StrokeKind::Outside,
+    );
     let Some(pos) = resp.hover_pos() else {
         return resp;
     };
@@ -6997,7 +7074,8 @@ fn activity_strip(
         egui::StrokeKind::Outside,
     );
     let text = hover(i);
-    resp.on_hover_text(text).on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(text)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Hour labels under a day bar: every 3 hours from the day's start.
@@ -7567,19 +7645,35 @@ fn paint_battery(ui: &egui::Ui, r: Rect, u: &crate::ups::UpsView) {
     if u.ups.on_battery {
         let t = ui.input(|i| i.time) as f32;
         color = color.gamma_multiply(0.55 + 0.45 * (t * std::f32::consts::TAU / 1.4).sin().abs());
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(60));
     }
     let body = Rect::from_min_max(r.min, Pos2::new(r.max.x - 2.0, r.max.y));
-    p.rect_stroke(body, CornerRadius::same(2), Stroke::new(1.3, color), egui::StrokeKind::Inside);
+    p.rect_stroke(
+        body,
+        CornerRadius::same(2),
+        Stroke::new(1.3, color),
+        egui::StrokeKind::Inside,
+    );
     p.rect_filled(
-        Rect::from_center_size(Pos2::new(r.max.x - 1.0, r.center().y), Vec2::new(2.0, r.height() * 0.45)),
+        Rect::from_center_size(
+            Pos2::new(r.max.x - 1.0, r.center().y),
+            Vec2::new(2.0, r.height() * 0.45),
+        ),
         CornerRadius::ZERO,
         color,
     );
-    let charge = u.ups.charge.map_or(1.0, |c| c as f32 / 100.0).clamp(0.0, 1.0);
+    let charge = u
+        .ups
+        .charge
+        .map_or(1.0, |c| c as f32 / 100.0)
+        .clamp(0.0, 1.0);
     let inner = body.shrink(2.4);
     if charge > 0.0 {
-        let fill = Rect::from_min_size(inner.min, Vec2::new(inner.width() * charge.max(0.12), inner.height()));
+        let fill = Rect::from_min_size(
+            inner.min,
+            Vec2::new(inner.width() * charge.max(0.12), inner.height()),
+        );
         p.rect_filled(fill, CornerRadius::same(1), color);
     }
 }
@@ -7623,7 +7717,10 @@ fn ups_card(
             let when = if online {
                 "read every 15 s".to_string()
             } else {
-                format!("last read {} ago", human_duration(now.saturating_sub(r.checked)))
+                format!(
+                    "last read {} ago",
+                    human_duration(now.saturating_sub(r.checked))
+                )
             };
             ui.label(RichText::new(when).color(MUTED));
         });
@@ -7632,7 +7729,12 @@ fn ups_card(
                 ui.label(RichText::new("Replace the battery marked red now: it may not carry the computer through a power cut.").color(DANGER));
             }
             Level::Watch => {
-                ui.label(RichText::new("Keep an eye on the battery marked yellow and plan to replace it.").color(AMBER));
+                ui.label(
+                    RichText::new(
+                        "Keep an eye on the battery marked yellow and plan to replace it.",
+                    )
+                    .color(AMBER),
+                );
             }
             _ => {}
         }
@@ -7664,12 +7766,23 @@ fn ups_card(
                     .on_battery_since
                     .map(|t| format!(" for {}", human_duration(now.saturating_sub(t))))
                     .unwrap_or_default();
-                indent(ui, RichText::new(format!("No mains power: running on battery{since} · {}", x.charge_text())).color(AMBER).strong());
+                indent(
+                    ui,
+                    RichText::new(format!(
+                        "No mains power: running on battery{since} · {}",
+                        x.charge_text()
+                    ))
+                    .color(AMBER)
+                    .strong(),
+                );
             }
             let mut facts = vec![level_label(u.level).to_string()];
             if !x.on_battery {
                 if let Some(c) = x.charge {
-                    facts.push(format!("charged {c}%{}", if x.charging { " (charging)" } else { "" }));
+                    facts.push(format!(
+                        "charged {c}%{}",
+                        if x.charging { " (charging)" } else { "" }
+                    ));
                 }
                 if let Some(rt) = x.runtime {
                     facts.push(format!("lasts about {}", minutes_text(rt)));
@@ -7698,7 +7811,10 @@ fn ups_card(
                     format!("runtime at full charge steady ({})", minutes_text(cur))
                 });
             }
-            more.push(format!("first seen {} ago", human_duration(now.saturating_sub(u.first_seen))));
+            more.push(format!(
+                "first seen {} ago",
+                human_duration(now.saturating_sub(u.first_seen))
+            ));
             indent(ui, RichText::new(more.join(" · ")).color(MUTED));
             // The self-test: button, then its result right beside it.
             ui.horizontal(|ui| {
@@ -7728,12 +7844,18 @@ fn ups_card(
                 }
             });
             if let Some((text, ok)) = &test.note {
-                indent(ui, RichText::new(text).color(if *ok { MUTED } else { DANGER }));
+                indent(
+                    ui,
+                    RichText::new(text).color(if *ok { MUTED } else { DANGER }),
+                );
             }
             let cuts = &u.outages;
             if !cuts.is_empty() {
                 let last = cuts[0];
-                let lowest = last.lowest.map(|l| format!(", down to {l}%")).unwrap_or_default();
+                let lowest = last
+                    .lowest
+                    .map(|l| format!(", down to {l}%"))
+                    .unwrap_or_default();
                 indent(
                     ui,
                     RichText::new(format!(
@@ -7748,10 +7870,13 @@ fn ups_card(
                 );
             }
             for why in &u.reasons {
-                indent(ui, RichText::new(why).color(match u.level {
-                    Level::Unknown | Level::Ok => MUTED,
-                    l => disk_level_color(l),
-                }));
+                indent(
+                    ui,
+                    RichText::new(why).color(match u.level {
+                        Level::Unknown | Level::Ok => MUTED,
+                        l => disk_level_color(l),
+                    }),
+                );
             }
         }
     });
@@ -8416,7 +8541,7 @@ mod tests {
         assert_eq!(
             list_addrs(&SystemStats::default()),
             "",
-            "older helper: nothing next to the name"
+            "older host: nothing next to the name"
         );
     }
 
@@ -8443,7 +8568,7 @@ mod tests {
         );
         assert!(
             chart_runs(&t, &[None; 7]).is_empty(),
-            "older helper: no network line at all"
+            "older host: no network line at all"
         );
         assert!(chart_runs(&[], &[]).is_empty());
     }
@@ -8464,6 +8589,16 @@ mod tests {
         for top in [1.0, 900.0, 33.0 * K, 7.7 * K * K, 950.0 * K * K] {
             assert!(rate_axis_max(top) >= top, "{top} fits under the axis");
         }
+    }
+
+    #[test]
+    fn uptime_reads_naturally() {
+        assert_eq!(uptime_text(30), "up 0 min");
+        assert_eq!(uptime_text(12 * 60 + 5), "up 12 min");
+        assert_eq!(uptime_text(5 * 3600), "up 5 h");
+        assert_eq!(uptime_text(5 * 3600 + 3 * 60), "up 5 h 3 min");
+        assert_eq!(uptime_text(2 * 86_400 + 59), "up 2 d");
+        assert_eq!(uptime_text(3 * 86_400 + 4 * 3600 + 12 * 60), "up 3 d 4 h");
     }
 
     #[test]
@@ -10368,7 +10503,13 @@ mod tests {
 
         let t = frame(None, None, &mut open, &mut all, vec![]);
         assert!(has(&t, "Loading"), "{t:?}");
-        let t = frame(None, Some("The activity history can't be read right now"), &mut open, &mut all, vec![]);
+        let t = frame(
+            None,
+            Some("The activity history can't be read right now"),
+            &mut open,
+            &mut all,
+            vec![],
+        );
         assert!(has(&t, "can't be read"), "{t:?}");
         let empty = summarize(&[], 1_796_083_200);
         let t = frame(Some(&empty), None, &mut open, &mut all, vec![]);
@@ -10383,7 +10524,13 @@ mod tests {
         assert!(!has(&t, "2026-11-30"), "days stay closed at first");
         // A click on the average day (just above its hour labels) opens the days.
         let (_, hours) = t.iter().find(|(s, _)| s == "12").expect("hour labels");
-        frame(Some(&view), None, &mut open, &mut all, click(*hours - Vec2::new(0.0, 12.0)));
+        frame(
+            Some(&view),
+            None,
+            &mut open,
+            &mut all,
+            click(*hours - Vec2::new(0.0, 12.0)),
+        );
         assert!(open, "the bar opens the days");
         let t = frame(Some(&view), None, &mut open, &mut all, vec![]);
         let days = t.iter().filter(|(s, _)| s.contains(" 2026-")).count();

@@ -523,9 +523,7 @@ pub enum AgentMsg {
     /// (`crate::activity::SlotBook`) for the activity history
     /// (`crate::activity_history`), oldest first; slots kept while the relay
     /// was out of reach come on the next connection. Older relays ignore it.
-    ActivitySlots {
-        slots: Vec<crate::activity::Slot>,
-    },
+    ActivitySlots { slots: Vec<crate::activity::Slot> },
     /// host -> relay: the health of the computer's physical disks
     /// (`crate::disk_health`), on connecting and after every new check
     /// (Windows helpers, every 6 h). Older relays ignore it.

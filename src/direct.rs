@@ -785,7 +785,8 @@ impl DirectState {
             return;
         }
         if attempt == 0 {
-            self.why_not = Some("the remote computer's helper is too old for direct connections");
+            self.why_not =
+                Some("the remote computer's Farlink host is too old for direct connections");
         } else {
             self.why_not = Some("no answer from the remote computer");
             self.schedule_retry();
@@ -1277,7 +1278,7 @@ mod tests {
         v.st.no_answer(0);
         assert_eq!(
             v.st.why_not(),
-            Some("the remote computer's helper is too old for direct connections")
+            Some("the remote computer's Farlink host is too old for direct connections")
         );
         assert_eq!(v.st.attempt, 0, "no point trying again");
         // An answer that did come makes it a non-event.
