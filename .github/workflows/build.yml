@@ -62,7 +62,15 @@ jobs:
       - name: Compile check (Linux + Windows)
         run: make check
       - name: Tests
-        run: make test
+        id: tests
+        shell: bash
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee test-output.txt
+      # Logs need a GitHub sign-in to read, annotations don't: name the failures there.
+      - name: Name the failed tests
+        if: failure() && steps.tests.outcome == 'failure'
+        run: python3 .github/annotate-test-failures.py test-output.txt
 
   test-windows:
     name: Test (Windows)
@@ -72,7 +80,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Tests
-        run: cargo test --locked
+        id: tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee test-output.txt
+      # Logs need a GitHub sign-in to read, annotations don't: name the failures there.
+      - name: Name the failed tests
+        if: failure() && steps.tests.outcome == 'failure'
+        shell: bash
+        run: python .github/annotate-test-failures.py test-output.txt
 
   build-linux:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
