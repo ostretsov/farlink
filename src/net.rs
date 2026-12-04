@@ -528,6 +528,8 @@ pub struct SessionShared {
     pub state: ConnState,
     pub hostname: String,
     pub os: String,
+    /// The host program's version (from its hello).
+    pub host_version: String,
     pub monitors: Vec<MonitorInfo>,
     pub view_only: bool,
     /// A view-only temporary link: the mode can't be switched to control.
@@ -584,6 +586,39 @@ pub struct SessionShared {
     next_req: u32,
     /// Download request -> (local folder, open file once it started).
     downloads: HashMap<u32, (PathBuf, Option<std::fs::File>)>,
+    /// Every picture message and host timing, for a stream test
+    /// (`crate::stream_test`); `None` = not recorded (the app).
+    pub log: Option<StreamLog>,
+    /// Decode time of the message being applied (for [`Self::log`]).
+    last_decode: Option<std::time::Duration>,
+    /// Never try the direct path (`SessionHandle::relay_only`, stream tests).
+    pub relay_only: bool,
+}
+
+/// One picture message as it arrived (see [`StreamLog`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureArrival {
+    pub at: Instant,
+    /// Whole message, header included.
+    pub bytes: usize,
+    pub format: TileFormat,
+    pub monitor: u8,
+    /// The last part of picture `seq` (acked).
+    pub last: bool,
+    pub seq: u32,
+    /// Pixels the part covers (a video frame: the whole monitor).
+    pub area: u32,
+    /// Time to decode it here.
+    pub decode: std::time::Duration,
+}
+
+/// What a recorded session received (`SessionHandle::record`).
+#[derive(Debug, Clone, Default)]
+pub struct StreamLog {
+    pub pictures: Vec<PictureArrival>,
+    pub timings: Vec<(Instant, HostTiming)>,
+    /// Pieces of video that could not be decoded (asked for a refresh).
+    pub broken: u32,
 }
 
 /// What a piece of the shell transcript is.
@@ -967,9 +1002,13 @@ impl SessionShared {
             pointer: None,
             next_req: 0,
             downloads: HashMap::new(),
+            log: None,
+            last_decode: None,
+            relay_only: false,
             state: ConnState::Connecting,
             hostname: String::new(),
             os: String::new(),
+            host_version: String::new(),
             monitors: Vec::new(),
             view_only,
             view_locked: false,
@@ -1015,13 +1054,14 @@ impl SessionShared {
                 Ok(SessionMsg::Hello {
                     hostname,
                     os,
+                    version,
                     monitors,
                     view_only,
                     video,
                     audio,
-                    ..
                 }) => {
                     self.hostname = hostname;
+                    self.host_version = version;
                     self.os = os;
                     self.monitors = monitors;
                     self.view_only |= view_only;
@@ -1090,12 +1130,16 @@ impl SessionShared {
                             0.0
                         }
                     };
-                    self.latency.host = Some(HostTiming {
+                    let t = HostTiming {
                         capture_ms: clean(capture_ms),
                         encode_ms: clean(encode_ms),
                         rtt_ms: rtt_ms.map(clean),
                         pace_fps: pace_fps.map(|v| clean(v).min(1000.0)),
-                    });
+                    };
+                    self.latency.host = Some(t);
+                    if let Some(log) = &mut self.log {
+                        log.timings.push((Instant::now(), t));
+                    }
                 }
                 Ok(
                     m @ (SessionMsg::FsListing { .. }
@@ -1121,6 +1165,26 @@ impl SessionShared {
                             .push(packet);
                     }
                 } else if let Some((h, data)) = TileHeader::decode(b) {
+                    let decode = self.last_decode.take().unwrap_or_default();
+                    if let Some(log) = &mut self.log {
+                        if matches!(decoded, Some(Picture::Broken { .. })) {
+                            log.broken += 1;
+                        }
+                        log.pictures.push(PictureArrival {
+                            at: Instant::now(),
+                            bytes: b.len(),
+                            format: h.format,
+                            monitor: h.monitor,
+                            last: h.is_last(),
+                            seq: h.seq,
+                            area: if h.format == TileFormat::H264 {
+                                h.frame_w as u32 * h.frame_h as u32
+                            } else {
+                                h.w as u32 * h.h as u32
+                            },
+                            decode,
+                        });
+                    }
                     let decoded = match decoded {
                         Some(p) => Ok(p),
                         None if h.format == TileFormat::H264 => Err(anyhow::anyhow!("no decoder")),
@@ -1182,6 +1246,7 @@ impl SessionShared {
 
     /// A picture part took `d` to decode.
     pub fn note_decode(&mut self, d: std::time::Duration) {
+        self.last_decode = Some(d);
         self.window_decode.0 += d.as_secs_f32() * 1000.0;
         self.window_decode.1 += 1;
     }
@@ -1507,6 +1572,22 @@ impl SessionHandle {
 
     pub fn send(&self, m: SessionMsg) {
         let _ = self.tx.send(m);
+    }
+
+    /// Stay on the relay, never try a direct path (compare the two in a
+    /// stream test). Call right after [`Self::start`].
+    pub fn relay_only(&self) {
+        self.shared.lock().unwrap().relay_only = true;
+    }
+
+    /// Keep every picture message and host timing in `shared.log` from now
+    /// on (`crate::stream_test`). Call right after [`Self::start`].
+    pub fn record(&self) {
+        self.shared
+            .lock()
+            .unwrap()
+            .log
+            .get_or_insert_with(StreamLog::default);
     }
 
     /// Sends input from another thread (keys read during an Alt+Tab grab).
@@ -1842,7 +1923,11 @@ async fn network_task(
                 };
                 if let Message::Close(_) = msg { close("Connection closed".into()); break; }
                 match direct_signal(&msg) {
-                    Some(SessionMsg::DirectInfo { stun_port, stun_servers }) => direct.allowed(&server_url, stun_port, stun_servers),
+                    Some(SessionMsg::DirectInfo { stun_port, stun_servers }) => {
+                        if !shared.lock().unwrap().relay_only {
+                            direct.allowed(&server_url, stun_port, stun_servers);
+                        }
+                    }
                     Some(SessionMsg::DirectOffer { fp, addrs, hard_nat, attempt }) => relay.extend(direct.offer(fp, addrs, hard_nat, attempt)),
                     Some(SessionMsg::PathSwitch { direct: d }) => {
                         if let Some(m) = direct.peer_switched(d) {

@@ -145,6 +145,9 @@ pub struct Mcp {
     /// Size of the last screenshot per (machine, monitor index): click
     /// coordinates are in its pixels.
     shot_size: HashMap<(String, u8), (u32, u32)>,
+    /// Where `stream_test` keeps its results (`stream_test::log_path`; tests
+    /// put it elsewhere).
+    pub stream_log: PathBuf,
 }
 
 impl Mcp {
@@ -222,6 +225,7 @@ impl Mcp {
             last_used: HashMap::new(),
             shell_dirs: HashMap::new(),
             shot_size: HashMap::new(),
+            stream_log: crate::stream_test::log_path(),
         }
     }
 
@@ -324,6 +328,14 @@ impl Mcp {
             };
             return Ok(vec![text(&ups_status(&ov, only.as_deref()))]);
         }
+        if name == "stream_test_log" {
+            return Ok(vec![text(&stream_test_log(
+                &self.stream_log,
+                a.opt_str("computer"),
+                a.num("limit").map_or(20, |v| v.clamp(1.0, 500.0) as usize),
+                a.bool("full"),
+            ))]);
+        }
         if name == "audit_log" || name == "download_audit_logs" {
             let filter = self.audit_filter(&a, name == "audit_log")?;
             return if name == "audit_log" {
@@ -350,6 +362,9 @@ impl Mcp {
         }
         if name == "ups_self_test" {
             return self.ups_self_test(&machine, a.opt_bool("wait").unwrap_or(true));
+        }
+        if name == "stream_test" {
+            return self.stream_test(&machine, &a);
         }
         match name {
             "screenshot" => self.screenshot(&machine, &a),
@@ -436,6 +451,74 @@ impl Mcp {
                 ))]);
             }
         }
+    }
+
+    /// Measure the picture of a computer with given settings (`crate::stream_test`).
+    fn stream_test(&mut self, m: &MachineView, a: &ArgList) -> Result<Vec<Value>> {
+        if !m.online {
+            bail!("{} is offline right now", m.machine.name);
+        }
+        let quality = stream_quality(a)?;
+        let monitors: Option<Vec<u8>> = match a.0.get("screens").and_then(Value::as_array) {
+            Some(list) => Some(
+                list.iter()
+                    .filter_map(Value::as_u64)
+                    .filter(|n| *n >= 1)
+                    .map(|n| (n - 1) as u8)
+                    .collect(),
+            ),
+            None => None,
+        };
+        let main = monitor(m, a)?.index;
+        let ping_screen = monitors
+            .as_ref()
+            .and_then(|w| (!w.contains(&main)).then(|| w.first().copied()).flatten())
+            .unwrap_or(main);
+        let opts = crate::stream_test::Options {
+            quality,
+            secs: a.num("seconds").unwrap_or(12.0).clamp(3.0, 120.0) as f32,
+            monitors,
+            ping: a.opt_bool("latency_probe").unwrap_or(true).then(|| {
+                (
+                    ping_screen,
+                    a.num("ping_x").unwrap_or(0.9).clamp(0.0, 1.0) as f32,
+                    a.num("ping_y").unwrap_or(0.85).clamp(0.0, 1.0) as f32,
+                )
+            }),
+            refresh: a.opt_bool("full_screen_probe").unwrap_or(true),
+            sharpness: a.opt_bool("sharpness").unwrap_or(true),
+            relay_only: a.bool("relay_only"),
+        };
+        let target = Target::Admin {
+            server: self.api.server.clone(),
+            token: self.api.token.clone(),
+            machine_id: m.machine.id.clone(),
+            view_only: opts.ping.is_none(),
+            mcp: true,
+        };
+        let api = &self.api;
+        let id = m.machine.id.clone();
+        let shot = move |i: u8| api.screenshot(&id, i);
+        let mut report = crate::stream_test::run(target, &opts, Some(&shot))
+            .with_context(|| format!("Stream test of {} failed", m.machine.name))?;
+        report.computer = m.machine.name.clone();
+        report.machine_id = m.machine.id.clone();
+        if let Some(note) = a.opt_str("note") {
+            report.note = note.chars().take(200).collect();
+        }
+        let saved = match crate::stream_test::save(&self.stream_log, &report) {
+            Ok(p) => format!("Saved to {}", p.display()),
+            Err(e) => format!("Not saved: {e:#}"),
+        };
+        Ok(vec![text(&format!(
+            "{}
+{saved}
+
+Full report (JSON):
+{}",
+            crate::stream_test::describe(&report),
+            serde_json::to_string(&report)?
+        ))])
     }
 
     fn machine(&mut self, query: &str) -> Result<MachineView> {
@@ -1118,11 +1201,14 @@ const READ_TOOLS: &[&str] = &[
     "ups_status",
     "audit_log",
     "download_audit_logs",
+    "stream_test_log",
 ];
 
 /// Tools only the administrator gets (not even listed for people).
 const ADMIN_TOOLS: &[&str] = &[
     "run_command",
+    "stream_test",
+    "stream_test_log",
     "audit_log",
     "download_audit_logs",
     "ups_status",
@@ -1340,7 +1426,8 @@ fn tool_list() -> Vec<Value> {
              Fields: ts, event, machine (id), computer (name then), session (grep it for a whole connection), role (admin / person / link), user, client (app / browser / mcp = an AI assistant), ip, plus details. \
              Events: connect / connect_failed / disconnect (secs, reason) / mode (view or control) / path (direct = peer-to-peer, or relay); what was done in a session: \
              command (command, shell, cwd) and command_done (code, secs), upload / download / mkdir (path, size, error), clipboard_in / clipboard_out (chars only), ctrl_alt_del, \
-             input (key presses, clicks, typed characters and wheel steps per minute; never what was typed); and sign_in, sign_in_failed, screenshot, wake, update, update_all, rename, notes, tags, \
+             input (key presses, clicks, typed characters and wheel steps per minute; never what was typed), \
+             stream (how the picture went, every 5 minutes and at the end: secs, pictures, kb, direct_pct + lan (direct inside one local network), video_kb / jpeg_kb / png_kb, rtt_ms / rtt_p95_ms = picture sent → acked, capture_ms / encode_ms per picture on the host, pace_fps, settings: use it to diagnose a slow session); and sign_in, sign_in_failed, screenshot, wake, update, update_all, rename, notes, tags, \
              link_created, link_withdrawn, end_session, remove_computer, locate. For long periods use download_audit_logs and grep the files.",
             json!({
                 "computer": { "type": "string", "description": "Only this computer (name, hostname or id; ids of removed computers work too)" },
@@ -1367,6 +1454,52 @@ fn tool_list() -> Vec<Value> {
             true,
         ),
         tool(
+            "stream_test",
+            "Measure picture quality and responsiveness",
+            "Connect to a computer's screens the way the desktop app does, with the given picture settings, and measure for some seconds: \
+             pictures per second, data rate, the host's capture / compress times and network round trip, decoding here, the path (direct or via relay), \
+             a full-screen probe (the whole screen sent again, as when switching windows: time until complete and until sharpened, KB, link throughput), \
+             a latency probe (a 'ping': small ripples drawn on the remote screen for a second, timed until they show in the received picture = what a click feels like), \
+             and sharpness of the still picture against a lossless screenshot. Ends with plain advice. Every result is appended to stream-tests.jsonl (read it back with stream_test_log). \
+             Settings: a preset (fast / balanced = the app's default / sharp), then any of codec, jpeg_quality, scale_pct, max_fps, auto_fps, color on top. \
+             Run the same test with different settings to compare them; the screen should look the same during each run (an idle screen, or the same video playing). \
+             The latency probe is visible to someone working at the computer: switch it off then (latency_probe false).",
+            json!({
+                "computer": computer,
+                "seconds": { "type": "number", "minimum": 3, "maximum": 120, "description": "Measuring time after the first full picture (default 12)" },
+                "preset": { "type": "string", "enum": ["fast", "balanced", "sharp"], "description": "Starting point (default balanced)" },
+                "codec": { "type": "string", "enum": ["auto", "jpeg", "png", "video"] },
+                "jpeg_quality": { "type": "integer", "minimum": 10, "maximum": 95, "description": "JPEG quality; with video: the video quality" },
+                "scale_pct": { "type": "integer", "minimum": 25, "maximum": 100 },
+                "max_fps": { "type": "integer", "minimum": 1, "maximum": 30 },
+                "auto_fps": { "type": "boolean", "description": "Host picks the pace itself up to max_fps (default true)" },
+                "color": { "type": "string", "enum": ["optimized", "full", "high", "low", "gray"] },
+                "screens": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Screens to watch (default all, as the app opens them)" },
+                "screen": screen,
+                "latency_probe": { "type": "boolean", "description": "Ping probes every ~2 s (default true; visible on the remote screen)" },
+                "ping_x": { "type": "number", "minimum": 0, "maximum": 1, "description": "Where to ping, 0..1 across the screen (default 0.9)" },
+                "ping_y": { "type": "number", "minimum": 0, "maximum": 1, "description": "0..1 down the screen (default 0.85)" },
+                "full_screen_probe": { "type": "boolean", "description": "Ask for the whole screen again every ~2 s (default true; invisible remotely)" },
+                "sharpness": { "type": "boolean", "description": "Compare with a lossless screenshot at the end (default true)" },
+                "relay_only": { "type": "boolean", "description": "Stay on the relay, no direct peer-to-peer path (to compare the two)" },
+                "note": { "type": "string", "description": "Saved with the result: what was on the screen, what you were testing" },
+            }),
+            &["computer"],
+            false,
+        ),
+        tool(
+            "stream_test_log",
+            "Earlier stream test results",
+            "The results of earlier stream_test runs kept on this computer (newest last), one line each: when, computer, settings, path, fps, KB/s, round trip, ping, full screen time, sharpness, note. With full: the whole JSON reports.",
+            json!({
+                "computer": { "type": "string", "description": "Only this computer (name or id, part of it is enough)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Newest this many (default 20)" },
+                "full": { "type": "boolean", "description": "Whole JSON reports instead of one line each" },
+            }),
+            &[],
+            true,
+        ),
+        tool(
             "make_folder",
             "Make a folder",
             "Make a new folder on the computer.",
@@ -1378,6 +1511,104 @@ fn tool_list() -> Vec<Value> {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// The settings a `stream_test` call asks for: a preset, then single values.
+fn stream_quality(a: &ArgList) -> Result<crate::quality::Quality> {
+    use crate::quality::{Codec, ColorDepth, Preset, Quality};
+    let mut q = Quality::preset(match a.opt_str("preset").unwrap_or("balanced") {
+        "fast" => Preset::Fast,
+        "balanced" => Preset::Balanced,
+        "sharp" => Preset::Sharp,
+        other => bail!("unknown preset {other} (fast, balanced or sharp)"),
+    });
+    if let Some(c) = a.opt_str("codec") {
+        q.codec = match c {
+            "auto" => Codec::Auto,
+            "jpeg" => Codec::Jpeg,
+            "png" => Codec::Png,
+            "video" => Codec::Video,
+            other => bail!("unknown codec {other}"),
+        };
+    }
+    if let Some(c) = a.opt_str("color") {
+        q.color = match c {
+            "optimized" | "optimised" => ColorDepth::Optimized,
+            "full" => ColorDepth::Full,
+            "high" => ColorDepth::High,
+            "low" => ColorDepth::Low,
+            "gray" | "grey" => ColorDepth::Gray,
+            other => bail!("unknown color {other}"),
+        };
+    }
+    if let Some(v) = a.num("jpeg_quality") {
+        q.jpeg_quality = v as u8;
+    }
+    if let Some(v) = a.num("scale_pct") {
+        q.scale_pct = v as u8;
+    }
+    if let Some(v) = a.num("max_fps") {
+        q.max_fps = v as u8;
+    }
+    if let Some(v) = a.opt_bool("auto_fps") {
+        q.auto_fps = v;
+    }
+    Ok(q.clamped())
+}
+
+/// Earlier stream tests, one line each (or whole JSON with `full`).
+pub fn stream_test_log(
+    path: &std::path::Path,
+    computer: Option<&str>,
+    limit: usize,
+    full: bool,
+) -> String {
+    let all = crate::stream_test::load(path);
+    let want = computer.map(str::to_lowercase);
+    let picked: Vec<_> = all
+        .iter()
+        .filter(|r| {
+            want.as_ref().is_none_or(|w| {
+                r.computer.to_lowercase().contains(w) || r.machine_id.to_lowercase() == *w
+            })
+        })
+        .collect();
+    if picked.is_empty() {
+        return format!(
+            "No stream tests saved yet{} ({}).",
+            computer.map_or(String::new(), |c| format!(" for {c}")),
+            path.display()
+        );
+    }
+    let skip = picked.len().saturating_sub(limit);
+    picked[skip..]
+        .iter()
+        .map(|r| {
+            if full {
+                return serde_json::to_string(r).unwrap_or_default();
+            }
+            let p = |v: Option<f32>| v.map_or("–".into(), |v| format!("{v:.0}"));
+            format!(
+                "{} {} | {} | {} | {:.1} fps {:.0} KB/s | rtt {} | ping {} | full {} | sharp {} | {}",
+                date(r.when),
+                r.computer,
+                r.quality.as_ref().map_or("–".into(), crate::stream_test::quality_words),
+                r.route,
+                r.fps,
+                r.kbps,
+                p(r.rtt_ms.map(|s| s.p50)),
+                p(r.ping.map(|s| s.p50)),
+                p(crate::stream_test::median_full(r)),
+                r.sharpness
+                    .iter()
+                    .map(|s| s.psnr_db.map_or("=".into(), |v| format!("{v:.0}dB")))
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                r.note
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn text(t: &str) -> Value {
     json!({ "type": "text", "text": t })
@@ -2785,6 +3016,89 @@ mod tests {
             matches!(ev.last(), Some(InputEvent::MouseButton { down: false, x, y, .. }) if *x > 0.99 && *y > 0.99),
             "{ev:?}"
         );
+    }
+
+    #[test]
+    fn stream_test_settings_start_from_a_preset() {
+        use crate::quality::{Codec, ColorDepth};
+        let q = |v: Value| stream_quality(&ArgList(&v));
+        let balanced = q(json!({})).unwrap();
+        assert_eq!(balanced, crate::quality::Quality::preset(crate::quality::Preset::Balanced));
+        let fast = q(json!({"preset": "fast"})).unwrap();
+        assert_eq!((fast.codec, fast.scale_pct), (Codec::Jpeg, 75));
+        let mixed = q(json!({"preset": "sharp", "codec": "auto", "jpeg_quality": 40, "scale_pct": 10,
+            "max_fps": 99, "auto_fps": false, "color": "grey"}))
+        .unwrap();
+        assert_eq!(mixed.codec, Codec::Auto);
+        assert_eq!(mixed.color, ColorDepth::Gray);
+        assert_eq!((mixed.jpeg_quality, mixed.scale_pct, mixed.max_fps), (40, 25, 30), "clamped");
+        assert!(!mixed.auto_fps);
+        assert!(q(json!({"preset": "turbo"})).unwrap_err().to_string().contains("turbo"));
+        assert!(q(json!({"codec": "gif"})).is_err());
+        assert!(q(json!({"color": "sepia"})).is_err());
+    }
+
+    #[test]
+    fn stream_test_results_are_listed_per_computer() {
+        use crate::stream_test::{Report, Sharpness, Spread};
+        let dir = crate::util::unique_temp_dir("farlink-stream-log");
+        let path = dir.join("stream-tests.jsonl");
+        assert!(stream_test_log(&path, None, 20, false).starts_with("No stream tests saved yet"));
+        let report = |computer: &str, preset, note: &str| Report {
+            when: 1_796_300_000,
+            computer: computer.into(),
+            machine_id: format!("id-{computer}"),
+            quality: Some(crate::quality::Quality::preset(preset)),
+            route: "direct (LAN)".into(),
+            fps: 12.5,
+            kbps: 300.0,
+            rtt_ms: Spread::of(&[20.0, 30.0]),
+            ping: Spread::of(&[90.0]),
+            refresh: vec![crate::stream_test::RefreshSample {
+                full_ms: Some(400.0),
+                settled_ms: Some(900.0),
+                kb: 800.0,
+            }],
+            sharpness: vec![Sharpness {
+                screen: 0,
+                psnr_db: Some(41.2),
+                exact_pct: 90.0,
+                width: 10,
+                height: 10,
+            }],
+            note: note.into(),
+            ..Report::default()
+        };
+        use crate::quality::Preset;
+        for r in [
+            report("PC-ONE", Preset::Balanced, "first"),
+            report("PC-TWO", Preset::Fast, ""),
+            report("PC-ONE", Preset::Sharp, "third"),
+        ] {
+            crate::stream_test::save(&path, &r).unwrap();
+        }
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(&path).unwrap() + "not json\n",
+        )
+        .unwrap();
+        let all = stream_test_log(&path, None, 20, false);
+        assert_eq!(all.lines().count(), 3, "{all}");
+        let w8 = stream_test_log(&path, Some("pc-o"), 20, false);
+        let lines: Vec<_> = w8.lines().collect();
+        assert_eq!(lines.len(), 2, "{w8}");
+        assert!(lines[0].contains("PC-ONE | video q60 100%"), "{w8}");
+        assert!(
+            lines[0].contains("direct (LAN) | 12.5 fps 300 KB/s | rtt 30 | ping 90 | full 400 | sharp 41dB | first"),
+            "{w8}"
+        );
+        assert!(lines[1].contains("png q90") && lines[1].ends_with("third"), "{w8}");
+        assert_eq!(stream_test_log(&path, Some("id-pc-two"), 20, false).lines().count(), 1);
+        let newest = stream_test_log(&path, None, 1, true);
+        let back: Report = serde_json::from_str(&newest).unwrap();
+        assert_eq!(back, report("PC-ONE", Preset::Sharp, "third"));
+        assert!(stream_test_log(&path, Some("nowhere"), 20, false).contains("for nowhere"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

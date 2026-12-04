@@ -76,6 +76,12 @@ function describe(e) {
     case 'ctrl_alt_del': return ['Ctrl+Alt+Del', 'view', ''];
     case 'input': return ['Mouse & keyboard', '', [e.keys && plural(e.keys, 'key press', 'key presses'), e.clicks && plural(e.clicks, 'click'),
       e.chars && plural(e.chars, 'typed character'), e.scrolls && plural(e.scrolls, 'wheel step')].filter(Boolean).join(', ')];
+    case 'stream': return ['Picture', '', [
+      `${e.secs} s`, `${e.pictures} pictures`, `${e.kb} KB`, `${e.direct_pct}% direct${e.direct_pct ? (e.lan ? ' (LAN)' : ' (internet)') : ''}`,
+      `video ${e.video_kb} KB · JPEG ${e.jpeg_kb} KB · PNG ${e.png_kb} KB`,
+      e.rtt_ms != null && `round trip ${e.rtt_ms} ms (worst ${e.rtt_p95_ms} ms)`,
+      e.capture_ms != null && `read ${e.capture_ms} ms + compress ${e.encode_ms} ms per picture`,
+      e.pace_fps != null && `pace ${e.pace_fps}/s`, esc(e.settings || '')].filter(Boolean).join(', ')];
     case 'sign_in': return ['Signed in', 'ctrl', ''];
     case 'sign_in_failed': return ['Wrong password', 'bad', `as ${esc(e.name)}`];
     case 'screenshot': return ['Screenshot', '', 'screen ' + ((e.screen ?? 0) + 1)];

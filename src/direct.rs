@@ -122,8 +122,25 @@ fn transport() -> Arc<quinn::TransportConfig> {
     t.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
     t.receive_window(quinn::VarInt::from_u32(32 << 20));
     t.send_window(32 << 20);
+    // Start with a big congestion window. Cubic's default (14.7 KB) never
+    // grows while the sender is "app-limited", and a remote screen almost
+    // always is (still screen, then one burst): so every whole new screen
+    // started from 15 KB and took many round trips. Measured with
+    // `stream_test` (a Windows PC 180 ms away): 190 KB took 1.0–5.0 s on the
+    // direct path, 0.33–0.57 s through the relay (TCP, kept warm). A loss
+    // still shrinks it as usual.
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    cubic.initial_window(INITIAL_WINDOW);
+    t.congestion_controller_factory(Arc::new(cubic));
     Arc::new(t)
 }
+
+/// The direct path's first congestion window: a full-HD screen as video
+/// (≈ 150 KB) or JPEG (≈ 200 KB) in one round trip; a lossless one (≈ 1.7 MB)
+/// in about three, slow start doubling it. Not bigger: quinn paces it over a
+/// round trip, but a small receive buffer (Windows) or a slow uplink would
+/// drop the rest of an even larger burst.
+pub const INITIAL_WINDOW: u64 = 512 * 1024;
 
 /// Accepts exactly one certificate: the one the relay told us about.
 #[derive(Debug)]
@@ -503,6 +520,11 @@ impl DirectEndpoint {
 }
 
 impl LinkTx {
+    /// The congestion window now: how much may be on the way unacknowledged.
+    pub fn congestion_window(&self) -> u64 {
+        self.conn.stats().path.cwnd
+    }
+
     pub async fn send(&mut self, msg: &Message) -> Result<()> {
         let (kind, data): (u8, &[u8]) = match msg {
             Message::Text(t) => (KIND_TEXT, t.as_bytes()),
@@ -1000,6 +1022,33 @@ mod tests {
             h.rx.recv().await.is_err(),
             "closing ends the other side too"
         );
+    }
+
+    /// A whole screen goes out in one round trip, not in many (Cubic's
+    /// default 14.7 KB window never grows while the screen is still).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_window_holds_a_whole_screen() {
+        let (v, h) = (local(), local());
+        let (vfp, hfp, vaddrs, haddrs) = (
+            v.fingerprint.clone(),
+            h.fingerprint.clone(),
+            v.addrs.clone(),
+            h.addrs.clone(),
+        );
+        let viewer = tokio::spawn(async move {
+            v.establish(true, &hfp, &haddrs, Duration::from_secs(5))
+                .await
+        });
+        let host = tokio::spawn(async move {
+            h.establish(false, &vfp, &vaddrs, Duration::from_secs(5))
+                .await
+        });
+        let (v, h) = (viewer.await.unwrap().unwrap(), host.await.unwrap().unwrap());
+        for link in [&v, &h] {
+            let w = link.tx.congestion_window();
+            assert!(w >= INITIAL_WINDOW, "window {w}");
+        }
+        assert!(INITIAL_WINDOW >= 256 * 1024, "a JPEG / video full-HD screen fits");
     }
 
     /// Reading must survive being interrupted: in the session loops the

@@ -46,6 +46,7 @@ pub mod record;
 pub mod server;
 pub mod server_update;
 pub mod shell;
+pub mod stream_test;
 pub mod stun;
 pub mod sysstat;
 pub mod tls;

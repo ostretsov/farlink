@@ -43,6 +43,9 @@ pub struct Duplicator {
 impl Duplicator {
     pub fn new() -> Result<Duplicator> {
         let mut outputs = Vec::new();
+        // Why each screen could not be duplicated (said in the error, so the
+        // host log tells, e.g. DXGI_ERROR_UNSUPPORTED on a hybrid-GPU laptop).
+        let mut why: Vec<String> = Vec::new();
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let mut a = 0;
@@ -92,7 +95,13 @@ impl Duplicator {
                     let dup = match output1.DuplicateOutput(&dev) {
                         Ok(d) => d,
                         Err(e) => {
-                            log::debug!("duplicate output: {e}");
+                            let name = String::from_utf16_lossy(&desc.DeviceName);
+                            why.push(format!(
+                                "{}: {:#010x} {}",
+                                name.trim_end_matches('\0'),
+                                e.code().0 as u32,
+                                e.message()
+                            ));
                             continue;
                         }
                     };
@@ -112,7 +121,10 @@ impl Duplicator {
             }
         }
         if outputs.is_empty() {
-            bail!("no screen can be duplicated");
+            if why.is_empty() {
+                bail!("no screen can be duplicated");
+            }
+            bail!("no screen can be duplicated ({})", why.join("; "));
         }
         Ok(Duplicator { outputs })
     }

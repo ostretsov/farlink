@@ -83,6 +83,10 @@ pub enum Action {
         chars: u32,
         scrolls: u32,
     },
+    /// How the picture went since the last report (every few minutes while
+    /// pictures go out, and at the end): to diagnose a slow connection
+    /// later (`crate::stream_test::Tally`).
+    Stream(crate::stream_test::StreamSummary),
 }
 
 impl Action {
@@ -98,6 +102,7 @@ impl Action {
             Action::ClipboardOut { .. } => "clipboard_out",
             Action::CtrlAltDel => "ctrl_alt_del",
             Action::Input { .. } => "input",
+            Action::Stream(_) => "stream",
         }
     }
 
@@ -934,6 +939,22 @@ mod tests {
                 chars: 0,
                 scrolls: 0,
             },
+            Action::Stream(crate::stream_test::StreamSummary {
+                secs: 60,
+                pictures: 100,
+                kb: 2000,
+                direct_pct: 50,
+                lan: true,
+                video_kb: 1000,
+                jpeg_kb: 500,
+                png_kb: 500,
+                rtt_ms: Some(80),
+                rtt_p95_ms: Some(200),
+                capture_ms: Some(10),
+                encode_ms: Some(12),
+                pace_fps: Some(20.0),
+                settings: "video q60 100% ≤30fps auto colour optimised".into(),
+            }),
         ];
         for a in &all {
             match a {
@@ -945,7 +966,8 @@ mod tests {
                 | Action::ClipboardIn { .. }
                 | Action::ClipboardOut { .. }
                 | Action::CtrlAltDel
-                | Action::Input { .. } => {}
+                | Action::Input { .. }
+                | Action::Stream(_) => {}
             }
         }
         all

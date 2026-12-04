@@ -653,6 +653,8 @@ pub async fn run_session(
     let tap = Arc::new(AuditTap::new(audit_tx));
     let mut audit_input = tokio::time::interval(AUDIT_INPUT_EVERY);
     audit_input.tick().await;
+    // How the picture goes, for the audit log (to diagnose slow connections).
+    let mut stream_tally = crate::stream_test::Tally::new(std::time::Instant::now());
     let mut viewer = ViewerInput {
         tap: tap.clone(),
         view_only,
@@ -703,9 +705,15 @@ pub async fn run_session(
             tokio::select! {
                 _ = relay_ping.tick() => sink.send(Message::Ping(Default::default())).await?,
                 Some(action) = audit_rx.recv() => sink.send(crate::direct::json(&SessionMsg::Audit { action })).await?,
-                _ = audit_input.tick() => if let Some(action) = tap.take_input() {
-                    sink.send(crate::direct::json(&SessionMsg::Audit { action })).await?;
-                },
+                _ = audit_input.tick() => {
+                    if let Some(action) = tap.take_input() {
+                        sink.send(crate::direct::json(&SessionMsg::Audit { action })).await?;
+                    }
+                    if let Some(s) = stream_tally.take(std::time::Instant::now(), false) {
+                        let action = crate::audit::Action::Stream(s);
+                        sink.send(crate::direct::json(&SessionMsg::Audit { action })).await?;
+                    }
+                }
                 msg = stream.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
                         let Ok(m) = serde_json::from_str::<SessionMsg>(&t) else { continue };
@@ -729,7 +737,12 @@ pub async fn run_session(
                             SessionMsg::SetViewOnly { view_only: v } => {
                                 let _ = viewer.send(FromViewer::ViewOnly(v));
                             }
-                            m => { let _ = viewer.send(FromViewer::Text(m)); }
+                            m => {
+                                if let SessionMsg::Quality { quality } = &m {
+                                    stream_tally.quality(quality);
+                                }
+                                let _ = viewer.send(FromViewer::Text(m));
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(b))) => { let _ = viewer.send(FromViewer::Binary(b.to_vec())); }
@@ -742,6 +755,9 @@ pub async fn run_session(
                         if let Ok(m) = serde_json::from_str::<SessionMsg>(&t)
                             && !relay_only(&m)
                         {
+                            if let SessionMsg::Quality { quality } = &m {
+                                stream_tally.quality(quality);
+                            }
                             let _ = viewer.send(FromViewer::Text(m));
                         }
                     }
@@ -769,6 +785,7 @@ pub async fn run_session(
                     Some(m) => {
                         tap.answer(&m);
                         let was_direct = direct.remote().is_some();
+                        stream_tally.sent(&m, direct.remote());
                         for m in direct.send(m).await {
                             sink.send(m).await?;
                         }
@@ -792,6 +809,11 @@ pub async fn run_session(
     audit_rx.close();
     let mut last: Vec<_> = std::iter::from_fn(|| audit_rx.try_recv().ok()).collect();
     last.extend(tap.take_input());
+    last.extend(
+        stream_tally
+            .take(std::time::Instant::now(), true)
+            .map(crate::audit::Action::Stream),
+    );
     for action in last {
         if sink
             .send(crate::direct::json(&SessionMsg::Audit { action }))

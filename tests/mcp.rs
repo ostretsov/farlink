@@ -833,6 +833,93 @@ async fn the_audit_log_records_who_did_what() {
     .await;
 }
 
+/// `stream_test` measures a real host through the relay with the asked
+/// settings, saves every result, reads them back; the host reports how the
+/// picture went to the audit log. Slow (~20 s) and drives the whole path,
+/// so only on request (with the project owner's approval):
+/// `cargo test --test mcp -- --ignored stream_tests`. Local relay on
+/// 127.0.0.1 and the demo host only, never a real relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow end-to-end check of stream_test; run on request only"]
+async fn stream_tests_measure_save_and_are_reported() {
+    let s = start_server().await;
+    let id = real_helper(&s).await;
+    let mut m = s.mcp();
+    let dir = farlink::util::unique_temp_dir("farlink-mcp-stream");
+    m.stream_log = dir.join("stream-tests.jsonl");
+    blocking(move || {
+        let report = |t: &str| -> farlink::stream_test::Report {
+            let json = t.split("Full report (JSON):\n").nth(1).expect(t);
+            serde_json::from_str(json.trim()).unwrap()
+        };
+        let t = ok(&mut m, "stream_test", json!({"computer": id, "seconds": 5, "screens": [1], "note": "first"}));
+        for part in ["Settings: video q60 100%", "Path: via relay", "Full screen probes", "Input → visible", "Sharpness screen 1", "Saved to"] {
+            assert!(t.contains(part), "{part} in {t}");
+        }
+        let r = report(&t);
+        assert_eq!(r.machine_id, id);
+        assert_eq!(r.screens.len(), 1, "only the asked screen");
+        assert!(r.host_video && r.host_version == farlink::VERSION, "{r:?}");
+        assert!(r.first_picture_ms.is_some() && r.first_picture_kb > 0.0, "{r:?}");
+        assert!(r.video.kb > 0.0, "video went out: {r:?}");
+        assert!(!r.ping_ms.is_empty(), "the demo screen draws pings: {r:?}");
+        assert!(r.refresh.iter().any(|p| p.full_ms.is_some() && p.kb > 0.0), "{r:?}");
+        assert_eq!(r.sharpness.len(), 1, "{r:?}");
+        assert!(r.capture_ms.is_some() && r.rtt_ms.is_some(), "the host's own times: {r:?}");
+        assert_eq!(r.note, "first");
+        assert!(!r.hints.is_empty());
+
+        // Nothing visible, nothing probed: only watching.
+        let t = ok(
+            &mut m,
+            "stream_test",
+            json!({"computer": id, "seconds": 3, "preset": "fast", "latency_probe": false, "full_screen_probe": false, "sharpness": false, "relay_only": true}),
+        );
+        let quiet = report(&t);
+        assert!(quiet.ping_ms.is_empty() && quiet.refresh.is_empty() && quiet.sharpness.is_empty(), "{quiet:?}");
+        let q = quiet.quality.unwrap();
+        assert_eq!((q.codec, q.scale_pct), (farlink::quality::Codec::Jpeg, 75));
+        assert_eq!(quiet.jpeg.kb > 0.0 || quiet.first_picture_kb > 0.0, true);
+        assert_eq!(quiet.screens.len(), 2, "every screen by default");
+
+        let (t, err, _) = call(&mut m, "stream_test", json!({"computer": id, "preset": "turbo"}));
+        assert!(err && t.contains("turbo"), "{t}");
+
+        let log = ok(&mut m, "stream_test_log", json!({"computer": id}));
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].contains("video q60") && lines[0].ends_with("first"), "{log}");
+        assert!(lines[1].contains("jpeg q50 75%"), "{log}");
+        let newest = ok(&mut m, "stream_test_log", json!({"limit": 1, "full": true}));
+        assert_eq!(serde_json::from_str::<farlink::stream_test::Report>(&newest).unwrap(), quiet);
+
+        // The host told the relay how each session's picture went.
+        let mut stream = Vec::new();
+        for _ in 0..100 {
+            let log = ok(&mut m, "audit_log", json!({"computer": id, "search": "\"event\":\"stream\""}));
+            stream = log
+                .lines()
+                .filter(|l| l.starts_with('{'))
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect();
+            if stream.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(stream.len(), 2, "{stream:?}");
+        assert!(stream[0]["settings"].as_str().unwrap().starts_with("video q60"), "{stream:?}");
+        assert!(stream[1]["settings"].as_str().unwrap().starts_with("jpeg q50"), "{stream:?}");
+        for e in &stream {
+            assert!(e["pictures"].as_u64().unwrap() >= 3 && e["kb"].as_u64().unwrap() > 0, "{e}");
+            assert_eq!((&e["client"], &e["direct_pct"]), (&json!("mcp"), &json!(0)), "{e}");
+            assert!(e["capture_ms"].is_u64() && e["rtt_ms"].is_u64(), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    })
+    .await;
+}
+
 /// The program itself: `farlink mcp` signs in from the environment and
 /// answers on stdout, one message per line.
 /// The real `farlink mcp` program on stdin/stdout, with only the sign-in
