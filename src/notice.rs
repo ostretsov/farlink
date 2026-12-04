@@ -10,7 +10,8 @@
 //! announced again.
 //!
 //! Only Windows shows it: a small window of its own in the bottom-right
-//! corner ([`NOTICE_FOR`], a click closes it), not a Windows notification:
+//! corner for [`NOTICE_FOR`] (a click closes it, and so does the end of the
+//! session: [`Shown`] closes it when dropped), not a Windows notification:
 //! those are dropped when the person turned notifications off or "Do not
 //! disturb" is on, and a person who turned them off must still be told.
 //! Other systems only log it for now ([`show`]). [`Notices`] keeps the same
@@ -26,8 +27,8 @@ use std::time::{Duration, Instant};
 /// The same viewer (and the same view-only/control) is not announced again
 /// within this time.
 pub const REPEAT_AFTER: Duration = Duration::from_secs(10 * 60);
-/// How long the notice stays on screen.
-pub const NOTICE_FOR: Duration = Duration::from_secs(30);
+/// How long the notice stays on screen (unless the session ends sooner).
+pub const NOTICE_FOR: Duration = Duration::from_secs(7);
 /// How long after the hello a session must (still) be watching a screen
 /// before it is announced: the desktop app's shell and file windows tell the
 /// helper "no screens" right after the hello.
@@ -152,26 +153,45 @@ impl SessionNotice {
     }
 }
 
-/// Shows the notice (Windows), without waiting for it.
-pub fn show(notice: &Notice) {
-    log::info!("notice: {} — {}", notice.title, notice.text);
+/// A notice on screen (Windows): dropping it takes it away, so the session
+/// that showed it keeps it and the notice goes when the viewer disconnects.
+pub struct Shown {
     #[cfg(windows)]
-    win::show(notice.clone());
+    window: std::sync::Arc<win::Handle>,
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        self.window.close();
+    }
+}
+
+/// Shows the notice (Windows), without waiting for it; it stays for
+/// [`NOTICE_FOR`] or until the returned [`Shown`] is dropped.
+pub fn show(notice: &Notice) -> Shown {
+    log::info!("notice: {} — {}", notice.title, notice.text);
+    Shown {
+        #[cfg(windows)]
+        window: win::show(notice.clone()),
+    }
 }
 
 #[cfg(windows)]
 mod win {
     //! The notice as a small topmost window of its own in the bottom-right
     //! corner of the main screen's work area, on its own thread: never takes
-    //! the focus, closed by a click or after [`super::NOTICE_FOR`]. A newer
-    //! notice replaces one still on screen. Not a Windows notification on
+    //! the focus, closed by a click, after [`super::NOTICE_FOR`] or by its
+    //! [`Handle`] (the session ended). A newer notice replaces one still on
+    //! screen. Not a Windows notification on
     //! purpose (see the module doc). Never run on real Windows yet.
 
     use super::{NOTICE_FOR, Notice};
     use crate::desktop::windows::wide;
     use std::cell::RefCell;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
@@ -199,7 +219,26 @@ mod win {
     /// The notice window on screen, if any (a newer one closes it).
     static SHOWN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 
-    struct Shown {
+    /// One notice's window, to close it from another thread.
+    #[derive(Default)]
+    pub struct Handle {
+        hwnd: AtomicPtr<core::ffi::c_void>,
+        closed: AtomicBool,
+    }
+
+    impl Handle {
+        /// Takes the notice away (also before its window exists: it then
+        /// never shows).
+        pub fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            let hwnd = self.hwnd.load(Ordering::SeqCst);
+            if !hwnd.is_null() {
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            }
+        }
+    }
+
+    struct Showing {
         title: Vec<u16>,
         text: Vec<u16>,
         icon: HICON,
@@ -207,20 +246,23 @@ mod win {
 
     thread_local! {
         /// What this thread's window draws (one window per thread).
-        static SHOWING: RefCell<Option<Shown>> = const { RefCell::new(None) };
+        static SHOWING: RefCell<Option<Showing>> = const { RefCell::new(None) };
     }
 
-    pub fn show(notice: Notice) {
+    pub fn show(notice: Notice) -> Arc<Handle> {
+        let handle = Arc::new(Handle::default());
+        let h = handle.clone();
         let _ = std::thread::Builder::new()
             .name("notice".into())
-            .spawn(move || unsafe { run(notice) });
+            .spawn(move || unsafe { run(notice, &h) });
+        handle
     }
 
     fn rgb(r: u8, g: u8, b: u8) -> u32 {
         r as u32 | (g as u32) << 8 | (b as u32) << 16
     }
 
-    unsafe fn run(notice: Notice) {
+    unsafe fn run(notice: Notice, handle: &Handle) {
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = wide("FarlinkNotice");
@@ -262,7 +304,7 @@ mod win {
             let size = s(ICON) as u32;
             let icon = crate::tray::icon_from_rgba(crate::tray::icon::rgba(size), size);
             SHOWING.with(|v| {
-                *v.borrow_mut() = Some(Shown {
+                *v.borrow_mut() = Some(Showing {
                     title: wide(&notice.title),
                     text: wide(&notice.text),
                     icon,
@@ -272,13 +314,20 @@ mod win {
             if !older.is_null() {
                 PostMessageW(older, WM_CLOSE, 0, 0);
             }
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetTimer(hwnd, 1, NOTICE_FOR.as_millis() as u32, None);
+            handle.hwnd.store(hwnd, Ordering::SeqCst);
+            if handle.closed.load(Ordering::SeqCst) {
+                // The session ended before the window was there.
+                DestroyWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetTimer(hwnd, 1, NOTICE_FOR.as_millis() as u32, None);
+            }
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            handle.hwnd.store(null_mut(), Ordering::SeqCst);
             let _ = SHOWN.compare_exchange(hwnd, null_mut(), Ordering::SeqCst, Ordering::SeqCst);
             DestroyIcon(icon);
         }

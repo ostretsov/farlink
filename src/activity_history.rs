@@ -1011,6 +1011,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// CI (Windows, v0.1.63): `settled` tried 20 times back to back, all
+    /// inside the retry time a failed open had just started, and gave up
+    /// although the database was fine again.
+    #[tokio::test]
+    async fn settled_waits_out_the_retry_time_of_a_failed_open() {
+        let t0 = recent();
+        let dir = temp();
+        let path = dir.join(FILE);
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        let h = History::open_with(path.clone(), Duration::from_millis(1500));
+        assert!(!h.sync().await, "the open fails: off for 1.5 s");
+        std::fs::remove_dir_all(&path).unwrap();
+        let t = Instant::now();
+        assert!(settled(&h).await, "works again once the retry time is over");
+        assert!(
+            t.elapsed() >= Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
+        assert!(h.sync().await);
+        assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn a_database_that_cannot_be_made_never_holds_the_relay_up() {
         let t0 = recent();

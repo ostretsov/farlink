@@ -23,7 +23,7 @@ git rev-parse --show-toplevel   # must print /home/artem/farlink
 * If it prints `/home/artem` (the home-folder dotfiles repo, which ignores everything) or fails, the
   project has **no repository of its own yet**. Never commit Farlink into the home repo. Stop and offer
   to set it up: `git init -b main`, first commit, `git remote add origin git@github.com:<user>/farlink.git`.
-  The user creates the GitHub repo (the `gh` CLI is not installed here).
+  The user creates the GitHub repo.
 * `git remote get-url origin` must point to GitHub.
 * `git branch --show-current` must be `main`.
 * `git fetch origin` and then `git status -sb` must not say `behind`. If it does, stop: the user decides
@@ -99,16 +99,42 @@ git push --atomic origin main "v$new"
 * If the push is rejected, do **not** force-push. Leave the local commit and tag in place, report the
   error, and let the user decide (after a pull, recreate the tag on the new commit with `git tag -f`).
 
-## 6. Report
+## 6. Watch the build; every CI failure gets a test
+
+Follow the tag's run with the `gh` CLI (in a background loop that stops when the run completes or any job
+fails, polling every 30 s; never `sleep` in the foreground):
+
+```sh
+gh api "repos/<owner>/<repo>/actions/runs?per_page=5" -q '.workflow_runs[]|"\(.id) \(.head_branch) \(.status) \(.conclusion)"'
+gh api repos/<owner>/<repo>/actions/runs/<run>/jobs -q '.jobs[]|"\(.id) \(.name) \(.status) \(.conclusion)"'
+gh api repos/<owner>/<repo>/check-runs/<job>/annotations -q '.[]|"\(.path):\(.start_line) \(.title)\n\(.message)"'
+gh api repos/<owner>/<repo>/actions/jobs/<job>/logs | grep -E 'FAILED|panicked' -A12   # full log
+```
+
+Done when the `GitHub Release` job succeeded and `gh api repos/<owner>/<repo>/releases/tags/v$new` lists the assets.
+
+If any job failed (the release is then skipped, so nothing reached servers):
+
+1. Read the failure (annotations first, then the log). Also look at the earlier failed runs (`main` pushes
+   too): a test failing now and then is flaky, and the same one keeps coming back.
+2. **Cover it with a test before fixing it**: write a test that fails the way CI failed, see it fail
+   (with the old code in place), then fix and see it pass. A doc comment on the test names the CI
+   failure (`/// CI (Windows, vX.Y.Z): …`). For a flaky test, force the timing it lost (a long retry
+   time, a slow step, an early read) so it fails every time, not now and then. Only when the mistake
+   was a timing assumption inside a test (the test read something before it was ready), the fixed
+   test itself is the cover: say so in the report.
+3. `make test`, commit the fix + its test, then release the **next patch version** with this skill from
+   step 1 (never move or reuse a pushed tag), and watch that build the same way.
+
+## 7. Report
 
 In a few lines:
 
 * The work commit(s) made in step 1 (hash + one line each), `$cur → $new`, the release commit hash, the tag.
 * CI: `https://github.com/<owner>/<repo>/actions`. The release appears at
   `https://github.com/<owner>/<repo>/releases/tag/v$new` once the build finishes (about 15-20 minutes).
-  Say that Windows was checked only by CI: if no release appears, a CI job failed (most likely Windows).
-  Fix it, then release the next patch version; never move or reuse a pushed tag.
-  Get `<owner>/<repo>` from `git remote get-url origin`.
+  Whether the build succeeded (step 6); each CI failure found, the test that now covers it and the
+  version that carries the fix. Get `<owner>/<repo>` from `git remote get-url origin`.
 * Servers installed with `--github OWNER/REPO` (`update_from_github` in their config) pick the release
   up within an hour of it appearing: they update themselves, then the computers. Other servers need
   `farlink-server publish $new <dir>` by hand.

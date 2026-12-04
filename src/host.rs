@@ -323,10 +323,13 @@ async fn agent_connection(
                         // viewer looks at a screen (see `crate::notice`).
                         let notices = agent.notices.clone();
                         let viewer = by.clone();
+                        // Kept by the session: the notice goes when it ends.
+                        let mut shown = None;
                         let on_viewing: OnViewing = Box::new(move |view_only| {
                             let notice = notices.lock().unwrap().opened(&viewer, view_only, Instant::now());
                             if let Some(notice) = notice {
-                                crate::notice::show(&notice);
+                                // (The one before, if any, closes.)
+                                shown.replace(crate::notice::show(&notice));
                             }
                         });
                         let server = cfg.server_url.clone();
@@ -1054,6 +1057,8 @@ impl ViewerInput {
 /// Called by the screen thread with the session's view-only when the person
 /// at this computer should be told that someone is watching (or now also
 /// using) the screen: [`crate::notice::SessionNotice`] decides when.
+/// Dropped when the session's screen thread ends (the viewer disconnected),
+/// which takes a notice still on screen away.
 pub type OnViewing = Box<dyn FnMut(bool) + Send>;
 
 /// Capture + encode loop on its own thread (screen APIs are not async).
