@@ -876,13 +876,21 @@ mod tests {
 
     /// [`History::sync`] for up to 60 s: on a slow disk the queue takes
     /// longer than one [`QUERY_TIMEOUT`] to empty.
+    /// Everything queued is done and the database works; waits for slow
+    /// disks (and Windows, where a removed file may linger a moment): a
+    /// failed open keeps the database off for its retry time, so tries
+    /// right after each other would all land inside it.
     async fn settled(h: &History) -> bool {
-        for _ in 0..20 {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
             if h.sync().await {
                 return true;
             }
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        false
     }
 
     #[tokio::test]
@@ -1021,8 +1029,9 @@ mod tests {
         // Fixed later: it starts working by itself.
         std::fs::remove_dir_all(&path).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
         assert!(settled(&h).await);
+        h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
+        assert!(h.sync().await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }

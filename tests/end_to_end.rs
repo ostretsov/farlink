@@ -609,7 +609,24 @@ async fn a_second_helper_on_the_same_computer_stops() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         waited += 1;
     }
-    let saved = std::fs::read_to_string(&cfg).unwrap();
+    // Online on the relay a moment before the host has saved who it is now.
+    let enrolled = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text)
+            .is_ok_and(|v| v["machine_id"].is_string() && v["enroll_token"].is_null())
+    };
+    let mut waited = 0;
+    let saved = loop {
+        let text = std::fs::read_to_string(&cfg).unwrap_or_default();
+        if enrolled(&text) {
+            break text;
+        }
+        assert!(
+            waited < 150,
+            "the first host never saved its computer id: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
+    };
 
     // The second copy, even with an install token, stops without touching the settings.
     let mut second = helper(&["--server", &s.url, "--token", &token])
