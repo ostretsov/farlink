@@ -1045,6 +1045,61 @@ impl Relay {
         }
     }
 
+    /// Remove the Farlink host from an online computer (`crate::uninstall`):
+    /// its helper says whether it is going away. No answer = a helper too old.
+    pub async fn uninstall(&self, machine_id: &str) -> std::result::Result<(), String> {
+        let tx = self
+            .agents
+            .lock()
+            .unwrap()
+            .get(machine_id)
+            .map(|a| a.tx.clone());
+        let Some(tx) = tx else {
+            return Err(
+                "This computer is offline: its Farlink host can only be removed while it is online"
+                    .into(),
+            );
+        };
+        let req = self.preview_seq.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        self.power_waits
+            .lock()
+            .unwrap()
+            .insert(req, (machine_id.to_string(), otx));
+        if tx.send(AgentMsg::Uninstall { req }).is_err() {
+            self.power_waits.lock().unwrap().remove(&req);
+            return Err("This computer just went offline".into());
+        }
+        let answer = tokio::time::timeout(POWER_TIMEOUT, orx).await;
+        self.power_waits.lock().unwrap().remove(&req);
+        match answer {
+            Ok(Ok(None)) => {
+                log::info!("{machine_id}: Farlink host uninstalled on the administrator's order");
+                Ok(())
+            }
+            Ok(Ok(Some(e))) => Err(format!("Not uninstalled: {e}")),
+            _ => Err(
+                "The computer did not answer: its Farlink host may be too old for this (update it first)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Forget a computer the store no longer has: its sessions, numbers,
+    /// histories and control connection ("Remove", "Uninstall").
+    fn forget_machine(&self, id: &str, why: &str) {
+        self.kill_sessions(why, |s| s.machine_id == id);
+        self.load.lock().unwrap().remove(id);
+        self.with_disks(|d| d.forget(id));
+        self.forget_ups(id);
+        self.activity_history.forget(id);
+        if let Some(a) = self.agents.lock().unwrap().remove(id) {
+            let _ = a.tx.send(AgentMsg::Rejected {
+                reason: "removed by administrator".into(),
+            });
+        }
+    }
+
     /// A helper answered a restart / shut down order (only its own count).
     fn power_answered(&self, machine_id: &str, req: u32, error: Option<String>) {
         let mut waits = self.power_waits.lock().unwrap();
@@ -1188,6 +1243,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/restart", post(api_restart))
         .route("/api/machines/{id}/shutdown", post(api_shutdown))
         .route("/api/machines/{id}/ups-test", post(api_ups_test))
+        .route("/api/machines/{id}/uninstall", post(api_uninstall))
         .route("/api/machines/{id}/activity", get(api_activity_history))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
@@ -3513,21 +3569,59 @@ async fn api_remove_machine(
     match r.with_store(|s| s.remove_machine(&id)) {
         Ok(_) => {
             r.audit.record(entry);
-            r.kill_sessions("This computer was removed by the administrator", |s| {
-                s.machine_id == id
-            });
-            r.load.lock().unwrap().remove(&id);
-            r.with_disks(|d| d.forget(&id));
-            r.forget_ups(&id);
-            r.activity_history.forget(&id);
-            if let Some(a) = r.agents.lock().unwrap().remove(&id) {
-                let _ = a.tx.send(AgentMsg::Rejected {
-                    reason: "removed by administrator".into(),
-                });
-            }
+            r.forget_machine(&id, "This computer was removed by the administrator");
             Json(json!({"ok": true})).into_response()
         }
         Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UninstallReq {
+    /// The computer's name, typed by the administrator.
+    #[serde(default)]
+    confirm: String,
+}
+
+/// Remove the Farlink host from a computer and the computer from the list
+/// (administrators only, `crate::uninstall`). The computer's name must be
+/// typed (`confirm`), checked here too. Audited (`uninstall`) whether or not
+/// it was done.
+async fn api_uninstall(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UninstallReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let Some(name) = r.read_store(|s| s.machines.get(&id).map(|m| m.name.clone())) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown computer"})),
+        )
+            .into_response();
+    };
+    if !crate::uninstall::confirmed(&req.confirm, &name) {
+        return bad(format!(
+            "Type the computer's name ({name}) to uninstall its Farlink host"
+        ));
+    }
+    let result = r.uninstall(&id).await;
+    let entry = r.api_entry("uninstall", &ext, &headers, &id);
+    match result {
+        Ok(()) => {
+            r.audit.record(entry);
+            let _ = r.with_store(|s| s.remove_machine(&id));
+            r.forget_machine(&id, "The Farlink host was uninstalled from this computer");
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => {
+            r.audit.record(entry.with("error", e.clone()));
+            bad(e)
+        }
     }
 }
 
@@ -3848,6 +3942,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                     Ok(AgentMsg::Preview { req, shots }) => r.preview_arrived(&id, req, shots),
                     Ok(AgentMsg::PowerDone { req, error }) => r.power_answered(&id, req, error),
                     Ok(AgentMsg::UpsTestDone { req, error }) => r.power_answered(&id, req, error),
+                    Ok(AgentMsg::UninstallDone { req, error }) => r.power_answered(&id, req, error),
                     Ok(AgentMsg::UpdateFailed { version, error, log }) => {
                         let r2 = r.clone();
                         let (machine, v, e) = (id.clone(), version.clone(), error.clone());

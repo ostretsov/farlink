@@ -561,6 +561,17 @@ pub enum AgentMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// relay -> host: remove the Farlink host from this computer for good
+    /// (an administrator asked and typed the computer's name; see
+    /// `crate::uninstall`). Older helpers ignore it: no answer.
+    Uninstall { req: u32 },
+    /// host -> relay: the answer to [`AgentMsg::Uninstall`]: `error` = not
+    /// removed (why), none = it is going away now.
+    UninstallDone {
+        req: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// The administrators' message for everyone (`crate::announce`): shown on

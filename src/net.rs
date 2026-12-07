@@ -375,17 +375,41 @@ impl Api {
         Ok(())
     }
 
+    /// Remove the Farlink host from a computer and the computer from the
+    /// list (administrator only; `confirm` = the computer's name, as typed).
+    /// Returns once its helper is going away.
+    pub fn uninstall(&self, machine_id: &str, confirm: &str) -> Result<()> {
+        self.post_json_reading_error(
+            &format!("/api/machines/{}/uninstall", url_encode(machine_id)),
+            Some(serde_json::json!({ "confirm": confirm })),
+        )?;
+        Ok(())
+    }
+
     /// POST without a body; a refusal shows the server's own explanation.
     fn post_reading_error(&self, path: &str) -> Result<serde_json::Value> {
-        let mut r = crate::dns::http()
+        self.post_json_reading_error(path, None)
+    }
+
+    /// POST (with a JSON body if given); a refusal shows the server's own
+    /// explanation.
+    fn post_json_reading_error(
+        &self,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let req = crate::dns::http()
             .post(&self.url(path))
             .config()
             .http_status_as_error(false)
             .build()
             .header("Authorization", &self.auth())
-            .header(CLIENT_HEADER, client_name())
-            .send_empty()
-            .map_err(api_error)?;
+            .header(CLIENT_HEADER, client_name());
+        let mut r = match body {
+            Some(b) => req.send_json(b),
+            None => req.send_empty(),
+        }
+        .map_err(api_error)?;
         let status = r.status().as_u16();
         let v: serde_json::Value = r.body_mut().read_json().unwrap_or_default();
         match status {

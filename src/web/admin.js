@@ -730,6 +730,9 @@ function rowMenu(ev, id) {
     ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],
   ];
+  // Removing the host itself: online Windows computers only for now.
+  const pc = data.machines.find((x) => x.id === id);
+  if (pc && pc.online && /windows/i.test(pc.os || '')) items.push(['Uninstall host…', () => openUninstall(id), 'danger']);
   for (const [label, fn, cls] of items) {
     const item = document.createElement('button');
     item.textContent = label;
@@ -756,6 +759,35 @@ async function removeMachine(id) {
   const m = data.machines.find((x) => x.id === id);
   if (confirm('Remove ' + m.name + '? Its links stop working. The computer must be installed again to come back.')) {
     await api('DELETE', '/api/machines/' + id); refresh();
+  }
+}
+// Uninstall the Farlink host (`crate::uninstall`): the computer's name must
+// be typed (same rule as `uninstall::confirmed`; the relay checks it again).
+let uninstallMachine = null;
+function sameName(typed, name) { return name.trim() !== '' && typed.trim().toLowerCase() === name.trim().toLowerCase(); }
+function openUninstall(id) {
+  const m = data.machines.find((x) => x.id === id);
+  uninstallMachine = m;
+  $('xName').textContent = m.name; $('xName2').textContent = m.name;
+  const user = m.stats && m.stats.user;
+  $('xUser').textContent = user ? 'Signed in there: ' + user : '';
+  $('xConfirm').value = ''; $('xGo').disabled = true; $('xGo').textContent = 'Uninstall';
+  $('uninstallDlg').showModal();
+  $('xConfirm').focus();
+}
+function uninstallTyped() { $('xGo').disabled = !sameName($('xConfirm').value, uninstallMachine.name); }
+async function uninstallHost(e) {
+  e.preventDefault();
+  const m = uninstallMachine, typed = $('xConfirm').value;
+  if (!m || !sameName(typed, m.name)) return;
+  $('xGo').disabled = true; $('xGo').textContent = 'Uninstalling…';
+  try {
+    await api('POST', '/api/machines/' + m.id + '/uninstall', { confirm: typed });
+    $('uninstallDlg').close();
+    toast('The Farlink host is being removed from ' + m.name);
+    refresh();
+  } catch (err) {
+    toast(err.message); $('xGo').textContent = 'Uninstall'; uninstallTyped();
   }
 }
 async function rotate() {

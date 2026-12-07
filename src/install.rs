@@ -271,8 +271,25 @@ fn defender_exclusion(cmdlet: &str, dir: &Path, data: &Path) -> Step {
 }
 
 pub fn host_windows_uninstall_plan(program_files: &Path, program_data: &Path) -> Vec<Step> {
+    let mut steps = vec![Step::try_run("sc.exe", &["stop", WIN_SERVICE])];
+    steps.extend(host_windows_self_uninstall_plan(
+        program_files,
+        program_data,
+    ));
+    steps.push(Step::Note(format!(
+        "Remove the folders {} and {} to finish.",
+        program_files.join("Farlink").display(),
+        program_data.join("Farlink").display()
+    )));
+    steps
+}
+
+/// What the service itself runs when an administrator uninstalls it from
+/// Farlink (`crate::uninstall`): no `sc stop` (it is the service; marked for
+/// deletion, Windows removes it once it stops); the folders are removed
+/// after it exited.
+pub fn host_windows_self_uninstall_plan(program_files: &Path, program_data: &Path) -> Vec<Step> {
     vec![
-        Step::try_run("sc.exe", &["stop", WIN_SERVICE]),
         Step::try_run("sc.exe", &["delete", WIN_SERVICE]),
         Step::try_run(
             "netsh.exe",
@@ -289,11 +306,6 @@ pub fn host_windows_uninstall_plan(program_files: &Path, program_data: &Path) ->
             &program_files.join("Farlink"),
             &program_data.join("Farlink"),
         ),
-        Step::Note(format!(
-            "Remove the folders {} and {} to finish.",
-            program_files.join("Farlink").display(),
-            program_data.join("Farlink").display()
-        )),
     ]
 }
 
@@ -1094,6 +1106,19 @@ mod tests {
         assert!(cmds.iter().any(|c| c == "sc.exe delete FarlinkHost"));
         assert!(cmds.iter().any(|c| c.contains("Remove-MpPreference")));
         assert!(cmds.iter().any(|c| c.contains("delete rule")));
+        assert_eq!(cmds[0], "sc.exe stop FarlinkHost");
+    }
+
+    #[test]
+    fn the_service_removing_itself_does_not_stop_itself() {
+        let cmds = runs(&host_windows_self_uninstall_plan(
+            Path::new("C:/PF"),
+            Path::new("C:/PD"),
+        ));
+        assert_eq!(cmds[0], "sc.exe delete FarlinkHost");
+        assert!(!cmds.iter().any(|c| c.contains(" stop ")), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.contains("delete rule")));
+        assert!(cmds.iter().any(|c| c.contains("Remove-MpPreference")));
     }
 
     fn old_user() -> OldLinuxUser {

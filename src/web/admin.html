@@ -88,6 +88,18 @@
   <div class="row" style="margin-top:20px;justify-content:flex-end"><button type="button" onclick="closeHistory()">Close</button></div>
 </dialog>
 
+<dialog id="uninstallDlg" style="max-width:520px">
+  <form method="dialog" onsubmit="uninstallHost(event)">
+    <h2 style="margin-top:0">Uninstall the Farlink host from <span id="xName"></span>?</h2>
+    <p>Farlink is removed from this computer quietly, without a message to the person there. It disappears from your list
+      and you can't reach it again unless Farlink is installed there anew. Every connection to it ends now.</p>
+    <p class="muted" id="xUser"></p>
+    <label>Type the computer's name to confirm: <b id="xName2"></b></label>
+    <input id="xConfirm" autocomplete="off" oninput="uninstallTyped()">
+    <div class="row" style="margin-top:20px"><button class="danger" id="xGo" disabled>Uninstall</button><button type="button" onclick="uninstallDlg.close()">Cancel</button></div>
+  </form>
+</dialog>
+
 <dialog id="notesDlg">
   <form method="dialog" onsubmit="saveNotes(event)">
     <h2 style="margin-top:0">Notes about <span id="nName"></span></h2>

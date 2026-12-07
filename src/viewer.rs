@@ -1884,6 +1884,18 @@ struct PowerAsk {
     user: Option<String>,
 }
 
+/// "Uninstall host..." clicked: the administrator types the computer's
+/// name before anything happens (`crate::uninstall`).
+struct UninstallAsk {
+    machine_id: String,
+    name: String,
+    /// What was typed so far.
+    typed: String,
+    /// Who is signed in there, if the helper said.
+    user: Option<String>,
+    focus: bool,
+}
+
 struct Renaming {
     machine_id: String,
     text: String,
@@ -1961,6 +1973,9 @@ pub struct ViewerApp {
     power_ask: Option<PowerAsk>,
     /// Restart / shut down sent: (computer name, what) when the helper took it.
     job_power: Option<Job<(String, PowerAction)>>,
+    uninstall_ask: Option<UninstallAsk>,
+    /// Uninstall sent: the computer's name when done.
+    job_uninstall: Option<Job<String>>,
     /// "Run self-test" waiting for the administrator's yes: (machine id, name).
     ups_ask: Option<(String, String)>,
     /// UPS self-test sent to this machine id: done when its helper started it.
@@ -2429,6 +2444,8 @@ impl ViewerApp {
             job_wake: None,
             power_ask: None,
             job_power: None,
+            uninstall_ask: None,
+            job_uninstall: None,
             ups_ask: None,
             job_ups_test: None,
             history: None,
@@ -2514,6 +2531,15 @@ impl ViewerApp {
                         name: "Office PC".into(),
                         action: PowerAction::Restart,
                         user: Some("anna".into()),
+                    });
+                }
+                if std::env::var_os("FARLINK_SHOT_UNINSTALL").is_some() {
+                    app.uninstall_ask = Some(UninstallAsk {
+                        machine_id: "demo-office".into(),
+                        name: "Office PC".into(),
+                        typed: "Office".into(),
+                        user: Some("anna".into()),
+                        focus: false,
                     });
                 }
                 if std::env::var_os("FARLINK_SHOT_TAGS").is_some() {
@@ -3150,6 +3176,15 @@ impl ViewerApp {
                 )),
                 Ok((name, PowerAction::Shutdown)) => self.toast(format!("{name} is shutting down")),
                 Err(e) => self.toast(format!("Not done: {e}")),
+            }
+            self.refresh(ctx);
+        }
+        if let Some(r) = take_job(&mut self.job_uninstall) {
+            match r {
+                Ok(name) => self.toast(format!(
+                    "The Farlink host is being removed from {name}; it is no longer in the list"
+                )),
+                Err(e) => self.toast(format!("Not uninstalled: {e}")),
             }
             self.refresh(ctx);
         }
@@ -3972,6 +4007,68 @@ impl ViewerApp {
         }
     }
 
+    /// Asks before removing the Farlink host from a computer: only once the
+    /// computer's name is typed does "Uninstall" send the order.
+    fn uninstall_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.uninstall_ask.as_mut() else {
+            return;
+        };
+        let ready = crate::uninstall::confirmed(&ask.typed, &ask.name);
+        let (mut confirm, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("farlink-uninstall")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(format!("Uninstall the Farlink host from {}?", ask.name)).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label("Farlink is removed from this computer quietly, without a message to the person there. It disappears from your list and you can't reach it again unless Farlink is installed there anew.");
+            ui.label(RichText::new("Every connection to it ends now.").color(AMBER));
+            if let Some(u) = &ask.user {
+                ui.label(RichText::new(format!("Signed in there: {u}")).color(MUTED));
+            }
+            ui.add_space(8.0);
+            ui.label(format!("Type the computer's name to confirm: {}", ask.name));
+            let edit = ui.add(egui::TextEdit::singleline(&mut ask.typed).desired_width(f32::INFINITY).hint_text(ask.name.as_str()));
+            if ask.focus {
+                edit.request_focus();
+                ask.focus = false;
+            }
+            if ready && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirm = true;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(RichText::new("Uninstall").strong().color(Color32::from_rgb(40, 8, 8))).fill(DANGER);
+                if ui.add_enabled(ready, b).clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if confirm && ready {
+            let Some(ask) = self.uninstall_ask.take() else {
+                return;
+            };
+            if self.demo {
+                self.toast(format!(
+                    "The Farlink host would be removed from {} now (sample computers stay as they are)",
+                    ask.name
+                ));
+                return;
+            }
+            let Some(api) = self.api() else { return };
+            self.job_uninstall = Some(spawn_job(ctx, move || {
+                api.uninstall(&ask.machine_id, &ask.typed)
+                    .map(|()| ask.name)
+            }));
+        } else if cancel {
+            self.uninstall_ask = None;
+        }
+    }
+
     fn ups_test_dialog(&mut self, ctx: &egui::Context) {
         let Some((_, name)) = self.ups_ask.as_ref() else {
             return;
@@ -4490,7 +4587,25 @@ impl ViewerApp {
                         });
                     }
                 }
-                if busy {
+                // Removing the host: Windows only for now (`crate::uninstall`).
+                if m.os.to_lowercase().contains("windows") {
+                    let b = egui::Button::new(RichText::new("Uninstall host...").size(15.0).color(DANGER))
+                        .min_size(Vec2::new(150.0, 34.0));
+                    if ui
+                        .add_enabled(mv.online && self.job_uninstall.is_none(), b)
+                        .on_hover_text("Remove Farlink from this computer for good: you won't reach it again (asks first)")
+                        .clicked()
+                    {
+                        self.uninstall_ask = Some(UninstallAsk {
+                            machine_id: m.id.clone(),
+                            name: m.name.clone(),
+                            typed: String::new(),
+                            user: mv.stats.as_ref().and_then(|s| s.user.clone()),
+                            focus: true,
+                        });
+                    }
+                }
+                if busy || self.job_uninstall.is_some() {
                     ui.spinner();
                 }
             }
@@ -6549,6 +6664,7 @@ impl eframe::App for ViewerApp {
         self.central(ui);
         self.rename_dialog(&ctx);
         self.power_dialog(&ctx);
+        self.uninstall_dialog(&ctx);
         self.ups_test_dialog(&ctx);
         self.notes_window(&ctx);
         self.tags_window(&ctx);

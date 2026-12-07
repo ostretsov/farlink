@@ -386,6 +386,24 @@ async fn agent_connection(
                             let _ = reply.send(AgentMsg::PowerDone { req, error });
                         });
                     }
+                    AgentMsg::Uninstall { req } => {
+                        // Removed for good (`crate::uninstall`): answer, then
+                        // exit for the service to do the removing. Nothing is
+                        // shown to the person at the computer.
+                        let error = if demo { None } else { crate::uninstall::refusal_here() };
+                        let leaving = error.is_none() && !demo;
+                        match &error {
+                            Some(e) => log::warn!("not uninstalled: {e}"),
+                            None if demo => log::info!("demo: would uninstall the Farlink host now"),
+                            None => log::warn!("uninstalling on the administrator's order"),
+                        }
+                        let done = AgentMsg::UninstallDone { req, error };
+                        sink.send(Message::Text(serde_json::to_string(&done)?.into())).await?;
+                        if leaving {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+                            return Ok(Some(crate::uninstall::EXIT_UNINSTALL));
+                        }
+                    }
                     AgentMsg::UpdateAvailable { version, force } => {
                         if !force && (opts.no_update || !crate::version::is_newer(&version, crate::VERSION)) {
                             continue;
@@ -2305,6 +2323,15 @@ pub mod service {
                         // The program file was replaced: stop with an error so
                         // Windows restarts the (new) service.
                         exit_code = EXIT_UPDATED as u32;
+                        break;
+                    }
+                    if code as i32 == crate::uninstall::EXIT_UNINSTALL {
+                        // An administrator removed this host: the service is
+                        // marked for deletion and stops cleanly (code 0, so
+                        // its restart-on-failure doesn't bring it back).
+                        if let Err(e) = crate::uninstall::finish_windows() {
+                            log::error!("uninstall: {e:#}");
+                        }
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(2));

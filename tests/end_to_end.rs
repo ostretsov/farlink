@@ -5830,6 +5830,139 @@ async fn administrators_restart_and_shut_down_computers() {
         .unwrap();
 }
 
+/// Uninstall the host: administrators only, only with the computer's name
+/// typed (checked by the relay, the helper is never asked otherwise), the
+/// helper's answer decides, a done one is gone from the list, and every try
+/// is in the audit log. The demo helper says yes without removing anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn administrators_uninstall_the_host_after_typing_the_computer_name() {
+    let s = start_server().await;
+    let (mut host, id, _) = fake_host(&s).await;
+    quiet(&mut host).await;
+    let name = view(&s.overview().await, &id).machine.name;
+    let path = format!("/api/machines/{id}/uninstall");
+    let right = serde_json::json!({ "confirm": name.to_lowercase() });
+
+    // Nobody but an administrator.
+    assert_eq!(
+        post_json(&s, &path, "not-a-session", right.clone()).await.0,
+        401
+    );
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(
+                serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
+            )
+            .unwrap();
+    })
+    .await;
+    let anna = mine_token(&s).await;
+    assert_eq!(post_json(&s, &path, &anna, right.clone()).await.0, 401);
+    assert_eq!(
+        post_json(&s, "/api/machines/nope/uninstall", &s.admin, right.clone())
+            .await
+            .0,
+        404
+    );
+
+    // Not the computer's name (or nothing): refused, the helper never hears of it.
+    for wrong in [
+        serde_json::json!({ "confirm": "DELETE" }),
+        serde_json::json!({ "confirm": "" }),
+        serde_json::json!({}),
+    ] {
+        let (status, body) = post_json(&s, &path, &s.admin, wrong).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().contains(&name), "{body}");
+    }
+    quiet(&mut host).await;
+
+    // The helper refuses (e.g. not run by its service): the administrator
+    // reads why, the computer stays.
+    let (api, pc, typed) = (s.api(), id.clone(), name.clone());
+    let asked = tokio::spawn(blocking(move || api.uninstall(&pc, &typed)));
+    let AgentMsg::Uninstall { req } = next_json::<AgentMsg>(&mut host).await else {
+        panic!("expected uninstall")
+    };
+    send(
+        &mut host,
+        &AgentMsg::UninstallDone {
+            req,
+            error: Some("not started by its Windows service".into()),
+        },
+    )
+    .await;
+    let e = asked.await.unwrap().unwrap_err().to_string();
+    assert!(e.contains("not started by its Windows service"), "{e}");
+    assert!(view(&s.overview().await, &id).online);
+
+    // Done: the helper is told it is no longer wanted, the computer is gone.
+    let (api, pc, typed) = (s.api(), id.clone(), format!("  {name} "));
+    let asked = tokio::spawn(blocking(move || api.uninstall(&pc, &typed)));
+    let AgentMsg::Uninstall { req } = next_json::<AgentMsg>(&mut host).await else {
+        panic!("expected uninstall")
+    };
+    send(
+        &mut host,
+        &AgentMsg::UninstallDone {
+            req: req + 1,
+            error: None,
+        },
+    )
+    .await; // not its question
+    send(&mut host, &AgentMsg::UninstallDone { req, error: None }).await;
+    asked.await.unwrap().unwrap();
+    assert!(matches!(
+        next_json::<AgentMsg>(&mut host).await,
+        AgentMsg::Rejected { .. }
+    ));
+    let o = s.overview().await;
+    assert!(
+        o.machines.iter().all(|m| m.machine.id != id),
+        "still listed"
+    );
+
+    let (lines, _) = s.relay.audit.search(
+        &farlink::audit::Filter {
+            machine: Some(id.clone()),
+            ..Default::default()
+        },
+        100,
+    );
+    let log = lines.join("\n");
+    assert_eq!(log.matches(r#""event":"uninstall""#).count(), 2, "{log}");
+    assert!(log.contains("not started by its Windows service"), "{log}");
+    let page = include_str!("../src/web/audit.js");
+    assert!(page.contains("case 'uninstall':"));
+
+    // Offline: refused at once.
+    let (mut other, other_id, _) = fake_host_with(&s, &s.relay.enroll_token(), "LAPTOP").await;
+    quiet(&mut other).await;
+    drop(other);
+    overview_until(&s, "offline", |o| !view(o, &other_id).online).await;
+    let (api, pc) = (s.api(), other_id.clone());
+    let e = blocking(move || api.uninstall(&pc, "LAPTOP"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("offline"), "{e}");
+
+    // A real (demo) helper answers yes without removing anything.
+    let real = real_helper(&s).await;
+    let real_name = view(&s.overview().await, &real).machine.name;
+    let (api, pc) = (s.api(), real.clone());
+    blocking(move || api.uninstall(&pc, &real_name))
+        .await
+        .unwrap();
+    let o = s.overview().await;
+    assert!(
+        o.machines.iter().all(|m| m.machine.id != real),
+        "still listed"
+    );
+}
+
 /// The administrators' message for everyone: every helper hears it at once
 /// and on connecting, a person who presses OK is listed (and every helper
 /// hears that), and switching it off closes it everywhere.

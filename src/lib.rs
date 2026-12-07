@@ -51,6 +51,7 @@ pub mod stun;
 pub mod sysstat;
 pub mod tls;
 pub mod tray;
+pub mod uninstall;
 pub mod update;
 pub mod ups;
 pub mod util;

@@ -98,6 +98,7 @@ function describe(e) {
     case 'link_withdrawn': return ['Link withdrawn', '', e.label ? '“' + esc(e.label) + '”' : ''];
     case 'end_session': return ['Ended a connection', 'bad', ''];
     case 'remove_computer': return ['Removed computer', 'bad', ''];
+    case 'uninstall': return ['Uninstalled Farlink host', 'bad', e.error ? 'not done: ' + esc(e.error) : 'host removed, computer removed from the list'];
     case 'locate': return ['Locate', '', e.on ? 'switched on' : 'switched off'];
     case 'announce': return ['Message for everyone', 'view', `“${esc(e.title)}” · OK after ${plural(e.read_secs ?? 0, 'second')}`];
     case 'announce_off': return ['Message taken away', '', `“${esc(e.title)}” · confirmed by ${plural(e.confirmed ?? 0, 'person', 'people')}`];
