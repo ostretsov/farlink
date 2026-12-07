@@ -94,15 +94,8 @@ impl Step {
     }
 }
 
-fn host_json(server: &str, token: &str, install_id: Option<&str>) -> String {
-    serde_json::to_string_pretty(&crate::config::HostConfig {
-        server_url: server.trim_end_matches('/').to_string(),
-        enroll_token: Some(token.to_string()),
-        machine_id: None,
-        secret: None,
-        install_id: install_id.map(str::to_string),
-    })
-    .unwrap()
+fn host_json(cfg: &crate::config::HostConfig) -> String {
+    serde_json::to_string_pretty(cfg).unwrap()
 }
 
 // ------------------------------------------------------------------ Windows
@@ -112,13 +105,21 @@ fn host_json(server: &str, token: &str, install_id: Option<&str>) -> String {
 /// The host runs as a SYSTEM service that starts the screen helper inside the
 /// active console session, so the lock screen, sign-in screen and UAC prompts
 /// can be seen and controlled.
+///
+/// `previous` = the settings already in `<ProgramData>\Farlink\host.json`:
+/// an enrolled one for the same server keeps the computer's identity, so
+/// running the install command again (a repair, a double click) doesn't
+/// make it a second computer.
 pub fn host_windows_plan(
     server: &str,
     token: &str,
     install_id: Option<&str>,
     program_files: &Path,
     program_data: &Path,
+    previous: &[crate::config::HostConfig],
 ) -> Vec<Step> {
+    let cfg = host_config(server, token, install_id, previous);
+    let keeps = cfg.is_enrolled();
     let dir = program_files.join("Farlink");
     let exe = dir.join("farlink-host.exe");
     let exe_s = exe.display().to_string();
@@ -136,7 +137,7 @@ pub fn host_windows_plan(
         Step::Mkdir(data.clone()),
         Step::WriteFile {
             path: data.join("host.json"),
-            contents: host_json(server, token, install_id),
+            contents: host_json(&cfg),
             mode: None,
         },
         // Only SYSTEM and Administrators may read the machine key.
@@ -253,10 +254,12 @@ pub fn host_windows_plan(
         ),
         Step::try_run("sc.exe", &["failureflag", WIN_SERVICE, "1"]),
         Step::run("sc.exe", &["start", WIN_SERVICE]),
-        Step::Note(
+        Step::Note(if keeps {
+            "Installed. This computer keeps its place in Farlink (same computer, same name).".into()
+        } else {
             "Installed. This computer will appear in your Farlink list within a few seconds."
-                .into(),
-        ),
+                .into()
+        }),
     ]
 }
 
@@ -352,9 +355,9 @@ pub struct LinuxHost {
     pub gdm: bool,
 }
 
-/// The settings to write: a fresh enrolment, or the identity this computer
-/// already has with `server`.
-pub fn linux_host_config(
+/// The settings to write (Windows and Linux): a fresh enrolment, or the
+/// identity this computer already has with `server`.
+pub fn host_config(
     server: &str,
     token: &str,
     install_id: Option<&str>,
@@ -389,7 +392,7 @@ pub fn host_linux_plan(
     here: &LinuxHost,
 ) -> Vec<Step> {
     let exe = PathBuf::from(LINUX_HOST_DIR).join("farlink-host");
-    let cfg = linux_host_config(server, token, install_id, &here.previous);
+    let cfg = host_config(server, token, install_id, &here.previous);
     let keeps = cfg.is_enrolled();
     let mut steps = vec![
         Step::Mkdir(LINUX_HOST_DIR.into()),
@@ -401,7 +404,7 @@ pub fn host_linux_plan(
         Step::run("chmod", &["700", LINUX_HOST_DATA]),
         Step::WriteFile {
             path: crate::config::LINUX_HOST_CONFIG.into(),
-            contents: serde_json::to_string_pretty(&cfg).unwrap(),
+            contents: host_json(&cfg),
             mode: Some(0o600),
         },
         // The old seed was readable by everyone.
@@ -1037,6 +1040,7 @@ mod tests {
             None,
             Path::new(r"C:\Program Files"),
             Path::new(r"C:\ProgramData"),
+            &[],
         );
         let cmds = runs(&steps);
         let fw: Vec<_> = cmds
@@ -1225,7 +1229,7 @@ mod tests {
         assert_eq!(cfg.machine_id.as_deref(), Some("m-1"));
         assert_eq!(cfg.secret.as_deref(), Some("s-1"));
         // Another server: a new computer there.
-        let cfg = linux_host_config(
+        let cfg = host_config(
             "https://other.example.com",
             "tok",
             None,
@@ -1238,7 +1242,47 @@ mod tests {
             machine_id: None,
             ..enrolled
         };
-        assert!(!linux_host_config("https://rd.example.com", "tok", None, &[fresh]).is_enrolled());
+        assert!(!host_config("https://rd.example.com", "tok", None, &[fresh]).is_enrolled());
+    }
+
+    #[test]
+    fn windows_reinstall_keeps_the_computer() {
+        let enrolled = crate::config::HostConfig {
+            server_url: "https://rd.example.com".into(),
+            enroll_token: Some("old".into()),
+            machine_id: Some("m-1".into()),
+            secret: Some("s-1".into()),
+            install_id: Some("inst-1".into()),
+        };
+        let plan = |previous: &[crate::config::HostConfig]| {
+            host_windows_plan(
+                "https://rd.example.com/",
+                "tok",
+                Some("inst-2"),
+                Path::new(r"C:\Program Files"),
+                Path::new(r"C:\ProgramData"),
+                previous,
+            )
+        };
+        // Run again on an enrolled computer: same identity, new install id.
+        let steps = plan(&[enrolled.clone()]);
+        let cfg = written_host_config(&steps);
+        assert_eq!(cfg.machine_id.as_deref(), Some("m-1"));
+        assert_eq!(cfg.secret.as_deref(), Some("s-1"));
+        assert_eq!(cfg.install_id.as_deref(), Some("inst-2"));
+        assert!(steps.iter().any(|s| s.describe().contains("keeps its place")));
+        // First install, or enrolled with another relay: a new computer.
+        for previous in [
+            vec![],
+            vec![crate::config::HostConfig {
+                server_url: "https://other.example.com".into(),
+                ..enrolled
+            }],
+        ] {
+            let steps = plan(&previous);
+            assert!(!written_host_config(&steps).is_enrolled());
+            assert!(!steps.iter().any(|s| s.describe().contains("keeps its place")));
+        }
     }
 
     #[test]
@@ -1543,6 +1587,7 @@ mod tests {
                 Some("inst-1234"),
                 Path::new(r"C:\Program Files"),
                 Path::new(r"C:\ProgramData"),
+                &[],
             ),
         ] {
             let json = steps
@@ -1558,7 +1603,7 @@ mod tests {
             assert_eq!(cfg.install_id.as_deref(), Some("inst-1234"));
             assert_eq!(cfg.enroll_token.as_deref(), Some("tok"));
         }
-        let json = host_json("https://x", "t", None);
+        let json = host_json(&host_config("https://x", "t", None, &[]));
         assert!(!json.contains("install_id"), "nothing written without one");
     }
 

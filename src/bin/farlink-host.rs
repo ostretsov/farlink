@@ -200,12 +200,18 @@ fn install_helper(
         let _ = args;
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+        // An earlier install's identity is kept (running the command again
+        // must not make this a second computer).
+        let previous: HostConfig = farlink::config::load_json(
+            &std::path::Path::new(&pd).join("Farlink").join("host.json"),
+        );
         farlink::install::host_windows_plan(
             server,
             token,
             Some(install_id),
             pf.as_ref(),
             pd.as_ref(),
+            &[previous],
         )
     };
     #[cfg(not(windows))]
