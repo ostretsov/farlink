@@ -741,16 +741,18 @@ function rowMenu(ev, id) {
     menu.append(item);
   }
   document.body.append(menu);
-  // From the "⋯" button: open below it, right edges aligned; from right-click: at the pointer.
+  // From the "⋯" button: below it, right edges aligned; from right-click: at the pointer.
+  // Opens upwards when it doesn't fit below; scrolls when it fits neither way.
   const btn = ev.currentTarget && ev.currentTarget.tagName === 'BUTTON' ? ev.currentTarget : null;
-  if (btn) {
-    const r = btn.getBoundingClientRect();
-    menu.style.top = (r.bottom + 4) + 'px';
-    menu.style.left = Math.max(4, r.right - menu.offsetWidth) + 'px';
-  } else {
-    menu.style.left = Math.min(ev.clientX, innerWidth - menu.offsetWidth - 4) + 'px';
-    menu.style.top = Math.min(ev.clientY, innerHeight - menu.offsetHeight - 4) + 'px';
-  }
+  const r = btn ? btn.getBoundingClientRect() : null;
+  const below = r ? r.bottom + 4 : ev.clientY;
+  const above = r ? r.top - 4 : ev.clientY;
+  const roomBelow = innerHeight - below - 4, roomAbove = above - 4;
+  const up = menu.offsetHeight > roomBelow && roomAbove > roomBelow;
+  menu.style.maxHeight = Math.max(80, up ? roomAbove : roomBelow) + 'px';
+  menu.style.top = (up ? Math.max(4, above - menu.offsetHeight) : below) + 'px';
+  menu.style.left = (r ? Math.max(4, r.right - menu.offsetWidth)
+    : Math.min(ev.clientX, innerWidth - menu.offsetWidth - 4)) + 'px';
 }
 document.addEventListener('click', (e) => { if (!e.target.closest('.ctxmenu')) closeMenu(); });
 window.addEventListener('scroll', closeMenu, true);
