@@ -5746,21 +5746,21 @@ fn restart_command(
 }
 
 /// Start-up size of the main window on a `monitor`-sized screen (points),
-/// with `frame` = title bar and borders: the whole height, and at least 40 %
-/// of the width (never less than the built-in 1180 points, never wider than
+/// with `frame` = title bar and borders: the whole height, and at least 44 %
+/// of the width (never less than the built-in 1298 points, never wider than
 /// the screen).
 fn main_window_size(monitor: Vec2, frame: Vec2) -> Vec2 {
-    let w = (monitor.x * 0.4).max(MAIN_WIDTH).min(monitor.x - frame.x);
+    let w = (monitor.x * 0.44).max(MAIN_WIDTH).min(monitor.x - frame.x);
     Vec2::new(w, monitor.y - frame.y).max(MAIN_MIN)
 }
 
 /// Built-in size of the main window before the monitor is known.
-const MAIN_WIDTH: f32 = 1180.0;
+const MAIN_WIDTH: f32 = 1298.0;
 const MAIN_MIN: Vec2 = Vec2::new(820.0, 520.0);
 
 impl ViewerApp {
     /// Once, as soon as the monitor and the window frame are known: make the
-    /// main window as tall as the screen and at least 40 % of its width,
+    /// main window as tall as the screen and at least 44 % of its width,
     /// at the top, keeping its middle where the window manager put it.
     fn size_main_window(&mut self, ctx: &egui::Context) {
         if self.sized || self.opts.screenshot.is_some() {
@@ -8567,21 +8567,21 @@ fn relay_details(o: &Overview) -> (String, bool) {
 mod tests {
 
     #[test]
-    fn main_window_fills_the_height_and_at_least_40_percent_of_the_width() {
+    fn main_window_fills_the_height_and_at_least_44_percent_of_the_width() {
         let frame = Vec2::new(2.0, 37.0);
-        // Full HD: 40 % would be narrower than the built-in width, which stays.
+        // Full HD: 44 % would be narrower than the built-in width, which stays.
         assert_eq!(
             main_window_size(Vec2::new(1920.0, 1080.0), frame),
-            Vec2::new(1180.0, 1043.0)
+            Vec2::new(1298.0, 1043.0)
         );
-        // Wide or 4K screens: 40 % of the width.
+        // Wide or 4K screens: 44 % of the width.
         assert_eq!(
             main_window_size(Vec2::new(3840.0, 2160.0), frame),
-            Vec2::new(1536.0, 2123.0)
+            Vec2::new(1689.6, 2123.0)
         );
         assert_eq!(
             main_window_size(Vec2::new(5120.0, 1440.0), frame),
-            Vec2::new(2048.0, 1403.0)
+            Vec2::new(2252.8, 1403.0)
         );
         // Small screen: never wider than the screen, never below the minimum.
         assert_eq!(
