@@ -4747,14 +4747,32 @@ impl ViewerApp {
             // Rows as tall as the buttons, so wrapped rows are evenly spaced.
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.spacing_mut().interact_size.y = 34.0;
-            // An open connection to this computer: one "Disconnect" instead of
+            // An open connection to this computer: "Disconnect" + "Files" instead of
             // the two connect buttons (mode is switched in the bottom bar).
             if let Some(idx) = self.sessions.iter().position(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none()) {
                 let b = egui::Button::new(RichText::new("Disconnect").size(15.0).strong().color(Color32::from_rgb(40, 8, 8)))
                     .fill(DANGER)
                     .min_size(Vec2::new(130.0, 34.0));
-                if ui.add(b).clicked() {
+                let disconnect = ui.add(b);
+                let view_only = self.sessions[idx].handle.shared.lock().unwrap().view_only;
+                let files = ui
+                    .add(egui::Button::new(RichText::new("Files").size(15.0)).min_size(Vec2::new(100.0, 34.0)))
+                    .on_hover_text(if view_only {
+                        "Copy files to and from this computer (takes control: this connection only watches)"
+                    } else {
+                        "Copy files to and from this computer"
+                    });
+                if disconnect.clicked() {
                     self.sessions.remove(idx);
+                    ctx.request_repaint();
+                } else if files.clicked() {
+                    let s = &mut self.sessions[idx];
+                    if view_only {
+                        // Files need control. The relay switches before it
+                        // passes on the file requests sent after this.
+                        s.handle.set_view_only(false);
+                    }
+                    s.open_files();
                     ctx.request_repaint();
                 }
             } else {
