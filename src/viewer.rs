@@ -951,6 +951,24 @@ fn paint_cross(p: &egui::Painter, r: Rect, color: Color32) {
     p.line_segment([r.right_top(), r.left_bottom()], s);
 }
 
+/// The power symbol (open circle with a bar through its gap) inside `r`.
+fn paint_power(p: &egui::Painter, r: Rect, color: Color32) {
+    let c = r.center();
+    let rad = r.width() * 0.4;
+    let stroke = Stroke::new(1.8, color);
+    // Circle open at the top: from about 1 o'clock round to 11 o'clock, clockwise.
+    let gap = 0.28 * std::f32::consts::PI;
+    let (a0, a1) = (-0.5 * std::f32::consts::PI + gap, 1.5 * std::f32::consts::PI - gap);
+    let pts: Vec<Pos2> = (0..=32)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / 32.0;
+            c + rad * Vec2::new(a.cos(), a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, stroke));
+    p.line_segment([c - Vec2::new(0.0, rad * 1.15), c - Vec2::new(0.0, rad * 0.15)], stroke);
+}
+
 /// A circular arrow (the refresh icon) inside `r`.
 fn paint_refresh(p: &egui::Painter, r: Rect, color: Color32) {
     let c = r.center();
@@ -4572,20 +4590,36 @@ impl ViewerApp {
                 self.grant.result = None;
             }
             if is_admin {
+                // One power button; Restart / Shut down in its menu (each asks first).
                 let busy = self.job_power.is_some();
-                for (action, text, hint) in [
-                    (PowerAction::Restart, "Restart...", "Restart this computer (asks first)"),
-                    (PowerAction::Shutdown, "Shut down...", "Switch this computer off (asks first)"),
-                ] {
-                    let b = egui::Button::new(RichText::new(text).size(15.0)).min_size(Vec2::new(120.0, 34.0));
-                    if ui.add_enabled(mv.online && !busy, b).on_hover_text(hint).clicked() {
-                        self.power_ask = Some(PowerAsk {
-                            machine_id: m.id.clone(),
-                            name: m.name.clone(),
-                            action,
-                            user: mv.stats.as_ref().and_then(|s| s.user.clone()),
-                        });
+                let button = ui
+                    .add_enabled(mv.online && !busy, egui::Button::new("").min_size(Vec2::new(44.0, 34.0)))
+                    .on_hover_text("Restart or shut down this computer");
+                let color = if button.enabled() {
+                    ui.visuals().widgets.style(&button).fg_stroke.color
+                } else {
+                    ui.visuals().widgets.noninteractive.fg_stroke.color
+                };
+                paint_power(ui.painter(), Rect::from_center_size(button.rect.center(), Vec2::splat(18.0)), color);
+                let mut chosen = None;
+                egui::Popup::menu(&button).show(|ui| {
+                    for (action, text, hint) in [
+                        (PowerAction::Restart, "Restart...", "Restart this computer (asks first)"),
+                        (PowerAction::Shutdown, "Shut down...", "Switch this computer off (asks first)"),
+                    ] {
+                        if ui.button(RichText::new(text).size(15.0)).on_hover_text(hint).clicked() {
+                            chosen = Some(action);
+                            ui.close();
+                        }
                     }
+                });
+                if let Some(action) = chosen {
+                    self.power_ask = Some(PowerAsk {
+                        machine_id: m.id.clone(),
+                        name: m.name.clone(),
+                        action,
+                        user: mv.stats.as_ref().and_then(|s| s.user.clone()),
+                    });
                 }
                 if busy {
                     ui.spinner();
