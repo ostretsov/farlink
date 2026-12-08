@@ -1663,6 +1663,60 @@ async fn view_only_can_be_switched_during_a_session_unless_the_link_forbids_it()
     );
 }
 
+async fn session_rtt(s: &TestServer) -> serde_json::Value {
+    s.overview().await.sessions[0]["rtt_ms"].clone()
+}
+
+#[tokio::test]
+async fn the_sessions_list_shows_each_connections_round_trip() {
+    let s = start_server().await;
+    let (mut agent, id, secret) = fake_host(&s).await;
+    let url = s.ws(&format!("/ws/view/{id}?token={}", s.admin));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (mut host, _) = accept_session(&s, &mut agent, &id, &secret).await;
+    let mut viewer = viewer_task.await.unwrap();
+    let _hello: SessionMsg = next_json(&mut viewer).await;
+    assert_eq!(
+        session_rtt(&s).await,
+        serde_json::Value::Null,
+        "nothing measured yet"
+    );
+
+    // Relay path: the relay reads the host's timing on its way to the viewer.
+    let timing = SessionMsg::Timing {
+        capture_ms: 2.0,
+        encode_ms: 4.0,
+        rtt_ms: Some(48.0),
+        pace_fps: None,
+    };
+    send(&mut host, &timing).await;
+    assert_eq!(next_json::<SessionMsg>(&mut viewer).await, timing);
+    assert_eq!(session_rtt(&s).await, 48.0);
+
+    // Direct path: the host tells the relay alone; the viewer never sees it.
+    send(&mut host, &SessionMsg::PathSwitch { direct: true }).await;
+    assert_eq!(
+        next_json::<SessionMsg>(&mut viewer).await,
+        SessionMsg::PathSwitch { direct: true }
+    );
+    assert_eq!(
+        session_rtt(&s).await,
+        serde_json::Value::Null,
+        "the old path's number is dropped"
+    );
+    send(&mut host, &SessionMsg::Latency { rtt_ms: 12.0 }).await;
+    let notice = SessionMsg::Notice {
+        text: "next".into(),
+    };
+    send(&mut host, &notice).await;
+    assert_eq!(
+        next_json::<SessionMsg>(&mut viewer).await,
+        notice,
+        "latency not forwarded"
+    );
+    assert_eq!(session_rtt(&s).await, 12.0);
+}
+
 /// Built-in HTTPS with certificate files: the web page and a WebSocket upgrade
 /// work over TLS.
 #[tokio::test]
@@ -2839,6 +2893,17 @@ async fn real_viewer_goes_direct_to_real_helper() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(direct_seen, "sessions list shows the direct path");
+    // And the round trip measured there, which only the host can tell it.
+    let mut rtt_seen = false;
+    for _ in 0..100 {
+        let o = s.overview().await;
+        if o.sessions[0]["direct"] == true && o.sessions[0]["rtt_ms"].is_number() {
+            rtt_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rtt_seen, "sessions list shows the direct path's round trip");
     assert_eq!(
         s.overview().await.sessions[0]["mcp"],
         false,
@@ -3461,7 +3526,14 @@ async fn the_relay_tells_the_helper_who_connects() {
     ));
     assert_eq!(
         next_by(&mut agent).await,
-        (ConnectedBy::Admin { assistant: false }, true)
+        (
+            ConnectedBy::Admin {
+                assistant: false,
+                name: String::new()
+            },
+            true
+        ),
+        "the built-in admin has no name to show"
     );
     let _mcp = tokio::spawn(connect_async(
         s.ws(&format!("/ws/view/{id}?token={}&client=mcp", s.admin)),
@@ -3469,7 +3541,13 @@ async fn the_relay_tells_the_helper_who_connects() {
     let (mcp_by, mcp_view_only) = next_by(&mut agent).await;
     assert_eq!(
         (&mcp_by, mcp_view_only),
-        (&ConnectedBy::Admin { assistant: true }, false)
+        (
+            &ConnectedBy::Admin {
+                assistant: true,
+                name: String::new()
+            },
+            false
+        )
     );
     // The helper shows no notice for the assistant (checks and background
     // commands shouldn't distract the person), but does for the administrator.
@@ -3481,8 +3559,50 @@ async fn the_relay_tells_the_helper_who_connects() {
     );
     assert!(
         notices
-            .opened(&ConnectedBy::Admin { assistant: false }, false, now)
+            .opened(
+                &ConnectedBy::Admin {
+                    assistant: false,
+                    name: String::new()
+                },
+                false,
+                now
+            )
             .is_some()
+    );
+
+    // An administrator account is named by its Name (users page), never by
+    // its sign-in name; the same for its AI assistant.
+    let (code, made) = post_json(
+        &s,
+        "/api/users",
+        &s.admin,
+        serde_json::json!({"name": "Bob Jones", "login": "bobj", "password": "bobj-pass-1", "role": "admin"}),
+    )
+    .await;
+    assert_eq!(code, 200, "{made}");
+    let bob = sign_in(&s, "bobj", "bobj-pass-1").await;
+    let _bob = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={bob}"))));
+    let (bob_by, _) = next_by(&mut agent).await;
+    assert_eq!(
+        bob_by,
+        ConnectedBy::Admin {
+            assistant: false,
+            name: "Bob Jones".into()
+        }
+    );
+    assert_eq!(
+        farlink::notice::Notice::connected(&bob_by, false).title,
+        "Your administrator Bob Jones connected"
+    );
+    let _bob_mcp = tokio::spawn(connect_async(
+        s.ws(&format!("/ws/view/{id}?token={bob}&client=mcp")),
+    ));
+    assert_eq!(
+        next_by(&mut agent).await.0,
+        ConnectedBy::Admin {
+            assistant: true,
+            name: "Bob Jones".into()
+        }
     );
 
     for label in ["IT support", ""] {

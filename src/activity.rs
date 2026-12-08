@@ -732,8 +732,14 @@ mod tests {
         assert!(counts_as_use(&ConnectedBy::Link {
             label: String::new()
         }));
-        assert!(!counts_as_use(&ConnectedBy::Admin { assistant: false }));
-        assert!(!counts_as_use(&ConnectedBy::Admin { assistant: true }));
+        for assistant in [false, true] {
+            for name in ["", "Bob Jones"] {
+                assert!(!counts_as_use(&ConnectedBy::Admin {
+                    assistant,
+                    name: name.into()
+                }));
+            }
+        }
         assert!(!counts_as_use(&ConnectedBy::Unknown));
     }
 

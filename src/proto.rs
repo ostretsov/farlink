@@ -265,6 +265,12 @@ pub enum SessionMsg {
     /// relay's audit log ([`crate::audit`]). Never forwarded to the viewer;
     /// the relay drops it from viewers and the helper ignores it.
     Audit { action: crate::audit::Action },
+
+    /// host -> relay, on the relay socket while the session runs on the
+    /// direct path (the relay can't read `Timing` there): the latest
+    /// picture -> ack round trip, for the web admin's "Connected now".
+    /// Never forwarded; on the relay path the relay reads `Timing` itself.
+    Latency { rtt_ms: f32 },
 }
 
 /// One entry of a folder listing.
@@ -392,9 +398,14 @@ pub enum ConnectedBy {
     #[default]
     Unknown,
     /// The administrator; `assistant`: through `farlink mcp` (an AI assistant).
+    /// `name`: the administrator account's name (the Name column of the
+    /// users page, never the sign-in name); empty for the built-in "admin"
+    /// and from older relays.
     Admin {
         #[serde(default)]
         assistant: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
     },
     /// A person signed in with their own account (their own computer).
     Person { name: String },

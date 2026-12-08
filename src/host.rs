@@ -804,8 +804,23 @@ pub async fn run_session(
                         tap.answer(&m);
                         let was_direct = direct.remote().is_some();
                         stream_tally.sent(&m, direct.remote());
+                        // The relay can't read `Timing` on the direct path: tell it the round trip.
+                        let latency = match &m {
+                            Message::Text(t) if was_direct && t.as_str().starts_with(r#"{"t":"timing""#) => {
+                                match serde_json::from_str(t.as_str()) {
+                                    Ok(SessionMsg::Timing { rtt_ms: Some(rtt_ms), .. }) => Some(SessionMsg::Latency { rtt_ms }),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
                         for m in direct.send(m).await {
                             sink.send(m).await?;
+                        }
+                        if let Some(l) = latency
+                            && direct.remote().is_some()
+                        {
+                            sink.send(crate::direct::json(&l)).await?;
                         }
                         if was_direct && direct.remote().is_none() {
                             fell_back(&cmd_tx);
@@ -1008,6 +1023,7 @@ fn relay_only(m: &SessionMsg) -> bool {
             | SessionMsg::PathSwitch { .. }
             | SessionMsg::Hello { .. }
             | SessionMsg::Audit { .. }
+            | SessionMsg::Latency { .. }
     )
 }
 

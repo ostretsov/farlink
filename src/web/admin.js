@@ -245,8 +245,9 @@ function render() {
     <td>${s.view_only ? '<span class="tag view">view</span>' : '<span class="tag ctrl">control</span>'}${s.mcp
       ? ' <span class="tag ai" title="An AI assistant connected through farlink mcp">MCP</span>' : ''}</td>
     <td class="muted" title="${s.direct ? 'Straight between the computers (peer-to-peer); this server only watches over the session' : 'All traffic goes through this server'}">${s.direct ? 'direct' : 'relay'}</td>
+    <td class="muted" title="Round trip between the computer and the viewer: a picture sent until the viewer's answer arrives">${s.rtt_ms == null ? '—' : Math.round(s.rtt_ms) + ' ms'}</td>
     <td style="text-align:right"><button class="small danger" onclick="endSession('${s.id}')">End</button></td></tr>`).join('')
-    || '<tr><td colspan="5" class="muted">Nobody is connected.</td></tr>';
+    || '<tr><td colspan="6" class="muted">Nobody is connected.</td></tr>';
 }
 
 // CPU, memory and disks of an online computer (helpers that report them).

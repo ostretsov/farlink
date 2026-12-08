@@ -132,6 +132,10 @@ pub struct SessionView {
     /// Opened by an AI assistant through `farlink mcp`.
     #[serde(default)]
     pub mcp: bool,
+    /// Latest round trip between the computer and the viewer (a picture
+    /// sent → its ack back), from the host; `None` before the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f32>,
     #[serde(skip)]
     pub grant: Option<String>,
     /// Account (user id) that opened it, administrator or user; `None` = the
@@ -884,6 +888,7 @@ impl Relay {
             started: now_secs(),
             direct: false,
             mcp,
+            rtt_ms: None,
             grant,
             user,
         };
@@ -4090,7 +4095,15 @@ async fn ws_view(
     };
     ws.max_message_size(1 << 20).on_upgrade(move |socket| {
         let by = if admin {
-            ConnectedBy::Admin { assistant: mcp }
+            ConnectedBy::Admin {
+                assistant: mcp,
+                // An account's name; the built-in "admin" has none.
+                name: if user.is_some() {
+                    name.clone()
+                } else {
+                    String::new()
+                },
+            }
         } else {
             ConnectedBy::Person { name: name.clone() }
         };
@@ -4182,6 +4195,7 @@ pub fn viewer_message_allowed(text: &str, view_only: bool, shell: bool) -> bool 
                         | SessionMsg::Timing { .. }
                         | SessionMsg::DirectInfo { .. }
                         | SessionMsg::Audit { .. }
+                        | SessionMsg::Latency { .. }
                 )
         }
         Err(_) => false,
@@ -4190,6 +4204,19 @@ pub fn viewer_message_allowed(text: &str, view_only: bool, shell: bool) -> bool 
 
 /// May this text message from the host reach the viewer? Copied text never
 /// goes to view-only viewers (the host holds it back too).
+/// The round trip a host message reports (`timing` or `latency`), if any.
+fn session_rtt(text: &str) -> Option<f32> {
+    if !(text.starts_with(r#"{"t":"timing""#) || text.starts_with(r#"{"t":"latency""#)) {
+        return None;
+    }
+    match serde_json::from_str(text).ok()? {
+        SessionMsg::Timing { rtt_ms, .. } => rtt_ms,
+        SessionMsg::Latency { rtt_ms } => Some(rtt_ms),
+        _ => None,
+    }
+    .filter(|r| r.is_finite() && *r >= 0.0)
+}
+
 pub fn host_message_allowed(text: &str, view_only: bool) -> bool {
     !(view_only && text.trim_start().starts_with(r#"{"t":"clipboard""#))
 }
@@ -4303,6 +4330,18 @@ async fn viewer_loop(
                             }
                             continue;
                         }
+                        // The round trip, for the sessions list: `latency` (direct path) is
+                        // for the relay only, `timing` (relay path) goes on to the viewer.
+                        if let Message::Text(t) = &msg
+                            && let Some(rtt) = session_rtt(t.as_str())
+                        {
+                            if let Some(e) = down_r.sessions.lock().unwrap().get_mut(&down_session) {
+                                e.view.rtt_ms = Some(rtt);
+                            }
+                            if t.as_str().starts_with(r#"{"t":"latency""#) {
+                                continue;
+                            }
+                        }
                         if let Message::Text(t) = &msg
                             && !host_message_allowed(t.as_str(), down_view_only.load(std::sync::atomic::Ordering::Relaxed))
                         {
@@ -4316,6 +4355,9 @@ async fn viewer_loop(
                             let changed = down_r.sessions.lock().unwrap().get_mut(&down_session).is_some_and(|e| {
                                 let changed = e.view.direct != direct;
                                 e.view.direct = direct;
+                                if changed {
+                                    e.view.rtt_ms = None; // measured on the other path
+                                }
                                 changed
                             });
                             if changed {
@@ -4611,9 +4653,14 @@ mod tests {
     /// whatever its line endings.
     fn tag_filter_js(js: &str) -> String {
         let js = js.replace("\r\n", "\n");
-        let start = js.find("function matchesTags").expect("matchesTags in admin.js");
+        let start = js
+            .find("function matchesTags")
+            .expect("matchesTags in admin.js");
         let end = start + js[start..].find("\n}\n").unwrap() + 3;
-        let end = end + js[end..].find("function pickTag").expect("pickTag after it");
+        let end = end
+            + js[end..]
+                .find("function pickTag")
+                .expect("pickTag after it");
         let end = end + js[end..].find("\n}\n").unwrap() + 3;
         js[start..end].to_string()
     }
@@ -4624,7 +4671,10 @@ mod tests {
     fn the_web_tag_filter_is_found_with_windows_line_endings() {
         let js = include_str!("web/admin.js");
         let unix = tag_filter_js(&js.replace("\r\n", "\n"));
-        assert_eq!(tag_filter_js(&js.replace("\r\n", "\n").replace('\n', "\r\n")), unix);
+        assert_eq!(
+            tag_filter_js(&js.replace("\r\n", "\n").replace('\n', "\r\n")),
+            unix
+        );
         assert!(unix.starts_with("function matchesTags") && unix.contains("function pickTag"));
     }
 
@@ -4654,7 +4704,8 @@ console.log('ok');
 "#,
             tag_filter_js(js)
         );
-        let file = std::env::temp_dir().join(format!("farlink-tagfilter-{}.js", std::process::id()));
+        let file =
+            std::env::temp_dir().join(format!("farlink-tagfilter-{}.js", std::process::id()));
         std::fs::write(&file, script).unwrap();
         let out = std::process::Command::new("node").arg(&file).output();
         let _ = std::fs::remove_file(&file);
@@ -4669,7 +4720,9 @@ console.log('ok');
         }
         // The chips call them: click = with, right-click = without.
         assert!(js.contains("onclick=\"toggleTagFilter('${t.id}', 'with')\""));
-        assert!(js.contains("oncontextmenu=\"toggleTagFilter('${t.id}', 'without'); return false\""));
+        assert!(
+            js.contains("oncontextmenu=\"toggleTagFilter('${t.id}', 'without'); return false\"")
+        );
     }
 
     #[test]
@@ -4684,6 +4737,28 @@ console.log('ok');
         assert!(host_message_allowed(&clip, false));
         let notice = serde_json::to_string(&SessionMsg::Notice { text: "hi".into() }).unwrap();
         assert!(host_message_allowed(&notice, true));
+    }
+
+    #[test]
+    fn the_round_trip_is_read_from_timing_and_latency() {
+        let timing = |rtt_ms| {
+            serde_json::to_string(&SessionMsg::Timing {
+                capture_ms: 3.0,
+                encode_ms: 5.0,
+                rtt_ms,
+                pace_fps: None,
+            })
+            .unwrap()
+        };
+        assert_eq!(session_rtt(&timing(Some(42.5))), Some(42.5));
+        assert_eq!(session_rtt(&timing(None)), None, "no ack yet");
+        let latency = serde_json::to_string(&SessionMsg::Latency { rtt_ms: 17.0 }).unwrap();
+        assert_eq!(session_rtt(&latency), Some(17.0));
+        assert_eq!(session_rtt(r#"{"t":"latency","rtt_ms":-1}"#), None);
+        assert_eq!(session_rtt(r#"{"t":"notice","text":"rtt_ms"}"#), None);
+        assert_eq!(session_rtt(r#"{"t":"timing", broken"#), None);
+        // Only the host reports it: a viewer can't put numbers in the list.
+        assert!(!viewer_message_allowed(&latency, false, true));
     }
 
     #[test]

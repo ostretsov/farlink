@@ -49,9 +49,30 @@ impl Notice {
     pub fn connected(by: &ConnectedBy, view_only: bool) -> Notice {
         let title = match by {
             ConnectedBy::Unknown => "Someone connected".to_string(),
-            ConnectedBy::Admin { assistant: false } => "Your administrator connected".to_string(),
-            ConnectedBy::Admin { assistant: true } => {
+            ConnectedBy::Admin {
+                assistant: false,
+                name,
+            } if name.trim().is_empty() => "Your administrator connected".to_string(),
+            ConnectedBy::Admin {
+                assistant: false,
+                name,
+            } => {
+                format!("Your administrator {} connected", name.trim())
+            }
+            ConnectedBy::Admin {
+                assistant: true,
+                name,
+            } if name.trim().is_empty() => {
                 "Your administrator's AI assistant connected".to_string()
+            }
+            ConnectedBy::Admin {
+                assistant: true,
+                name,
+            } => {
+                format!(
+                    "The AI assistant of your administrator {} connected",
+                    name.trim()
+                )
             }
             ConnectedBy::Person { name } if name.trim().is_empty() => {
                 "Someone connected".to_string()
@@ -104,7 +125,13 @@ impl Notices {
     /// A session opened at `now`: the notice to show, or `None` when the same
     /// viewer was announced a moment ago or it is the AI assistant.
     pub fn opened(&mut self, by: &ConnectedBy, view_only: bool, now: Instant) -> Option<Notice> {
-        if matches!(by, ConnectedBy::Admin { assistant: true }) {
+        if matches!(
+            by,
+            ConnectedBy::Admin {
+                assistant: true,
+                ..
+            }
+        ) {
             log::info!("no notice: the administrator's AI assistant connected");
             return None;
         }
@@ -459,7 +486,17 @@ mod tests {
     use super::*;
 
     fn admin() -> ConnectedBy {
-        ConnectedBy::Admin { assistant: false }
+        ConnectedBy::Admin {
+            assistant: false,
+            name: String::new(),
+        }
+    }
+
+    fn assistant() -> ConnectedBy {
+        ConnectedBy::Admin {
+            assistant: true,
+            name: String::new(),
+        }
     }
 
     #[test]
@@ -467,7 +504,7 @@ mod tests {
         let title = |by: ConnectedBy| Notice::connected(&by, false).title;
         assert_eq!(title(admin()), "Your administrator connected");
         assert_eq!(
-            title(ConnectedBy::Admin { assistant: true }),
+            title(assistant()),
             "Your administrator's AI assistant connected"
         );
         assert_eq!(
@@ -491,6 +528,39 @@ mod tests {
             "IT support connected (temporary link)"
         );
         assert_eq!(title(ConnectedBy::Unknown), "Someone connected");
+        // An administrator account is named (its name, not its sign-in).
+        let named = |assistant: bool, name: &str| ConnectedBy::Admin {
+            assistant,
+            name: name.into(),
+        };
+        assert_eq!(
+            title(named(false, " Bob Jones ")),
+            "Your administrator Bob Jones connected"
+        );
+        assert_eq!(title(named(false, "  ")), "Your administrator connected");
+        assert_eq!(
+            title(named(true, "Bob Jones")),
+            "The AI assistant of your administrator Bob Jones connected"
+        );
+    }
+
+    #[test]
+    fn the_administrators_name_crosses_the_wire_and_older_messages_still_read() {
+        let by = ConnectedBy::Admin {
+            assistant: false,
+            name: "Bob Jones".into(),
+        };
+        let json = serde_json::to_string(&by).unwrap();
+        assert_eq!(serde_json::from_str::<ConnectedBy>(&json).unwrap(), by);
+        // The built-in admin sends no name; a relay before names sent none.
+        assert_eq!(
+            serde_json::to_string(&admin()).unwrap(),
+            r#"{"kind":"admin","assistant":false}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectedBy>(r#"{"kind":"admin","assistant":false}"#).unwrap(),
+            admin()
+        );
     }
 
     #[test]
@@ -510,7 +580,7 @@ mod tests {
         for by in [
             ConnectedBy::Unknown,
             admin(),
-            ConnectedBy::Admin { assistant: true },
+            assistant(),
             ConnectedBy::Person { name: long.clone() },
             ConnectedBy::Link {
                 label: long.clone(),
@@ -582,14 +652,32 @@ mod tests {
             n.opened(&ConnectedBy::Link { label: "y".into() }, false, t)
                 .is_none()
         );
+        let named = |name: &str| ConnectedBy::Admin {
+            assistant: false,
+            name: name.into(),
+        };
+        assert!(
+            n.opened(&named("Bob"), false, t).is_some(),
+            "another administrator"
+        );
+        assert!(n.opened(&named("Carol"), false, t).is_some(), "and another");
+        assert!(n.opened(&named("Bob"), false, t).is_none());
     }
 
     #[test]
     fn the_ai_assistant_is_never_announced() {
         let mut n = Notices::default();
         let t = Instant::now();
-        let assistant = ConnectedBy::Admin { assistant: true };
+        let assistant = assistant();
         assert!(n.opened(&assistant, false, t).is_none());
+        let named = ConnectedBy::Admin {
+            assistant: true,
+            name: "Bob".into(),
+        };
+        assert!(
+            n.opened(&named, false, t).is_none(),
+            "nor a named administrator's"
+        );
         assert!(n.opened(&assistant, true, t).is_none());
         assert!(n.opened(&assistant, false, t + REPEAT_AFTER * 2).is_none());
         assert!(
