@@ -4587,25 +4587,7 @@ impl ViewerApp {
                         });
                     }
                 }
-                // Removing the host: Windows only for now (`crate::uninstall`).
-                if m.os.to_lowercase().contains("windows") {
-                    let b = egui::Button::new(RichText::new("Uninstall host...").size(15.0).color(DANGER))
-                        .min_size(Vec2::new(150.0, 34.0));
-                    if ui
-                        .add_enabled(mv.online && self.job_uninstall.is_none(), b)
-                        .on_hover_text("Remove Farlink from this computer for good: you won't reach it again (asks first)")
-                        .clicked()
-                    {
-                        self.uninstall_ask = Some(UninstallAsk {
-                            machine_id: m.id.clone(),
-                            name: m.name.clone(),
-                            typed: String::new(),
-                            user: mv.stats.as_ref().and_then(|s| s.user.clone()),
-                            focus: true,
-                        });
-                    }
-                }
-                if busy || self.job_uninstall.is_some() {
+                if busy {
                     ui.spinner();
                 }
             }
@@ -4688,9 +4670,44 @@ impl ViewerApp {
         if self.overview.as_ref().is_none_or(|o| o.role == "admin") {
             ui.add_space(14.0);
             self.history_card(ctx, ui, &m.id);
-            if self.demo && std::env::var_os("FARLINK_SHOT_HISTORY").is_some() {
-                ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of this card
-            }
+        }
+
+        // Removing the host is always the last block: kept away from the
+        // buttons used every day. Windows only for now (`crate::uninstall`).
+        if self.overview.as_ref().is_none_or(|o| o.role == "admin")
+            && m.os.to_lowercase().contains("windows")
+        {
+            ui.add_space(14.0);
+            card(ui, f32::INFINITY, |ui| {
+                ui.horizontal(|ui| {
+                    let b = egui::Button::new(RichText::new("Uninstall host...").size(15.0).color(DANGER))
+                        .min_size(Vec2::new(150.0, 34.0));
+                    if ui
+                        .add_enabled(mv.online && self.job_uninstall.is_none(), b)
+                        .on_hover_text("Remove Farlink from this computer for good: you won't reach it again (asks first)")
+                        .clicked()
+                    {
+                        self.uninstall_ask = Some(UninstallAsk {
+                            machine_id: m.id.clone(),
+                            name: m.name.clone(),
+                            typed: String::new(),
+                            user: mv.stats.as_ref().and_then(|s| s.user.clone()),
+                            focus: true,
+                        });
+                    }
+                    if self.job_uninstall.is_some() {
+                        ui.spinner();
+                    } else {
+                        ui.label(
+                            RichText::new("Removes Farlink from this computer for good")
+                                .color(MUTED),
+                        );
+                    }
+                });
+            });
+        }
+        if self.demo && std::env::var_os("FARLINK_SHOT_HISTORY").is_some() {
+            ui.scroll_to_cursor(Some(egui::Align::BOTTOM)); // screenshot of the history card
         }
     }
 
