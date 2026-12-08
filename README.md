@@ -191,7 +191,7 @@ user and can't become root), so run the install command once more, as a user who
   computer. Video needs the desktop app and a Farlink host of this version or newer (the browser viewer
   always uses pictures).
 * **Sound**: you hear what the remote computer plays (Opus, about 12 KB/s, nothing while it is
-  silent). **Mute** (in a screen window's bar, the open connection's row, or right-click a computer
+  silent). **Mute** (the speaker button in a screen window's bar, the open connection's row, or right-click a computer
   in the list) stops it; muting is remembered per computer, and a muted computer records nothing.
   View-only sessions hear the sound too. Sound is the computer's *output* only, never a microphone.
   Ubuntu needs PulseAudio or PipeWire (standard on the desktop). In the browser viewer press

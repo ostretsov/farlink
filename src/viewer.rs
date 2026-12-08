@@ -255,7 +255,7 @@ struct OpenSession {
     last_watch: Option<Vec<u8>>,
     /// Open file browser window, if any.
     files: Option<FilesView>,
-    /// "Mute" / "Unmute" clicked in a screen window (saved per computer).
+    /// The speaker (mute) button clicked in a screen window (saved per computer).
     mute_toggled: bool,
     /// Screen windows that had the keyboard last frame (the local clipboard
     /// is shared when one gets it).
@@ -278,7 +278,7 @@ struct OpenSession {
     shell: Option<ShellView>,
     /// Screens being recorded to a video (administrators: `can_record`).
     recordings: HashMap<u8, ScreenRecording>,
-    /// "Record" / "Stop recording" clicked in this screen's window.
+    /// "Rec" / "Stop rec" clicked in this screen's window.
     record_toggle: Option<u8>,
     /// An administrator's connection to a computer (not a temporary link):
     /// its screen windows offer "Record".
@@ -1289,7 +1289,7 @@ impl OpenSession {
         }
     }
 
-    /// "Record" / "Stop recording" for screen `mon`: what to tell the user.
+    /// "Rec" / "Stop rec" for screen `mon`: what to tell the user.
     fn toggle_recording(&mut self, mon: &MonitorInfo) -> String {
         if let Some(r) = self.recordings.remove(&mon.index) {
             return recording_saved(r.rec.stop());
@@ -6339,10 +6339,10 @@ fn monitor_bar(
                 let resp = match s.recordings.get(&mon.index) {
                     Some(r) => {
                         ctx.request_repaint_after(Duration::from_millis(500));
-                        ui.button(RichText::new(format!("Stop recording {}", record_time(r.rec.elapsed()))).color(DANGER))
+                        record_button(ui, &format!("Stop rec {}", record_time(r.rec.elapsed())), true)
                             .on_hover_text(format!("Recording this screen to {}. Click to stop and save it", r.rec.path().display()))
                     }
-                    None => ui.button("Record").on_hover_text("Record this screen to a video (MP4) in the temporary folder"),
+                    None => record_button(ui, "Rec", false).on_hover_text("Record this screen to a video (MP4) in the temporary folder"),
                 };
                 if resp.clicked() {
                     s.record_toggle = Some(mon.index);
@@ -6357,9 +6357,6 @@ fn monitor_bar(
                 s.controls_hidden = !s.controls_hidden;
                 s.controls_changed = true;
             }
-            if !view_only && ui.button("Files").clicked() {
-                s.open_files();
-            }
             let (helper_audio, sound, sound_error) = {
                 let sh = s.handle.shared.lock().unwrap();
                 (sh.helper_audio, sh.sound, sh.sound_error())
@@ -6368,7 +6365,8 @@ fn monitor_bar(
                 s.mute_toggled = true;
             }
             let (fs, maximized) = ctx.input(|i| (i.viewport().fullscreen.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
-            if ui.button(if fs { "Exit full screen" } else { "Full screen" }).clicked() {
+            let hint = if fs { "Leave full screen" } else { "Show this screen on the whole monitor" };
+            if ui.add(egui::Button::new("Full screen").selected(fs)).on_hover_text(hint).clicked() {
                 for cmd in fullscreen_commands(fs, maximized, mon.index, &mut s.max_before_fullscreen) {
                     ctx.send_viewport_cmd(cmd);
                 }
@@ -6407,7 +6405,8 @@ fn monitor_bar(
     });
 }
 
-/// "Mute" / "Unmute" for a computer's sound; true when clicked.
+/// Speaker button for a computer's sound; true when clicked. Muted = the
+/// button is highlighted and the speaker crossed out by a red circle.
 fn sound_button(ui: &mut egui::Ui, name: &str, sound: bool, error: Option<&str>) -> bool {
     let hint = match (sound, error) {
         (true, Some(e)) => format!("The sound from {name} can't be played here: {e}"),
@@ -6416,12 +6415,68 @@ fn sound_button(ui: &mut egui::Ui, name: &str, sound: bool, error: Option<&str>)
         }
         (false, _) => format!("{name} is muted. Play its sound here"),
     };
-    let text = if sound {
-        RichText::new("Mute")
+    let resp = ui
+        .add(egui::Button::new("     ").selected(!sound))
+        .on_hover_text(hint);
+    let color = if sound && error.is_some() {
+        AMBER
     } else {
-        RichText::new("Unmute").color(AMBER)
+        ui.style()
+            .interact_selectable(&resp, !sound)
+            .fg_stroke
+            .color
     };
-    ui.button(text).on_hover_text(hint).clicked()
+    let r = Rect::from_center_size(resp.rect.center(), Vec2::splat(18.0));
+    paint_speaker(ui.painter(), r, color);
+    if !sound {
+        paint_crossed_circle(ui.painter(), r, DANGER);
+    }
+    resp.clicked()
+}
+
+/// A loudspeaker with two sound waves inside `r`.
+fn paint_speaker(p: &egui::Painter, r: Rect, color: Color32) {
+    let (w, h) = (r.width(), r.height());
+    let at = |x: f32, y: f32| r.min + Vec2::new(x * w, y * h);
+    let body = vec![
+        at(0.12, 0.38),
+        at(0.28, 0.38),
+        at(0.50, 0.18),
+        at(0.50, 0.82),
+        at(0.28, 0.62),
+        at(0.12, 0.62),
+    ];
+    p.add(egui::Shape::convex_polygon(body, color, Stroke::NONE));
+    let stroke = Stroke::new(1.5, color);
+    let c = at(0.50, 0.50);
+    for rad in [0.18 * w, 0.32 * w] {
+        let pts: Vec<Pos2> = (0..=12)
+            .map(|i| {
+                let a = -0.3 * std::f32::consts::PI + 0.6 * std::f32::consts::PI * i as f32 / 12.0;
+                c + rad * Vec2::new(a.cos(), a.sin())
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+/// A red "no" sign (circle with a slash) over `r`.
+fn paint_crossed_circle(p: &egui::Painter, r: Rect, color: Color32) {
+    let c = r.center();
+    let rad = r.width() * 0.5;
+    let stroke = Stroke::new(1.8, color);
+    p.circle_stroke(c, rad, stroke);
+    let d = rad * std::f32::consts::FRAC_1_SQRT_2;
+    p.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], stroke);
+}
+
+/// "● Rec" / "● Stop rec m:ss": a button with a red dot before `text`
+/// (drawn: the font may lack the glyph), highlighted while recording.
+fn record_button(ui: &mut egui::Ui, text: &str, recording: bool) -> egui::Response {
+    let resp = ui.add(egui::Button::new(format!("    {text}")).selected(recording));
+    let c = Pos2::new(resp.rect.left() + 13.0, resp.rect.center().y);
+    ui.painter().circle_filled(c, 4.5, DANGER);
+    resp
 }
 
 /// A button with a small down arrow (drawn: the font has no arrow glyph).
@@ -11830,13 +11885,13 @@ mod tests {
         // People and temporary links: no button.
         s.can_record = false;
         frame(&mut s, vec![]);
-        assert!(!frame(&mut s, vec![]).iter().any(|t| t.0 == "Record"));
+        assert!(!frame(&mut s, vec![]).iter().any(|t| t.0.trim() == "Rec"));
 
         s.can_record = true;
         frame(&mut s, vec![]);
         let at = frame(&mut s, vec![])
             .into_iter()
-            .find(|t| t.0 == "Record")
+            .find(|t| t.0.trim() == "Rec")
             .expect("administrators get Record")
             .1
             + Vec2::new(5.0, 5.0);
@@ -11859,7 +11914,7 @@ mod tests {
         assert_eq!(path.extension().unwrap(), "mp4");
         let texts = frame(&mut s, vec![]);
         assert!(
-            texts.iter().any(|t| t.0.starts_with("Stop recording 0:0")),
+            texts.iter().any(|t| t.0.trim().starts_with("Stop rec 0:0")),
             "the button says it is recording: {texts:?}"
         );
 
