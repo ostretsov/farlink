@@ -958,7 +958,10 @@ fn paint_power(p: &egui::Painter, r: Rect, color: Color32) {
     let stroke = Stroke::new(1.8, color);
     // Circle open at the top: from about 1 o'clock round to 11 o'clock, clockwise.
     let gap = 0.28 * std::f32::consts::PI;
-    let (a0, a1) = (-0.5 * std::f32::consts::PI + gap, 1.5 * std::f32::consts::PI - gap);
+    let (a0, a1) = (
+        -0.5 * std::f32::consts::PI + gap,
+        1.5 * std::f32::consts::PI - gap,
+    );
     let pts: Vec<Pos2> = (0..=32)
         .map(|i| {
             let a = a0 + (a1 - a0) * i as f32 / 32.0;
@@ -966,7 +969,13 @@ fn paint_power(p: &egui::Painter, r: Rect, color: Color32) {
         })
         .collect();
     p.add(egui::Shape::line(pts, stroke));
-    p.line_segment([c - Vec2::new(0.0, rad * 1.15), c - Vec2::new(0.0, rad * 0.15)], stroke);
+    p.line_segment(
+        [
+            c - Vec2::new(0.0, rad * 1.15),
+            c - Vec2::new(0.0, rad * 0.15),
+        ],
+        stroke,
+    );
 }
 
 /// A circular arrow (the refresh icon) inside `r`.
@@ -1813,7 +1822,9 @@ enum TagPick {
 
 /// Whether a computer has every tag picked "with" and none picked "without".
 fn matches_tags(m: &MachineView, filter: &HashMap<String, TagPick>) -> bool {
-    filter.iter().all(|(t, pick)| m.machine.tags.contains(t) == (*pick == TagPick::With))
+    filter
+        .iter()
+        .all(|(t, pick)| m.machine.tags.contains(t) == (*pick == TagPick::With))
 }
 
 /// The "Warnings" and "UPS" chips before the tags above the list: left click
@@ -1826,7 +1837,8 @@ struct StateFilter {
 
 impl StateFilter {
     fn matches(&self, m: &MachineView) -> bool {
-        let fits = |pick: Option<TagPick>, has: bool| pick.is_none_or(|p| has == (p == TagPick::With));
+        let fits =
+            |pick: Option<TagPick>, has: bool| pick.is_none_or(|p| has == (p == TagPick::With));
         fits(self.warnings, has_warning(m)) && fits(self.ups, has_ups(m))
     }
 
@@ -1841,7 +1853,9 @@ fn has_warning(m: &MachineView) -> bool {
     use crate::disk_health::Level;
     !m.up_to_date
         || m.update_error.is_some()
-        || m.disk_health.as_ref().is_some_and(|r| r.level >= Level::Watch)
+        || m.disk_health
+            .as_ref()
+            .is_some_and(|r| r.level >= Level::Watch)
         || m.ups.as_ref().is_some_and(|r| r.level >= Level::Watch)
 }
 
@@ -1859,8 +1873,12 @@ fn pick_state(cur: &mut Option<TagPick>, pick: TagPick) {
 fn state_hint(pick: Option<TagPick>, with: &str, without: &str) -> String {
     match pick {
         None => format!("click: only computers {with} · right-click: only computers {without}"),
-        Some(TagPick::With) => format!("showing only computers {with} · click: stop · right-click: only those {without} instead"),
-        Some(TagPick::Without) => format!("showing only computers {without} · right-click: stop · click: only those {with} instead"),
+        Some(TagPick::With) => format!(
+            "showing only computers {with} · click: stop · right-click: only those {without} instead"
+        ),
+        Some(TagPick::Without) => format!(
+            "showing only computers {without} · right-click: stop · click: only those {with} instead"
+        ),
     }
 }
 
@@ -1878,8 +1896,12 @@ fn pick_tag(filter: &mut HashMap<String, TagPick>, id: &str, pick: TagPick) {
 fn tag_hint(pick: Option<TagPick>) -> &'static str {
     match pick {
         None => "click: only computers with this tag · right-click: hide computers with it",
-        Some(TagPick::With) => "showing only computers with this tag · click: stop · right-click: hide them instead",
-        Some(TagPick::Without) => "hiding computers with this tag · right-click: stop · click: show only them instead",
+        Some(TagPick::With) => {
+            "showing only computers with this tag · click: stop · right-click: hide them instead"
+        }
+        Some(TagPick::Without) => {
+            "hiding computers with this tag · right-click: stop · click: show only them instead"
+        }
     }
 }
 
@@ -1932,13 +1954,23 @@ fn tag_button(ui: &mut egui::Ui, t: &Tag, pick: Option<TagPick>) -> egui::Respon
     let mut job = egui::text::LayoutJob::default();
     let style = ui.style().clone();
     if pick.is_some() {
-        RichText::new("     ").size(12.0).append_to(&mut job, &style, egui::FontSelection::Default, Align::Center);
+        RichText::new("     ").size(12.0).append_to(
+            &mut job,
+            &style,
+            egui::FontSelection::Default,
+            Align::Center,
+        );
     }
     let mut name = RichText::new(&t.name).size(12.0).color(colour);
     if pick == Some(TagPick::Without) {
         name = name.strikethrough();
     }
-    name.append_to(&mut job, &style, egui::FontSelection::Default, Align::Center);
+    name.append_to(
+        &mut job,
+        &style,
+        egui::FontSelection::Default,
+        Align::Center,
+    );
     let text = job;
     let r = ui.add(
         egui::Button::new(text)
@@ -2687,8 +2719,10 @@ impl ViewerApp {
                     app.tags_edit = Some(TagsEdit::new(Some("demo-anna".into())));
                 }
                 if std::env::var_os("FARLINK_SHOT_TAG_FILTER").is_some() {
-                    app.tag_filter.insert("demo-tag-office".into(), TagPick::With);
-                    app.tag_filter.insert("demo-tag-servers".into(), TagPick::Without);
+                    app.tag_filter
+                        .insert("demo-tag-office".into(), TagPick::With);
+                    app.tag_filter
+                        .insert("demo-tag-servers".into(), TagPick::Without);
                 }
             }
         }
@@ -11044,8 +11078,10 @@ mod tests {
     fn the_tag_filter_shows_computers_with_every_picked_tag() {
         let o = sample_overview();
         let shown = |filter: &[&str]| -> Vec<String> {
-            let f: HashMap<String, TagPick> =
-                filter.iter().map(|t| (t.to_string(), TagPick::With)).collect();
+            let f: HashMap<String, TagPick> = filter
+                .iter()
+                .map(|t| (t.to_string(), TagPick::With))
+                .collect();
             o.machines
                 .iter()
                 .filter(|m| matches_tags(m, &f))
@@ -11088,16 +11124,25 @@ mod tests {
         );
         assert!(without_wol.contains(&"demo-srv".to_string()));
         assert!(
-            without_wol.iter().any(|id| o.machines.iter().any(|m| &m.machine.id == id && m.machine.tags.is_empty())),
+            without_wol.iter().any(|id| o
+                .machines
+                .iter()
+                .any(|m| &m.machine.id == id && m.machine.tags.is_empty())),
             "computers with no tags at all stay"
         );
         // With and without together: office computers that are not servers.
         assert_eq!(
-            shown(&[("demo-tag-office", TagPick::With), ("demo-tag-servers", TagPick::Without)]),
+            shown(&[
+                ("demo-tag-office", TagPick::With),
+                ("demo-tag-servers", TagPick::Without)
+            ]),
             ["demo-office", "demo-front"]
         );
         assert_eq!(
-            shown(&[("demo-tag-office", TagPick::With), ("demo-tag-wol", TagPick::Without)]),
+            shown(&[
+                ("demo-tag-office", TagPick::With),
+                ("demo-tag-wol", TagPick::Without)
+            ]),
             Vec::<String>::new()
         );
     }
@@ -11106,20 +11151,38 @@ mod tests {
     fn the_warnings_and_ups_chips_filter_both_ways() {
         let mut o = sample_overview();
         let shown = |o: &Overview, f: StateFilter| -> Vec<String> {
-            o.machines.iter().filter(|m| f.matches(m)).map(|m| m.machine.id.clone()).collect()
+            o.machines
+                .iter()
+                .filter(|m| f.matches(m))
+                .map(|m| m.machine.id.clone())
+                .collect()
         };
         let all: Vec<String> = o.machines.iter().map(|m| m.machine.id.clone()).collect();
-        assert_eq!(shown(&o, StateFilter::default()), all, "nothing picked: all");
+        assert_eq!(
+            shown(&o, StateFilter::default()),
+            all,
+            "nothing picked: all"
+        );
 
-        let with = |w, u| StateFilter { warnings: w, ups: u };
+        let with = |w, u| StateFilter {
+            warnings: w,
+            ups: u,
+        };
         let ups = shown(&o, with(None, Some(TagPick::With)));
         assert_eq!(ups, ["demo-office", "demo-srv", "demo-anna"]);
         let no_ups = shown(&o, with(None, Some(TagPick::Without)));
-        assert_eq!(ups.len() + no_ups.len(), all.len(), "right-click shows exactly the others");
+        assert_eq!(
+            ups.len() + no_ups.len(),
+            all.len(),
+            "right-click shows exactly the others"
+        );
         assert!(no_ups.iter().all(|id| !ups.contains(id)));
 
         let warned = shown(&o, with(Some(TagPick::With), None));
-        assert!(warned.contains(&"demo-srv".to_string()), "out of date, worn disk and UPS: {warned:?}");
+        assert!(
+            warned.contains(&"demo-srv".to_string()),
+            "out of date, worn disk and UPS: {warned:?}"
+        );
         assert!(!warned.contains(&"demo-ubuntu".to_string()), "{warned:?}");
         let calm = shown(&o, with(Some(TagPick::Without), None));
         assert_eq!(warned.len() + calm.len(), all.len());
@@ -11133,7 +11196,12 @@ mod tests {
         // Each mark alone makes a warning.
         let id = "demo-ubuntu";
         let base = o.machines.iter().position(|m| m.machine.id == id).unwrap();
-        let srv = o.machines.iter().find(|m| m.machine.id == "demo-srv").unwrap().clone();
+        let srv = o
+            .machines
+            .iter()
+            .find(|m| m.machine.id == "demo-srv")
+            .unwrap()
+            .clone();
         assert!(!has_warning(&o.machines[base]) && !has_ups(&o.machines[base]));
         o.machines[base].up_to_date = false;
         assert!(has_warning(&o.machines[base]), "an out-of-date host");
@@ -11145,14 +11213,20 @@ mod tests {
         assert!(has_warning(&o.machines[base]), "a disk to watch");
         o.machines[base].disk_health = None;
         o.machines[base].ups = srv.ups.clone();
-        assert!(has_warning(&o.machines[base]) && has_ups(&o.machines[base]), "a worn UPS");
+        assert!(
+            has_warning(&o.machines[base]) && has_ups(&o.machines[base]),
+            "a worn UPS"
+        );
         let mut fine = srv.ups.clone().unwrap();
         fine.level = crate::disk_health::Level::Ok;
         for u in &mut fine.units {
             u.level = crate::disk_health::Level::Ok;
         }
         o.machines[base].ups = Some(fine.clone());
-        assert!(!has_warning(&o.machines[base]) && has_ups(&o.machines[base]), "a healthy UPS");
+        assert!(
+            !has_warning(&o.machines[base]) && has_ups(&o.machines[base]),
+            "a healthy UPS"
+        );
         fine.units.clear();
         o.machines[base].ups = Some(fine);
         assert!(!has_ups(&o.machines[base]), "a report naming no UPS");
@@ -11168,7 +11242,13 @@ mod tests {
         pick_state(&mut p, TagPick::Without);
         assert_eq!(p, None, "the same click again takes it off");
         assert!(StateFilter::default().is_empty());
-        assert!(!StateFilter { warnings: None, ups: Some(TagPick::Without) }.is_empty());
+        assert!(
+            !StateFilter {
+                warnings: None,
+                ups: Some(TagPick::Without)
+            }
+            .is_empty()
+        );
     }
 
     #[test]
@@ -11190,7 +11270,10 @@ mod tests {
         let click = |app: &mut ViewerApp, chip: &str, button: egui::PointerButton| {
             let mut at = None;
             for _ in 0..3 {
-                at = frame(app, Vec::new()).into_iter().find(|(t, _)| t.trim() == chip).map(|(_, p)| p);
+                at = frame(app, Vec::new())
+                    .into_iter()
+                    .find(|(t, _)| t.trim() == chip)
+                    .map(|(_, p)| p);
             }
             let at = at.unwrap_or_else(|| panic!("the {chip} chip is drawn")) + Vec2::new(4.0, 6.0);
             let ev = |pressed| egui::Event::PointerButton {
@@ -11206,12 +11289,23 @@ mod tests {
         let listed = |app: &mut ViewerApp| {
             let mut texts = String::new();
             for _ in 0..3 {
-                texts = frame(app, Vec::new()).into_iter().map(|(t, _)| t + "\n").collect();
+                texts = frame(app, Vec::new())
+                    .into_iter()
+                    .map(|(t, _)| t + "\n")
+                    .collect();
             }
             texts
         };
         let o = sample_overview();
-        let name = |id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().machine.name.clone();
+        let name = |id: &str| {
+            o.machines
+                .iter()
+                .find(|m| m.machine.id == id)
+                .unwrap()
+                .machine
+                .name
+                .clone()
+        };
         let (srv, ubuntu) = (name("demo-srv"), name("demo-ubuntu"));
         let all = listed(&mut app);
         assert!(all.contains(&srv) && all.contains(&ubuntu), "{all}");
@@ -11227,7 +11321,13 @@ mod tests {
         assert!(texts.contains(&srv) && !texts.contains(&ubuntu), "{texts}");
 
         click(&mut app, "Warnings", egui::PointerButton::Primary);
-        assert_eq!(app.state_filter, StateFilter { warnings: Some(TagPick::With), ups: Some(TagPick::With) });
+        assert_eq!(
+            app.state_filter,
+            StateFilter {
+                warnings: Some(TagPick::With),
+                ups: Some(TagPick::With)
+            }
+        );
         let texts = listed(&mut app);
         assert!(texts.contains(&srv), "a UPS and warnings: {texts}");
 
@@ -11244,9 +11344,17 @@ mod tests {
         pick_tag(&mut f, "t", TagPick::With);
         assert_eq!(f.get("t"), Some(&TagPick::With));
         pick_tag(&mut f, "t", TagPick::Without);
-        assert_eq!(f.get("t"), Some(&TagPick::Without), "right-click switches it to without");
+        assert_eq!(
+            f.get("t"),
+            Some(&TagPick::Without),
+            "right-click switches it to without"
+        );
         pick_tag(&mut f, "t", TagPick::With);
-        assert_eq!(f.get("t"), Some(&TagPick::With), "click switches it back to with");
+        assert_eq!(
+            f.get("t"),
+            Some(&TagPick::With),
+            "click switches it back to with"
+        );
         pick_tag(&mut f, "t", TagPick::With);
         assert!(f.is_empty(), "the same click again takes it off");
         pick_tag(&mut f, "t", TagPick::Without);
@@ -11292,7 +11400,10 @@ mod tests {
         let listed = |app: &mut ViewerApp| {
             let mut texts = String::new();
             for _ in 0..3 {
-                texts = frame(app, Vec::new()).into_iter().map(|(t, _)| t + "\n").collect();
+                texts = frame(app, Vec::new())
+                    .into_iter()
+                    .map(|(t, _)| t + "\n")
+                    .collect();
             }
             texts
         };
@@ -11307,8 +11418,14 @@ mod tests {
         assert!(listed(&mut app).contains(&srv_name), "{}", listed(&mut app));
 
         click(&mut app, egui::PointerButton::Secondary);
-        assert_eq!(app.tag_filter.get("demo-tag-servers"), Some(&TagPick::Without));
-        assert!(!listed(&mut app).contains(&srv_name), "the server is hidden");
+        assert_eq!(
+            app.tag_filter.get("demo-tag-servers"),
+            Some(&TagPick::Without)
+        );
+        assert!(
+            !listed(&mut app).contains(&srv_name),
+            "the server is hidden"
+        );
 
         click(&mut app, egui::PointerButton::Primary);
         assert_eq!(app.tag_filter.get("demo-tag-servers"), Some(&TagPick::With));

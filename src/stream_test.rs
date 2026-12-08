@@ -326,9 +326,10 @@ pub fn run(
     let s = h.shared.lock().unwrap();
     let log = s.log.clone().unwrap_or_default();
     let (route, route_why) = match &s.route {
-        crate::net::Route::Relay { .. } if opts.relay_only => {
-            ("via relay".to_string(), Some("relay_only asked".to_string()))
-        }
+        crate::net::Route::Relay { .. } if opts.relay_only => (
+            "via relay".to_string(),
+            Some("relay_only asked".to_string()),
+        ),
         crate::net::Route::Relay { why, .. } => ("via relay".to_string(), why.clone()),
         r => (r.short().to_string(), None),
     };
@@ -400,7 +401,9 @@ pub fn summarize(log: &StreamLog, watched: &[u8], from: Instant, to: Instant) ->
             let hi = (lo + Duration::from_secs(1)).min(to);
             let span = hi.saturating_duration_since(lo).as_secs_f32().max(0.05);
             let these = inside.iter().filter(|p| p.at >= lo && p.at < hi);
-            let (c, b) = these.fold((0usize, 0usize), |(c, b), p| (c + p.last as usize, b + p.bytes));
+            let (c, b) = these.fold((0usize, 0usize), |(c, b), p| {
+                (c + p.last as usize, b + p.bytes)
+            });
             let rtt: Vec<f32> = log
                 .timings
                 .iter()
@@ -443,7 +446,12 @@ pub fn summarize(log: &StreamLog, watched: &[u8], from: Instant, to: Instant) ->
         capture_ms: Spread::of(&timings.iter().map(|t| t.capture_ms).collect::<Vec<_>>()),
         encode_ms: Spread::of(&timings.iter().map(|t| t.encode_ms).collect::<Vec<_>>()),
         rtt_ms: Spread::of(&timings.iter().filter_map(|t| t.rtt_ms).collect::<Vec<_>>()),
-        pace_fps: Spread::of(&timings.iter().filter_map(|t| t.pace_fps).collect::<Vec<_>>()),
+        pace_fps: Spread::of(
+            &timings
+                .iter()
+                .filter_map(|t| t.pace_fps)
+                .collect::<Vec<_>>(),
+        ),
         decode_ms: Spread::of(&inside.iter().map(|p| ms(p.decode)).collect::<Vec<_>>()),
         longest_stall_ms: stall,
         seconds,
@@ -488,7 +496,9 @@ pub fn hints(r: &Report) -> Vec<String> {
                 "Round trip {rtt:.0} ms is long: prefer small pictures (video or JPEG, lower scale) over sharp lossless ones."
             ));
         } else if rtt <= 30.0 {
-            out.push(format!("Round trip {rtt:.0} ms is short: the link itself adds little delay."));
+            out.push(format!(
+                "Round trip {rtt:.0} ms is short: the link itself adds little delay."
+            ));
         }
     }
     if let (Some(rtt), Some(p)) = (rtt, r.rtt_ms)
@@ -613,12 +623,10 @@ fn refresh_probe(h: &SessionHandle, watched: &[u8]) -> RefreshSample {
         let new = &s.log.as_ref()?.pictures[from..];
         let done = sizes.iter().all(|&(m, px)| {
             let mut area = 0u64;
-            new.iter()
-                .filter(|p| p.monitor == m)
-                .any(|p| {
-                    area += p.area as u64;
-                    p.last && area * 10 >= px * 9
-                })
+            new.iter().filter(|p| p.monitor == m).any(|p| {
+                area += p.area as u64;
+                p.last && area * 10 >= px * 9
+            })
         });
         done.then(|| ms(t0.elapsed()))
     })
@@ -760,8 +768,11 @@ fn wait<T>(
             }
         }
         if Instant::now() >= end {
-            return Err(anyhow::anyhow!("{what}: nothing within {:.0} s", limit.as_secs_f32()))
-                .context("stream test");
+            return Err(anyhow::anyhow!(
+                "{what}: nothing within {:.0} s",
+                limit.as_secs_f32()
+            ))
+            .context("stream test");
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -1077,8 +1088,7 @@ impl Tally {
     pub fn take(&mut self, now: Instant, force: bool) -> Option<StreamSummary> {
         // A stray first picture (an MCP or files-only session says `Watch []`
         // just after it) tells nothing about the connection.
-        if self.pictures < MIN_PICTURES
-            || (!force && now.duration_since(self.since) < REPORT_EVERY)
+        if self.pictures < MIN_PICTURES || (!force && now.duration_since(self.since) < REPORT_EVERY)
         {
             return None;
         }
@@ -1130,12 +1140,18 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut log = StreamLog::default();
-        log.pictures.push(arrival(at(0), 999_999, TileFormat::Png, true)); // before: not counted
+        log.pictures
+            .push(arrival(at(0), 999_999, TileFormat::Png, true)); // before: not counted
         for i in 0..10 {
-            log.pictures
-                .push(arrival(at(100 + i * 100), 10 * 1024, TileFormat::H264, true));
+            log.pictures.push(arrival(
+                at(100 + i * 100),
+                10 * 1024,
+                TileFormat::H264,
+                true,
+            ));
         }
-        log.pictures.push(arrival(at(1500), 2048, TileFormat::Png, false));
+        log.pictures
+            .push(arrival(at(1500), 2048, TileFormat::Png, false));
         for (ms, rtt) in [(1100, 20.0), (1900, 40.0)] {
             log.timings.push((
                 at(ms),
@@ -1190,7 +1206,10 @@ mod tests {
         };
         let h = hints(&r).join("\n");
         assert!(h.contains("hard NAT"), "{h}");
-        assert!(h.contains("Round trip 205 ms") || h.contains("Round trip 210 ms"), "{h}");
+        assert!(
+            h.contains("Round trip 205 ms") || h.contains("Round trip 210 ms"),
+            "{h}"
+        );
         assert!(h.contains("its CPU limits"), "{h}");
         assert!(h.contains("laggy"), "{h}");
     }
@@ -1218,7 +1237,10 @@ mod tests {
             .encode(&[0u8; 2028])
         };
         let lan_peer = Some("192.168.1.20:5000".parse().unwrap());
-        t.sent(&Message::Binary(tile(TileFormat::H264, true).into()), lan_peer);
+        t.sent(
+            &Message::Binary(tile(TileFormat::H264, true).into()),
+            lan_peer,
+        );
         t.sent(&Message::Binary(tile(TileFormat::Png, false).into()), None);
         t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None);
         t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None);
@@ -1234,17 +1256,27 @@ mod tests {
         let s = t.take(t0 + REPORT_EVERY, false).unwrap();
         assert_eq!((s.pictures, s.kb, s.video_kb, s.png_kb), (3, 8, 2, 6));
         assert_eq!((s.direct_pct, s.lan), (25, true));
-        assert_eq!((s.rtt_ms, s.capture_ms, s.pace_fps), (Some(90), Some(8), Some(24.0)));
+        assert_eq!(
+            (s.rtt_ms, s.capture_ms, s.pace_fps),
+            (Some(90), Some(8), Some(24.0))
+        );
         assert!(s.settings.starts_with("video q60"), "{}", s.settings);
         // Started over, settings kept.
         assert_eq!(t.take(t0 + REPORT_EVERY * 3, true), None);
         t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None);
-        assert_eq!(t.take(t0 + REPORT_EVERY * 3, true), None, "one stray picture");
+        assert_eq!(
+            t.take(t0 + REPORT_EVERY * 3, true),
+            None,
+            "one stray picture"
+        );
         for _ in 0..2 {
             t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None);
         }
         let end = t.take(t0 + REPORT_EVERY * 3, true).unwrap();
-        assert_eq!((end.pictures, end.jpeg_kb, end.direct_pct, end.lan), (3, 6, 0, false));
+        assert_eq!(
+            (end.pictures, end.jpeg_kb, end.direct_pct, end.lan),
+            (3, 6, 0, false)
+        );
         assert!(end.settings.starts_with("video"));
     }
 
@@ -1264,7 +1296,10 @@ mod tests {
         let r = run(Target::Demo, &opts, None).unwrap();
         assert_eq!(r.screens.len(), 1);
         assert!(r.first_picture_ms.is_some(), "{r:?}");
-        assert!(!r.refresh.is_empty() && r.refresh[0].full_ms.is_some(), "{r:?}");
+        assert!(
+            !r.refresh.is_empty() && r.refresh[0].full_ms.is_some(),
+            "{r:?}"
+        );
         assert!(!r.ping_ms.is_empty(), "ping seen: {r:?}");
         assert!(!describe(&r).is_empty());
     }

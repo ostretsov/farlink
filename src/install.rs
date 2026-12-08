@@ -257,8 +257,7 @@ pub fn host_windows_plan(
         Step::Note(if keeps {
             "Installed. This computer keeps its place in Farlink (same computer, same name).".into()
         } else {
-            "Installed. This computer will appear in your Farlink list within a few seconds."
-                .into()
+            "Installed. This computer will appear in your Farlink list within a few seconds.".into()
         }),
     ]
 }
@@ -1270,7 +1269,11 @@ mod tests {
         assert_eq!(cfg.machine_id.as_deref(), Some("m-1"));
         assert_eq!(cfg.secret.as_deref(), Some("s-1"));
         assert_eq!(cfg.install_id.as_deref(), Some("inst-2"));
-        assert!(steps.iter().any(|s| s.describe().contains("keeps its place")));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.describe().contains("keeps its place"))
+        );
         // First install, or enrolled with another relay: a new computer.
         for previous in [
             vec![],
@@ -1281,7 +1284,11 @@ mod tests {
         ] {
             let steps = plan(&previous);
             assert!(!written_host_config(&steps).is_enrolled());
-            assert!(!steps.iter().any(|s| s.describe().contains("keeps its place")));
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| s.describe().contains("keeps its place"))
+            );
         }
     }
 

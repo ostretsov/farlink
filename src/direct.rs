@@ -1048,7 +1048,10 @@ mod tests {
             let w = link.tx.congestion_window();
             assert!(w >= INITIAL_WINDOW, "window {w}");
         }
-        assert!(INITIAL_WINDOW >= 256 * 1024, "a JPEG / video full-HD screen fits");
+        assert!(
+            INITIAL_WINDOW >= 256 * 1024,
+            "a JPEG / video full-HD screen fits"
+        );
     }
 
     /// Reading must survive being interrupted: in the session loops the

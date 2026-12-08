@@ -3023,17 +3023,31 @@ mod tests {
         use crate::quality::{Codec, ColorDepth};
         let q = |v: Value| stream_quality(&ArgList(&v));
         let balanced = q(json!({})).unwrap();
-        assert_eq!(balanced, crate::quality::Quality::preset(crate::quality::Preset::Balanced));
+        assert_eq!(
+            balanced,
+            crate::quality::Quality::preset(crate::quality::Preset::Balanced)
+        );
         let fast = q(json!({"preset": "fast"})).unwrap();
         assert_eq!((fast.codec, fast.scale_pct), (Codec::Jpeg, 75));
-        let mixed = q(json!({"preset": "sharp", "codec": "auto", "jpeg_quality": 40, "scale_pct": 10,
-            "max_fps": 99, "auto_fps": false, "color": "grey"}))
+        let mixed = q(
+            json!({"preset": "sharp", "codec": "auto", "jpeg_quality": 40, "scale_pct": 10,
+            "max_fps": 99, "auto_fps": false, "color": "grey"}),
+        )
         .unwrap();
         assert_eq!(mixed.codec, Codec::Auto);
         assert_eq!(mixed.color, ColorDepth::Gray);
-        assert_eq!((mixed.jpeg_quality, mixed.scale_pct, mixed.max_fps), (40, 25, 30), "clamped");
+        assert_eq!(
+            (mixed.jpeg_quality, mixed.scale_pct, mixed.max_fps),
+            (40, 25, 30),
+            "clamped"
+        );
         assert!(!mixed.auto_fps);
-        assert!(q(json!({"preset": "turbo"})).unwrap_err().to_string().contains("turbo"));
+        assert!(
+            q(json!({"preset": "turbo"}))
+                .unwrap_err()
+                .to_string()
+                .contains("turbo")
+        );
         assert!(q(json!({"codec": "gif"})).is_err());
         assert!(q(json!({"color": "sepia"})).is_err());
     }
@@ -3092,8 +3106,16 @@ mod tests {
             lines[0].contains("direct (LAN) | 12.5 fps 300 KB/s | rtt 30 | ping 90 | full 400 | sharp 41dB | first"),
             "{w8}"
         );
-        assert!(lines[1].contains("png q90") && lines[1].ends_with("third"), "{w8}");
-        assert_eq!(stream_test_log(&path, Some("id-pc-two"), 20, false).lines().count(), 1);
+        assert!(
+            lines[1].contains("png q90") && lines[1].ends_with("third"),
+            "{w8}"
+        );
+        assert_eq!(
+            stream_test_log(&path, Some("id-pc-two"), 20, false)
+                .lines()
+                .count(),
+            1
+        );
         let newest = stream_test_log(&path, None, 1, true);
         let back: Report = serde_json::from_str(&newest).unwrap();
         assert_eq!(back, report("PC-ONE", Preset::Sharp, "third"));
