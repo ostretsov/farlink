@@ -18,8 +18,9 @@
 //!   unhealthy or predicts its failure, ≥ [`WEAR_REPLACE`] % of its rated life
 //!   is used, or errors it could not correct keep coming; [`Level::Watch`] for
 //!   a Windows warning, other bad states, ≥ [`WEAR_WATCH`] % wear, wear that
-//!   runs out within [`PACE_MONTHS`] months at the pace seen, errors it could
-//!   not correct (not rising) or heat. No data (RAID controllers, many USB
+//!   runs out within [`PACE_MONTHS`] months at the pace seen, more than
+//!   [`ERRORS_IGNORED`] errors it could not correct (not rising) or heat. A
+//!   count that only returns to a level seen before is not rising. No data (RAID controllers, many USB
 //!   cases) = [`Level::Unknown`], never "healthy".
 //!
 //! Many disks still die without any warning: this finds the ones that do warn.
@@ -42,6 +43,10 @@ pub const WEAR_REPLACE: u8 = 95;
 pub const WEAR_WATCH: u8 = 80;
 /// Wear running out within this many months (at the pace seen) = Watch.
 pub const PACE_MONTHS: f64 = 6.0;
+/// This many errors the disk could not correct, steady, are not a problem:
+/// Crucial MX500 SSDs (and others) are known to report 0 ↔ 1 now and then
+/// while healthy, and one old error says nothing on its own.
+pub const ERRORS_IGNORED: u64 = 1;
 /// Errors that rose within this many days count as rising.
 const RISING_DAYS: u64 = 30;
 /// History kept per disk.
@@ -253,24 +258,30 @@ pub fn assess(d: &PhysicalDisk, past: &[HealthPoint], now: u64) -> (Level, Vec<S
             ));
         }
     }
-    if let Some(e) = d.errors().filter(|&e| e > 0) {
+    if let Some(e) = d.errors().filter(|&e| e > ERRORS_IGNORED) {
         let since = now.saturating_sub(RISING_DAYS * DAY);
         let before = past
             .iter()
             .find(|p| p.at >= since && p.errors.is_some())
             .and_then(|p| Some((p.errors?, p.at)));
+        // A count going back up to where it already was on an earlier day
+        // (some disks flicker 0 ↔ 1) is not new errors. The relay's history
+        // already holds today's reading: that day doesn't count.
+        let peak = past
+            .iter()
+            .filter(|p| p.at + DAY <= now)
+            .filter_map(|p| p.errors)
+            .max()
+            .unwrap_or(0);
         match before {
-            Some((b, at)) if e > b => {
+            Some((b, at)) if e > b && e > peak => {
                 let days = now.saturating_sub(at) / DAY;
                 replace.push(format!(
                     "errors it could not correct are rising: from {b} to {e} in {}",
                     days_text(days)
                 ))
             }
-            _ => watch.push(format!(
-                "{e} error{} it could not correct (not rising)",
-                if e == 1 { "" } else { "s" }
-            )),
+            _ => watch.push(format!("{e} errors it could not correct (not rising)")),
         }
     }
     if let Some(t) = d.temp
@@ -836,6 +847,32 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(assess(&d, &steady, now).0, Level::Watch);
+
+        // One error, or a count flickering 0 ↔ 1 (Crucial MX500): fine.
+        let mut one = ssd(0);
+        one.read_errors = Some(1);
+        assert_eq!(assess(&one, &[], now), (Level::Ok, vec![]));
+        let flicker = [0, 1, 0].map(|e| HealthPoint {
+            at: now - (3 - e as u64) * DAY,
+            errors: Some(e),
+            ..Default::default()
+        });
+        assert_eq!(assess(&one, &flicker, now), (Level::Ok, vec![]));
+        // Back up to a count seen before is not rising either.
+        let mut two = ssd(0);
+        two.read_errors = Some(2);
+        let seen = [2, 0].map(|e| HealthPoint {
+            at: now - (10 - e as u64) * DAY,
+            errors: Some(e),
+            ..Default::default()
+        });
+        assert_eq!(assess(&two, &seen, now).0, Level::Watch);
+        let first = [0].map(|e| HealthPoint {
+            at: now - 5 * DAY,
+            errors: Some(e),
+            ..Default::default()
+        });
+        assert_eq!(assess(&two, &first, now).0, Level::Replace);
 
         // Heat: the disk's own limit, else a sane one per kind.
         let mut hot = ssd(5);
