@@ -4607,15 +4607,32 @@ mod tests {
         }
     }
 
+    /// `matchesTags` and `pickTag` (one after the other) out of `web/admin.js`,
+    /// whatever its line endings.
+    fn tag_filter_js(js: &str) -> String {
+        let js = js.replace("\r\n", "\n");
+        let start = js.find("function matchesTags").expect("matchesTags in admin.js");
+        let end = start + js[start..].find("\n}\n").unwrap() + 3;
+        let end = end + js[end..].find("function pickTag").expect("pickTag after it");
+        let end = end + js[end..].find("\n}\n").unwrap() + 3;
+        js[start..end].to_string()
+    }
+
+    /// CI (Windows, v0.1.69): git checks `admin.js` out with CRLF line
+    /// endings there, and the tag filter test found no "\n}\n" in it.
+    #[test]
+    fn the_web_tag_filter_is_found_with_windows_line_endings() {
+        let js = include_str!("web/admin.js");
+        let unix = tag_filter_js(&js.replace("\r\n", "\n"));
+        assert_eq!(tag_filter_js(&js.replace("\r\n", "\n").replace('\n', "\r\n")), unix);
+        assert!(unix.starts_with("function matchesTags") && unix.contains("function pickTag"));
+    }
+
     /// The web admin's tag filter (`matchesTags`, `pickTag` in `web/admin.js`),
     /// run with Node when it is installed (GitHub's runners have it).
     #[test]
     fn the_web_tag_filter_hides_computers_picked_without() {
         let js = include_str!("web/admin.js");
-        let start = js.find("function matchesTags").expect("matchesTags in admin.js");
-        let end = start + js[start..].find("\n}\n").unwrap() + 3;
-        let end = end + js[end..].find("function pickTag").expect("pickTag after it");
-        let end = end + js[end..].find("\n}\n").unwrap() + 3;
         let script = format!(
             r#"{}
 const assert = require('assert');
@@ -4635,7 +4652,7 @@ pickTag(f, 't', 'with'); assert.strictEqual(f.size, 0);
 pickTag(f, 't', 'without'); pickTag(f, 't', 'without'); assert.strictEqual(f.size, 0);
 console.log('ok');
 "#,
-            &js[start..end]
+            tag_filter_js(js)
         );
         let file = std::env::temp_dir().join(format!("farlink-tagfilter-{}.js", std::process::id()));
         std::fs::write(&file, script).unwrap();
