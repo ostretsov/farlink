@@ -1816,6 +1816,54 @@ fn matches_tags(m: &MachineView, filter: &HashMap<String, TagPick>) -> bool {
     filter.iter().all(|(t, pick)| m.machine.tags.contains(t) == (*pick == TagPick::With))
 }
 
+/// The "Warnings" and "UPS" chips before the tags above the list: left click
+/// = only computers that have it, right click = only those that don't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StateFilter {
+    warnings: Option<TagPick>,
+    ups: Option<TagPick>,
+}
+
+impl StateFilter {
+    fn matches(&self, m: &MachineView) -> bool {
+        let fits = |pick: Option<TagPick>, has: bool| pick.is_none_or(|p| has == (p == TagPick::With));
+        fits(self.warnings, has_warning(m)) && fits(self.ups, has_ups(m))
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Whether the computer's row shows a yellow or red mark: a disk or UPS that
+/// needs a look, or its Farlink host is out of date (or failed to update).
+fn has_warning(m: &MachineView) -> bool {
+    use crate::disk_health::Level;
+    !m.up_to_date
+        || m.update_error.is_some()
+        || m.disk_health.as_ref().is_some_and(|r| r.level >= Level::Watch)
+        || m.ups.as_ref().is_some_and(|r| r.level >= Level::Watch)
+}
+
+/// Whether a UPS is connected to the computer (its last reading named one).
+fn has_ups(m: &MachineView) -> bool {
+    m.ups.as_ref().is_some_and(|r| !r.units.is_empty())
+}
+
+/// [`pick_tag`] for a chip that is on or off.
+fn pick_state(cur: &mut Option<TagPick>, pick: TagPick) {
+    *cur = if *cur == Some(pick) { None } else { Some(pick) };
+}
+
+/// What the "Warnings" / "UPS" chip says when the pointer is on it.
+fn state_hint(pick: Option<TagPick>, with: &str, without: &str) -> String {
+    match pick {
+        None => format!("click: only computers {with} · right-click: only computers {without}"),
+        Some(TagPick::With) => format!("showing only computers {with} · click: stop · right-click: only those {without} instead"),
+        Some(TagPick::Without) => format!("showing only computers {without} · right-click: stop · click: only those {with} instead"),
+    }
+}
+
 /// A click on a tag in the filter: the same pick again takes it off, the
 /// other one switches it.
 fn pick_tag(filter: &mut HashMap<String, TagPick>, id: &str, pick: TagPick) {
@@ -2053,6 +2101,8 @@ pub struct ViewerApp {
     /// Tags picked above the list (left click = with it, right click = without
     /// it): only computers matching every pick are shown.
     tag_filter: HashMap<String, TagPick>,
+    /// "Warnings" / "UPS" picked above the list.
+    state_filter: StateFilter,
     /// "Update" / "Update all" of helpers: what to tell the administrator.
     job_update: Option<Job<String>>,
     /// Switching "Locate" on or off: the new state.
@@ -2529,6 +2579,7 @@ impl ViewerApp {
             tags_edit: None,
             job_tags: Vec::new(),
             tag_filter: HashMap::new(),
+            state_filter: StateFilter::default(),
             job_update: None,
             job_locate: None,
             job_wake: None,
@@ -2787,6 +2838,7 @@ impl ViewerApp {
         self.preview_memory.clear();
         self.selected = None;
         self.tag_filter.clear();
+        self.state_filter = StateFilter::default();
         self.located_until.clear();
         self.scroll_to = None;
         self.renaming = None;
@@ -3761,6 +3813,37 @@ impl ViewerApp {
                 if is_admin {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        let count = |f: fn(&MachineView) -> bool| {
+                            let n = ov.machines.iter().filter(|m| f(m)).count();
+                            format!("{n} computer{}", if n == 1 { "" } else { "s" })
+                        };
+                        let warnings = Tag { id: String::new(), name: "Warnings".into(), color: "amber".into() };
+                        let pick = self.state_filter.warnings;
+                        let hint = format!(
+                            "{} · {}",
+                            count(has_warning),
+                            state_hint(pick, "with a yellow or red mark (disk, UPS, host update)", "without one")
+                        );
+                        let r = tag_button(ui, &warnings, pick).on_hover_text(hint);
+                        if r.clicked() {
+                            pick_state(&mut self.state_filter.warnings, TagPick::With);
+                        } else if r.secondary_clicked() {
+                            pick_state(&mut self.state_filter.warnings, TagPick::Without);
+                        }
+                        if self.state_filter.ups.is_some() || ov.machines.iter().any(has_ups) {
+                            let ups = Tag { id: String::new(), name: "UPS".into(), color: "teal".into() };
+                            let pick = self.state_filter.ups;
+                            let hint = format!("{} · {}", count(has_ups), state_hint(pick, "with a UPS", "without a UPS"));
+                            let r = tag_button(ui, &ups, pick).on_hover_text(hint);
+                            if r.clicked() {
+                                pick_state(&mut self.state_filter.ups, TagPick::With);
+                            } else if r.secondary_clicked() {
+                                pick_state(&mut self.state_filter.ups, TagPick::Without);
+                            }
+                        }
+                        if !ov.tags.is_empty() {
+                            ui.label(RichText::new("|").size(12.0).color(MUTED.gamma_multiply(0.6)));
+                        }
                         for t in &ov.tags {
                             let pick = self.tag_filter.get(&t.id).copied();
                             let n = ov.machines.iter().filter(|m| m.machine.tags.contains(&t.id)).count();
@@ -3772,8 +3855,11 @@ impl ViewerApp {
                                 pick_tag(&mut self.tag_filter, &t.id, TagPick::Without);
                             }
                         }
-                        if !self.tag_filter.is_empty() && ui.add(egui::Link::new(RichText::new("Clear").size(12.0).color(MUTED))).clicked() {
+                        if (!self.tag_filter.is_empty() || !self.state_filter.is_empty())
+                            && ui.add(egui::Link::new(RichText::new("Clear").size(12.0).color(MUTED))).clicked()
+                        {
                             self.tag_filter.clear();
+                            self.state_filter = StateFilter::default();
                         }
                         let text = if ov.tags.is_empty() { "+ Tags" } else { "Edit tags" };
                         open_tags = ui
@@ -3784,7 +3870,8 @@ impl ViewerApp {
                     ui.add_space(2.0);
                 }
                 let tag_filter = &self.tag_filter;
-                let shown = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).count();
+                let state_filter = self.state_filter;
+                let shown = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter) && state_filter.matches(m)).count();
                 let online = ov.machines.iter().filter(|m| m.online).count();
                 let mut locate_to = None;
                 let mut sort_activity = self.cfg.sort_by_activity;
@@ -3840,7 +3927,7 @@ impl ViewerApp {
                 let can_rename = ov.role == "admin";
                 let scroll_to = self.scroll_to.take();
                 let mut any_located = false;
-                let mut listed: Vec<&MachineView> = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter)).collect();
+                let mut listed: Vec<&MachineView> = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter) && state_filter.matches(m)).collect();
                 sort_machines(&mut listed, sort_activity);
                 let mut menu_open = false;
                 let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -11013,6 +11100,142 @@ mod tests {
             shown(&[("demo-tag-office", TagPick::With), ("demo-tag-wol", TagPick::Without)]),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn the_warnings_and_ups_chips_filter_both_ways() {
+        let mut o = sample_overview();
+        let shown = |o: &Overview, f: StateFilter| -> Vec<String> {
+            o.machines.iter().filter(|m| f.matches(m)).map(|m| m.machine.id.clone()).collect()
+        };
+        let all: Vec<String> = o.machines.iter().map(|m| m.machine.id.clone()).collect();
+        assert_eq!(shown(&o, StateFilter::default()), all, "nothing picked: all");
+
+        let with = |w, u| StateFilter { warnings: w, ups: u };
+        let ups = shown(&o, with(None, Some(TagPick::With)));
+        assert_eq!(ups, ["demo-office", "demo-srv", "demo-anna"]);
+        let no_ups = shown(&o, with(None, Some(TagPick::Without)));
+        assert_eq!(ups.len() + no_ups.len(), all.len(), "right-click shows exactly the others");
+        assert!(no_ups.iter().all(|id| !ups.contains(id)));
+
+        let warned = shown(&o, with(Some(TagPick::With), None));
+        assert!(warned.contains(&"demo-srv".to_string()), "out of date, worn disk and UPS: {warned:?}");
+        assert!(!warned.contains(&"demo-ubuntu".to_string()), "{warned:?}");
+        let calm = shown(&o, with(Some(TagPick::Without), None));
+        assert_eq!(warned.len() + calm.len(), all.len());
+        assert!(calm.iter().all(|id| !warned.contains(id)));
+
+        // Both at once: computers with a UPS and nothing to look at.
+        let both = shown(&o, with(Some(TagPick::Without), Some(TagPick::With)));
+        assert!(both.iter().all(|id| ups.contains(id) && calm.contains(id)));
+        assert!(!both.contains(&"demo-srv".to_string()));
+
+        // Each mark alone makes a warning.
+        let id = "demo-ubuntu";
+        let base = o.machines.iter().position(|m| m.machine.id == id).unwrap();
+        let srv = o.machines.iter().find(|m| m.machine.id == "demo-srv").unwrap().clone();
+        assert!(!has_warning(&o.machines[base]) && !has_ups(&o.machines[base]));
+        o.machines[base].up_to_date = false;
+        assert!(has_warning(&o.machines[base]), "an out-of-date host");
+        o.machines[base].up_to_date = true;
+        o.machines[base].update_error = Some("failed".into());
+        assert!(has_warning(&o.machines[base]), "a failed update");
+        o.machines[base].update_error = None;
+        o.machines[base].disk_health = srv.disk_health.clone();
+        assert!(has_warning(&o.machines[base]), "a disk to watch");
+        o.machines[base].disk_health = None;
+        o.machines[base].ups = srv.ups.clone();
+        assert!(has_warning(&o.machines[base]) && has_ups(&o.machines[base]), "a worn UPS");
+        let mut fine = srv.ups.clone().unwrap();
+        fine.level = crate::disk_health::Level::Ok;
+        for u in &mut fine.units {
+            u.level = crate::disk_health::Level::Ok;
+        }
+        o.machines[base].ups = Some(fine.clone());
+        assert!(!has_warning(&o.machines[base]) && has_ups(&o.machines[base]), "a healthy UPS");
+        fine.units.clear();
+        o.machines[base].ups = Some(fine);
+        assert!(!has_ups(&o.machines[base]), "a report naming no UPS");
+    }
+
+    #[test]
+    fn clicks_on_the_warnings_and_ups_chips_switch_and_take_them_off() {
+        let mut p = None;
+        pick_state(&mut p, TagPick::With);
+        assert_eq!(p, Some(TagPick::With));
+        pick_state(&mut p, TagPick::Without);
+        assert_eq!(p, Some(TagPick::Without), "right-click switches it");
+        pick_state(&mut p, TagPick::Without);
+        assert_eq!(p, None, "the same click again takes it off");
+        assert!(StateFilter::default().is_empty());
+        assert!(!StateFilter { warnings: None, ups: Some(TagPick::Without) }.is_empty());
+    }
+
+    #[test]
+    fn right_clicking_ups_above_the_list_shows_computers_without_one() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0));
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.overview = Some(sample_overview());
+        let frame = |app: &mut ViewerApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.machine_list(ui));
+            out.textures_delta.clear();
+            drawn_texts(&out)
+        };
+        let click = |app: &mut ViewerApp, chip: &str, button: egui::PointerButton| {
+            let mut at = None;
+            for _ in 0..3 {
+                at = frame(app, Vec::new()).into_iter().find(|(t, _)| t.trim() == chip).map(|(_, p)| p);
+            }
+            let at = at.unwrap_or_else(|| panic!("the {chip} chip is drawn")) + Vec2::new(4.0, 6.0);
+            let ev = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![ev(true)]);
+            frame(app, vec![ev(false)]);
+        };
+        let listed = |app: &mut ViewerApp| {
+            let mut texts = String::new();
+            for _ in 0..3 {
+                texts = frame(app, Vec::new()).into_iter().map(|(t, _)| t + "\n").collect();
+            }
+            texts
+        };
+        let o = sample_overview();
+        let name = |id: &str| o.machines.iter().find(|m| m.machine.id == id).unwrap().machine.name.clone();
+        let (srv, ubuntu) = (name("demo-srv"), name("demo-ubuntu"));
+        let all = listed(&mut app);
+        assert!(all.contains(&srv) && all.contains(&ubuntu), "{all}");
+
+        click(&mut app, "UPS", egui::PointerButton::Secondary);
+        assert_eq!(app.state_filter.ups, Some(TagPick::Without));
+        let texts = listed(&mut app);
+        assert!(!texts.contains(&srv) && texts.contains(&ubuntu), "{texts}");
+
+        click(&mut app, "UPS", egui::PointerButton::Primary);
+        assert_eq!(app.state_filter.ups, Some(TagPick::With));
+        let texts = listed(&mut app);
+        assert!(texts.contains(&srv) && !texts.contains(&ubuntu), "{texts}");
+
+        click(&mut app, "Warnings", egui::PointerButton::Primary);
+        assert_eq!(app.state_filter, StateFilter { warnings: Some(TagPick::With), ups: Some(TagPick::With) });
+        let texts = listed(&mut app);
+        assert!(texts.contains(&srv), "a UPS and warnings: {texts}");
+
+        click(&mut app, "Warnings", egui::PointerButton::Primary);
+        click(&mut app, "UPS", egui::PointerButton::Primary);
+        assert!(app.state_filter.is_empty(), "clicked again: off");
+        let texts = listed(&mut app);
+        assert!(texts.contains(&srv) && texts.contains(&ubuntu), "{texts}");
     }
 
     #[test]
