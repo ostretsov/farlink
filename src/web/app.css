@@ -120,6 +120,8 @@ tr.located td:first-child { box-shadow: inset 3px 0 0 #a068ff; }
   border: 1px solid color-mix(in srgb, var(--c) 75%, transparent); background: color-mix(in srgb, var(--c) 20%, transparent); }
 .pctag.on { background: var(--c); color: #fff; }
 .pctag.on[style*="#ffc53d"] { color: #141418; }
+.pctag.off { text-decoration: line-through; border-style: dashed; }
+.pctag .tagmark { display: inline-block; margin-right: 5px; text-decoration: none; font-weight: 700; }
 button.pctag { cursor: pointer; font: inherit; font-size: 14px; }
 button.pctag:hover { border-color: var(--c); filter: brightness(1.15); }
 .pctags { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 2px; }

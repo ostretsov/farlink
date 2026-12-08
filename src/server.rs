@@ -4607,6 +4607,54 @@ mod tests {
         }
     }
 
+    /// The web admin's tag filter (`matchesTags`, `pickTag` in `web/admin.js`),
+    /// run with Node when it is installed (GitHub's runners have it).
+    #[test]
+    fn the_web_tag_filter_hides_computers_picked_without() {
+        let js = include_str!("web/admin.js");
+        let start = js.find("function matchesTags").expect("matchesTags in admin.js");
+        let end = start + js[start..].find("\n}\n").unwrap() + 3;
+        let end = end + js[end..].find("function pickTag").expect("pickTag after it");
+        let end = end + js[end..].find("\n}\n").unwrap() + 3;
+        let script = format!(
+            r#"{}
+const assert = require('assert');
+const ms = [{{ id: 'a', tags: ['office', 'wol'] }}, {{ id: 'b', tags: ['servers'] }}, {{ id: 'c' }}];
+const shown = (f) => ms.filter((m) => matchesTags(m, new Map(f))).map((m) => m.id).join(',');
+assert.strictEqual(shown([]), 'a,b,c');
+assert.strictEqual(shown([['wol', 'with']]), 'a');
+assert.strictEqual(shown([['wol', 'without']]), 'b,c');
+assert.strictEqual(shown([['servers', 'without'], ['office', 'without']]), 'c');
+assert.strictEqual(shown([['office', 'with'], ['servers', 'without']]), 'a');
+assert.strictEqual(shown([['office', 'with'], ['wol', 'without']]), '');
+const f = new Map();
+pickTag(f, 't', 'with'); assert.strictEqual(f.get('t'), 'with');
+pickTag(f, 't', 'without'); assert.strictEqual(f.get('t'), 'without');
+pickTag(f, 't', 'with'); assert.strictEqual(f.get('t'), 'with');
+pickTag(f, 't', 'with'); assert.strictEqual(f.size, 0);
+pickTag(f, 't', 'without'); pickTag(f, 't', 'without'); assert.strictEqual(f.size, 0);
+console.log('ok');
+"#,
+            &js[start..end]
+        );
+        let file = std::env::temp_dir().join(format!("farlink-tagfilter-{}.js", std::process::id()));
+        std::fs::write(&file, script).unwrap();
+        let out = std::process::Command::new("node").arg(&file).output();
+        let _ = std::fs::remove_file(&file);
+        match out {
+            Err(e) => eprintln!("node not found ({e}): web tag filter not checked"),
+            Ok(out) => assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+        // The chips call them: click = with, right-click = without.
+        assert!(js.contains("onclick=\"toggleTagFilter('${t.id}', 'with')\""));
+        assert!(js.contains("oncontextmenu=\"toggleTagFilter('${t.id}', 'without'); return false\""));
+    }
+
     #[test]
     fn copied_text_only_flows_in_control_sessions() {
         let clip = serde_json::to_string(&SessionMsg::Clipboard {

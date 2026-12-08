@@ -1802,9 +1802,37 @@ fn apply_tag_op(o: &mut Overview, op: &TagOp, new_id: &str) {
     }
 }
 
-/// Whether a computer has every tag picked in the filter above the list.
-fn matches_tags(m: &MachineView, filter: &HashSet<String>) -> bool {
-    filter.iter().all(|t| m.machine.tags.contains(t))
+/// How a tag is picked in the filter above the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagPick {
+    /// Left click: only computers with this tag.
+    With,
+    /// Right click: only computers without this tag.
+    Without,
+}
+
+/// Whether a computer has every tag picked "with" and none picked "without".
+fn matches_tags(m: &MachineView, filter: &HashMap<String, TagPick>) -> bool {
+    filter.iter().all(|(t, pick)| m.machine.tags.contains(t) == (*pick == TagPick::With))
+}
+
+/// A click on a tag in the filter: the same pick again takes it off, the
+/// other one switches it.
+fn pick_tag(filter: &mut HashMap<String, TagPick>, id: &str, pick: TagPick) {
+    if filter.get(id) == Some(&pick) {
+        filter.remove(id);
+    } else {
+        filter.insert(id.to_string(), pick);
+    }
+}
+
+/// What a tag in the filter says when the pointer is on it.
+fn tag_hint(pick: Option<TagPick>) -> &'static str {
+    match pick {
+        None => "click: only computers with this tag · right-click: hide computers with it",
+        Some(TagPick::With) => "showing only computers with this tag · click: stop · right-click: hide them instead",
+        Some(TagPick::Without) => "hiding computers with this tag · right-click: stop · click: show only them instead",
+    }
 }
 
 /// The tags of a computer, in the overview's order (by name).
@@ -1834,18 +1862,61 @@ fn tag_text(c: Color32) -> Color32 {
 }
 
 /// A tag as a clickable chip: filled when `on`.
-fn tag_button(ui: &mut egui::Ui, t: &Tag, on: bool) -> egui::Response {
+/// A filled tag, as in the Tags dialog.
+fn tag_chip(ui: &mut egui::Ui, t: &Tag) -> egui::Response {
     let c = tag_color(t);
-    let text = RichText::new(&t.name)
-        .size(12.0)
-        .color(if on { text_on(c) } else { tag_text(c) });
     ui.add(
-        egui::Button::new(text)
-            .fill(if on { c } else { c.gamma_multiply(0.18) })
+        egui::Button::new(RichText::new(&t.name).size(12.0).color(text_on(c)))
+            .fill(c)
             .stroke(Stroke::new(1.0, c.gamma_multiply(0.8)))
             .corner_radius(CornerRadius::same(10))
             .min_size(Vec2::new(0.0, 22.0)),
     )
+}
+
+/// A tag in the filter above the list: picked "with" = filled + a tick,
+/// picked "without" = crossed out + a no-entry sign.
+fn tag_button(ui: &mut egui::Ui, t: &Tag, pick: Option<TagPick>) -> egui::Response {
+    let c = tag_color(t);
+    let with = pick == Some(TagPick::With);
+    let colour = if with { text_on(c) } else { tag_text(c) };
+    // Room for the mark on the left; only the name is crossed out.
+    let mut job = egui::text::LayoutJob::default();
+    let style = ui.style().clone();
+    if pick.is_some() {
+        RichText::new("     ").size(12.0).append_to(&mut job, &style, egui::FontSelection::Default, Align::Center);
+    }
+    let mut name = RichText::new(&t.name).size(12.0).color(colour);
+    if pick == Some(TagPick::Without) {
+        name = name.strikethrough();
+    }
+    name.append_to(&mut job, &style, egui::FontSelection::Default, Align::Center);
+    let text = job;
+    let r = ui.add(
+        egui::Button::new(text)
+            .fill(if with { c } else { c.gamma_multiply(0.18) })
+            .stroke(Stroke::new(1.0, c.gamma_multiply(0.8)))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 22.0)),
+    );
+    if let Some(pick) = pick {
+        let p = ui.painter();
+        let mid = Pos2::new(r.rect.left() + 13.0, r.rect.center().y);
+        match pick {
+            TagPick::With => {
+                let s = Stroke::new(1.8, text_on(c));
+                p.line_segment([mid + Vec2::new(-4.0, 0.0), mid + Vec2::new(-1.2, 3.0)], s);
+                p.line_segment([mid + Vec2::new(-1.2, 3.0), mid + Vec2::new(4.0, -3.5)], s);
+            }
+            TagPick::Without => {
+                let s = Stroke::new(1.6, tag_text(c));
+                p.circle_stroke(mid, 4.8, s);
+                let d = 4.8 * std::f32::consts::FRAC_1_SQRT_2;
+                p.line_segment([mid + Vec2::new(-d, -d), mid + Vec2::new(d, d)], s);
+            }
+        }
+    }
+    r
 }
 
 /// Paints tag chips in one line from `pos`; the ones that do not fit in
@@ -1979,8 +2050,9 @@ pub struct ViewerApp {
     tags_edit: Option<TagsEdit>,
     /// Tag changes on their way to the relay: what to tell when done.
     job_tags: Vec<Job<String>>,
-    /// Tags picked above the list: only computers with all of them are shown.
-    tag_filter: HashSet<String>,
+    /// Tags picked above the list (left click = with it, right click = without
+    /// it): only computers matching every pick are shown.
+    tag_filter: HashMap<String, TagPick>,
     /// "Update" / "Update all" of helpers: what to tell the administrator.
     job_update: Option<Job<String>>,
     /// Switching "Locate" on or off: the new state.
@@ -2456,7 +2528,7 @@ impl ViewerApp {
             notes_edit: None,
             tags_edit: None,
             job_tags: Vec::new(),
-            tag_filter: HashSet::new(),
+            tag_filter: HashMap::new(),
             job_update: None,
             job_locate: None,
             job_wake: None,
@@ -2562,6 +2634,10 @@ impl ViewerApp {
                 }
                 if std::env::var_os("FARLINK_SHOT_TAGS").is_some() {
                     app.tags_edit = Some(TagsEdit::new(Some("demo-anna".into())));
+                }
+                if std::env::var_os("FARLINK_SHOT_TAG_FILTER").is_some() {
+                    app.tag_filter.insert("demo-tag-office".into(), TagPick::With);
+                    app.tag_filter.insert("demo-tag-servers".into(), TagPick::Without);
                 }
             }
         }
@@ -3113,7 +3189,7 @@ impl ViewerApp {
                     self.note_located(&o);
                     // Tags removed elsewhere leave the filter.
                     self.tag_filter
-                        .retain(|id| o.tags.iter().any(|t| t.id == *id));
+                        .retain(|id, _| o.tags.iter().any(|t| t.id == *id));
                     self.overview = Some(o);
                     self.overview_err = None;
                 }
@@ -3679,17 +3755,21 @@ impl ViewerApp {
                 };
                 let q = self.search.to_lowercase();
                 let is_admin = ov.role == "admin";
-                // Tag filter: click tags to show only computers with all of them.
+                // Tag filter: click tags to show only computers with all of them,
+                // right-click to leave out computers with them.
                 let mut open_tags = false;
                 if is_admin {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                         for t in &ov.tags {
-                            let on = self.tag_filter.contains(&t.id);
+                            let pick = self.tag_filter.get(&t.id).copied();
                             let n = ov.machines.iter().filter(|m| m.machine.tags.contains(&t.id)).count();
-                            let hint = format!("{n} computer{} · click to show only computers with this tag{}", if n == 1 { "" } else { "s" }, if self.tag_filter.is_empty() { "" } else { " (and the other picked ones)" });
-                            if tag_button(ui, t, on).on_hover_text(hint).clicked() && !self.tag_filter.remove(&t.id) {
-                                self.tag_filter.insert(t.id.clone());
+                            let hint = format!("{n} computer{} · {}", if n == 1 { "" } else { "s" }, tag_hint(pick));
+                            let r = tag_button(ui, t, pick).on_hover_text(hint);
+                            if r.clicked() {
+                                pick_tag(&mut self.tag_filter, &t.id, TagPick::With);
+                            } else if r.secondary_clicked() {
+                                pick_tag(&mut self.tag_filter, &t.id, TagPick::Without);
                             }
                         }
                         if !self.tag_filter.is_empty() && ui.add(egui::Link::new(RichText::new("Clear").size(12.0).color(MUTED))).clicked() {
@@ -4248,14 +4328,14 @@ impl ViewerApp {
             ui.set_width(460.0);
             ui.label(RichText::new("Tags").size(17.0).strong());
             ui.label(
-                RichText::new("Put tags on computers from their right-click menu; click tags above the list to show only those computers. Only administrators see them.")
+                RichText::new("Put tags on computers from their right-click menu; click tags above the list to show only those computers, right-click to hide them. Only administrators see them.")
                     .color(MUTED),
             );
             ui.add_space(8.0);
             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for t in &ov.tags {
                     ui.horizontal(|ui| {
-                        tag_button(ui, t, true);
+                        tag_chip(ui, t);
                         let n = ov.machines.iter().filter(|m| m.machine.tags.contains(&t.id)).count();
                         ui.label(RichText::new(format!("{n} computer{}", if n == 1 { "" } else { "s" })).size(12.0).color(MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -10779,7 +10859,7 @@ mod tests {
         let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
         app.overview = Some(overview_as("Administrator", "admin"));
         app.selected = Some("demo-office".into());
-        app.tag_filter.insert("t1".into());
+        app.tag_filter.insert("t1".into(), TagPick::With);
         app.search = "office".into();
 
         // "Add account": the administrator is kept, the sign-in card comes with the same server.
@@ -10877,7 +10957,8 @@ mod tests {
     fn the_tag_filter_shows_computers_with_every_picked_tag() {
         let o = sample_overview();
         let shown = |filter: &[&str]| -> Vec<String> {
-            let f: HashSet<String> = filter.iter().map(|t| t.to_string()).collect();
+            let f: HashMap<String, TagPick> =
+                filter.iter().map(|t| (t.to_string(), TagPick::With)).collect();
             o.machines
                 .iter()
                 .filter(|m| matches_tags(m, &f))
@@ -10895,6 +10976,123 @@ mod tests {
             Vec::<String>::new(),
             "all picked tags, not any"
         );
+    }
+
+    #[test]
+    fn a_tag_picked_without_hides_the_computers_that_have_it() {
+        let o = sample_overview();
+        let shown = |filter: &[(&str, TagPick)]| -> Vec<String> {
+            let f: HashMap<String, TagPick> =
+                filter.iter().map(|(t, p)| (t.to_string(), *p)).collect();
+            o.machines
+                .iter()
+                .filter(|m| matches_tags(m, &f))
+                .map(|m| m.machine.id.clone())
+                .collect()
+        };
+        let all: Vec<String> = o.machines.iter().map(|m| m.machine.id.clone()).collect();
+        let without_wol = shown(&[("demo-tag-wol", TagPick::Without)]);
+        assert_eq!(
+            without_wol,
+            all.iter()
+                .filter(|id| *id != "demo-office" && *id != "demo-front")
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(without_wol.contains(&"demo-srv".to_string()));
+        assert!(
+            without_wol.iter().any(|id| o.machines.iter().any(|m| &m.machine.id == id && m.machine.tags.is_empty())),
+            "computers with no tags at all stay"
+        );
+        // With and without together: office computers that are not servers.
+        assert_eq!(
+            shown(&[("demo-tag-office", TagPick::With), ("demo-tag-servers", TagPick::Without)]),
+            ["demo-office", "demo-front"]
+        );
+        assert_eq!(
+            shown(&[("demo-tag-office", TagPick::With), ("demo-tag-wol", TagPick::Without)]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn clicks_on_a_tag_pick_switch_and_take_it_off() {
+        let mut f = HashMap::new();
+        pick_tag(&mut f, "t", TagPick::With);
+        assert_eq!(f.get("t"), Some(&TagPick::With));
+        pick_tag(&mut f, "t", TagPick::Without);
+        assert_eq!(f.get("t"), Some(&TagPick::Without), "right-click switches it to without");
+        pick_tag(&mut f, "t", TagPick::With);
+        assert_eq!(f.get("t"), Some(&TagPick::With), "click switches it back to with");
+        pick_tag(&mut f, "t", TagPick::With);
+        assert!(f.is_empty(), "the same click again takes it off");
+        pick_tag(&mut f, "t", TagPick::Without);
+        pick_tag(&mut f, "t", TagPick::Without);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn right_clicking_a_tag_above_the_list_hides_its_computers() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0));
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.overview = Some(sample_overview());
+        let frame = |app: &mut ViewerApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.machine_list(ui));
+            out.textures_delta.clear();
+            drawn_texts(&out)
+        };
+        let click = |app: &mut ViewerApp, button: egui::PointerButton| {
+            let mut at = None;
+            for _ in 0..3 {
+                at = frame(app, Vec::new())
+                    .into_iter()
+                    .find(|(t, _)| t.trim() == "Servers")
+                    .map(|(_, p)| p);
+            }
+            let at = at.expect("the Servers tag is drawn") + Vec2::new(4.0, 6.0);
+            let ev = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![ev(true)]);
+            frame(app, vec![ev(false)]);
+        };
+        let listed = |app: &mut ViewerApp| {
+            let mut texts = String::new();
+            for _ in 0..3 {
+                texts = frame(app, Vec::new()).into_iter().map(|(t, _)| t + "\n").collect();
+            }
+            texts
+        };
+        let srv_name = sample_overview()
+            .machines
+            .iter()
+            .find(|m| m.machine.id == "demo-srv")
+            .unwrap()
+            .machine
+            .name
+            .clone();
+        assert!(listed(&mut app).contains(&srv_name), "{}", listed(&mut app));
+
+        click(&mut app, egui::PointerButton::Secondary);
+        assert_eq!(app.tag_filter.get("demo-tag-servers"), Some(&TagPick::Without));
+        assert!(!listed(&mut app).contains(&srv_name), "the server is hidden");
+
+        click(&mut app, egui::PointerButton::Primary);
+        assert_eq!(app.tag_filter.get("demo-tag-servers"), Some(&TagPick::With));
+        assert!(listed(&mut app).contains(&srv_name), "{}", listed(&mut app));
+
+        click(&mut app, egui::PointerButton::Primary);
+        assert!(app.tag_filter.is_empty(), "clicked again: off");
     }
 
     #[test]

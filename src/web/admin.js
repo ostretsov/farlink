@@ -12,8 +12,17 @@ const WAKE_HINT = 'Sends a Wake-on-LAN signal through another Farlink computer t
 // Tag colours: the same list as `TAG_COLORS` in grants.rs (keep them in step).
 const TAG_COLORS = { grey: '#8b8d98', red: '#e5484d', orange: '#f76b15', amber: '#ffc53d', green: '#30a46c', teal: '#12a594',
   blue: '#0090ff', indigo: '#3e63dd', purple: '#8e4ec6', pink: '#d6409f' };
-// Tags picked above the list: only computers with all of them are shown (this page only).
-const tagFilter = new Set();
+// Tags picked above the list (this page only): id → 'with' (click: only computers
+// with it) or 'without' (right-click: computers with it are hidden).
+const tagFilter = new Map();
+// Whether a computer has every tag picked 'with' and none picked 'without'.
+function matchesTags(m, filter) {
+  return [...filter].every(([id, pick]) => (m.tags || []).includes(id) === (pick === 'with'));
+}
+// A click on a tag in the filter: the same pick again takes it off, the other one switches it.
+function pickTag(filter, id, pick) {
+  if (filter.get(id) === pick) filter.delete(id); else filter.set(id, pick);
+}
 // Which part of the page is open: Computers (/), Users or Version. People
 // (not administrators) only ever see their computers.
 const PAGES = { '/': 'Farlink', '/users': 'Users · Farlink', '/version': 'Version · Farlink' };
@@ -146,18 +155,25 @@ function render() {
   $('installAge').title = made ? new Date(made * 1000).toLocaleString() : '';
   const q = $('filter').value.toLowerCase();
   const tags = data.tags || [];
-  for (const id of [...tagFilter]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
+  for (const id of [...tagFilter.keys()]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
   const tagNames = (m) => tagsOf(m).map((t) => t.name).join(' ');
   let ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.user_names || []).join(' ') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
-    && [...tagFilter].every((id) => (m.tags || []).includes(id)));
+    && matchesTags(m, tagFilter));
   if (admin && sortActivity) ms = byActivity(ms);
   $('sortAct').checked = sortActivity;
   $('sortActBox').classList.toggle('on', sortActivity);
   $('tagbar').classList.toggle('hidden', !admin);
   $('tagbar').innerHTML = tags.map((t) => {
     const n = data.machines.filter((m) => (m.tags || []).includes(t.id)).length;
-    return `<button class="pctag ${tagFilter.has(t.id) ? 'on' : ''}" style="--c:${tagColor(t)}" onclick="toggleTagFilter('${t.id}')"
-      title="${n} computer${n === 1 ? '' : 's'} · click to show only computers with this tag">${esc(t.name)}</button>`;
+    const pick = tagFilter.get(t.id);
+    const hint = pick === 'with' ? 'showing only computers with this tag · click: stop · right-click: hide them instead'
+      : pick === 'without' ? 'hiding computers with this tag · right-click: stop · click: show only them instead'
+      : 'click: only computers with this tag · right-click: hide computers with it';
+    const mark = pick === 'with' ? '<span class="tagmark" aria-label="only with">✓</span>'
+      : pick === 'without' ? '<span class="tagmark" aria-label="without">⊘</span>' : '';
+    return `<button class="pctag ${pick === 'with' ? 'on' : pick === 'without' ? 'off' : ''}" style="--c:${tagColor(t)}"
+      onclick="toggleTagFilter('${t.id}', 'with')" oncontextmenu="toggleTagFilter('${t.id}', 'without'); return false"
+      title="${n} computer${n === 1 ? '' : 's'} · ${hint}">${mark}${esc(t.name)}</button>`;
   }).join('') + (tagFilter.size ? '<button class="linkish" onclick="tagFilter.clear(); render()">Clear</button>' : '')
     + `<button class="linkish" onclick="openTags(null)" title="Make tags with your own names and colours, then put them on computers from their ⋯ menu">${tags.length ? 'Edit tags' : '+ Tags'}</button>`;
   const outdated = data.machines.filter((m) => m.online && !m.up_to_date && !m.updating).length;
@@ -564,7 +580,7 @@ async function saveNotes(e) {
 // Tags (administrator only): `data.tags` sorted by name, `m.tags` = ids.
 function tagColor(t) { return TAG_COLORS[t.color] || TAG_COLORS.grey; }
 function tagsOf(m) { return (data.tags || []).filter((t) => (m.tags || []).includes(t.id)); }
-function toggleTagFilter(id) { if (!tagFilter.delete(id)) tagFilter.add(id); render(); }
+function toggleTagFilter(id, pick) { pickTag(tagFilter, id, pick); render(); }
 // The Tags dialog: for one computer (`tagsMachine`, ticks put tags on it) or
 // just to manage them; the form below makes a new tag or changes `tagEditing`.
 let tagsMachine = null, tagEditing = null, tagColorPick = 'blue', tagConfirm = null;
