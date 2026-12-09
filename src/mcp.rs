@@ -1427,7 +1427,7 @@ fn tool_list() -> Vec<Value> {
              Events: connect / connect_failed / disconnect (secs, reason) / mode (view or control) / path (direct = peer-to-peer, or relay); what was done in a session: \
              command (command, shell, cwd) and command_done (code, secs), upload / download / mkdir (path, size, error), clipboard_in / clipboard_out (chars only), ctrl_alt_del, \
              input (key presses, clicks, typed characters and wheel steps per minute; never what was typed), \
-             stream (how the picture went, every 5 minutes and at the end: secs, pictures, kb, direct_pct + lan (direct inside one local network), video_kb / jpeg_kb / png_kb, rtt_ms / rtt_p95_ms = picture sent → acked, capture_ms / encode_ms per picture on the host, pace_fps, settings: use it to diagnose a slow session); and sign_in, sign_in_failed, screenshot, wake, update, update_all, rename, notes, tags, \
+             stream (how the picture went, every 5 minutes and at the end: secs, pictures, kb, direct_pct + lan (direct inside one local network) + relay_why (why pictures went through the relay instead), video_kb / jpeg_kb / png_kb, rtt_ms / rtt_p95_ms = picture sent → acked, capture_ms / encode_ms per picture on the host, pace_fps, settings: use it to diagnose a slow session); and sign_in, sign_in_failed, screenshot, wake, update, update_all, rename, notes, tags, \
              link_created, link_withdrawn, end_session, remove_computer, locate. For long periods use download_audit_logs and grep the files.",
             json!({
                 "computer": { "type": "string", "description": "Only this computer (name, hostname or id; ids of removed computers work too)" },

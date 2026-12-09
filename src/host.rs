@@ -803,7 +803,7 @@ pub async fn run_session(
                     Some(m) => {
                         tap.answer(&m);
                         let was_direct = direct.remote().is_some();
-                        stream_tally.sent(&m, direct.remote());
+                        stream_tally.sent(&m, direct.remote(), direct.why_not());
                         // The relay can't read `Timing` on the direct path: tell it the round trip.
                         let latency = match &m {
                             Message::Text(t) if was_direct && t.as_str().starts_with(r#"{"t":"timing""#) => {

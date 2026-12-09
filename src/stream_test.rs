@@ -994,6 +994,11 @@ pub struct StreamSummary {
     /// The automatic pace (middle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_fps: Option<f32>,
+    /// Why pictures went through the relay instead of the direct path, as
+    /// the host saw it ([`crate::direct::DirectState::why_not`]): the last
+    /// real reason, else "looking for a direct path" (the first moments).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_why: Option<String>,
     /// The viewer's settings last asked ([`quality_words`]).
     #[serde(default)]
     pub settings: String,
@@ -1019,6 +1024,7 @@ pub struct Tally {
     capture: Vec<f32>,
     encode: Vec<f32>,
     pace: Vec<f32>,
+    relay_why: Option<&'static str>,
     settings: String,
 }
 
@@ -1035,6 +1041,7 @@ impl Tally {
             capture: Vec::new(),
             encode: Vec::new(),
             pace: Vec::new(),
+            relay_why: None,
             settings: String::new(),
         }
     }
@@ -1044,11 +1051,13 @@ impl Tally {
         self.settings = quality_words(q);
     }
 
-    /// A message going to the viewer (`direct`: on the direct path, to this peer).
+    /// A message going to the viewer (`direct`: on the direct path, to this
+    /// peer; else `relay_why` says why not).
     pub fn sent(
         &mut self,
         m: &tokio_tungstenite::tungstenite::Message,
         direct: Option<std::net::SocketAddr>,
+        relay_why: Option<&'static str>,
     ) {
         use tokio_tungstenite::tungstenite::Message;
         match m {
@@ -1060,6 +1069,11 @@ impl Tally {
                 if let Some(peer) = direct {
                     self.direct_bytes += b.len() as u64;
                     self.lan |= crate::direct::is_lan(peer.ip());
+                } else if let Some(why) = relay_why
+                    && !(crate::direct::passing(why)
+                        && self.relay_why.is_some_and(|w| !crate::direct::passing(w)))
+                {
+                    self.relay_why = Some(why);
                 }
                 self.format_bytes[(h.format as usize).min(2)] += b.len() as u64;
                 self.pictures += h.is_last() as u32;
@@ -1108,6 +1122,7 @@ impl Tally {
             capture_ms: p(&self.capture, 0.5).map(|v| v.round() as u32),
             encode_ms: p(&self.encode, 0.5).map(|v| v.round() as u32),
             pace_fps: p(&self.pace, 0.5).map(round1),
+            relay_why: self.relay_why.map(str::to_string),
             settings: self.settings.clone(),
         };
         let settings = std::mem::take(&mut self.settings);
@@ -1240,10 +1255,11 @@ mod tests {
         t.sent(
             &Message::Binary(tile(TileFormat::H264, true).into()),
             lan_peer,
+            None,
         );
-        t.sent(&Message::Binary(tile(TileFormat::Png, false).into()), None);
-        t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None);
-        t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None);
+        t.sent(&Message::Binary(tile(TileFormat::Png, false).into()), None, None);
+        t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None, None);
+        t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None, None);
         let timing = serde_json::to_string(&SessionMsg::Timing {
             capture_ms: 8.0,
             encode_ms: 12.0,
@@ -1251,7 +1267,7 @@ mod tests {
             pace_fps: Some(24.0),
         })
         .unwrap();
-        t.sent(&Message::Text(timing.into()), lan_peer);
+        t.sent(&Message::Text(timing.into()), lan_peer, None);
         assert_eq!(t.take(t0 + Duration::from_secs(10), false), None, "not yet");
         let s = t.take(t0 + REPORT_EVERY, false).unwrap();
         assert_eq!((s.pictures, s.kb, s.video_kb, s.png_kb), (3, 8, 2, 6));
@@ -1263,14 +1279,14 @@ mod tests {
         assert!(s.settings.starts_with("video q60"), "{}", s.settings);
         // Started over, settings kept.
         assert_eq!(t.take(t0 + REPORT_EVERY * 3, true), None);
-        t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None);
+        t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None, None);
         assert_eq!(
             t.take(t0 + REPORT_EVERY * 3, true),
             None,
             "one stray picture"
         );
         for _ in 0..2 {
-            t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None);
+            t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None, None);
         }
         let end = t.take(t0 + REPORT_EVERY * 3, true).unwrap();
         assert_eq!(
@@ -1278,6 +1294,61 @@ mod tests {
             (3, 6, 0, false)
         );
         assert!(end.settings.starts_with("video"));
+    }
+
+    #[test]
+    fn the_report_says_why_pictures_went_through_the_relay() {
+        use tokio_tungstenite::tungstenite::Message;
+        let t0 = Instant::now();
+        let pic = || {
+            Message::Binary(
+                crate::proto::TileHeader {
+                    monitor: 0,
+                    format: TileFormat::H264,
+                    flags: crate::proto::FLAG_LAST,
+                    frame_w: 10,
+                    frame_h: 10,
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 10,
+                    seq: 1,
+                }
+                .encode(&[0u8; 100])
+                .into(),
+            )
+        };
+        let peer = Some("203.0.113.5:4000".parse().unwrap());
+        let looking = Some("looking for a direct path");
+        let strict = Some("the viewer is behind a strict NAT");
+        let mut t = Tally::new(t0);
+        // All direct: nothing to explain (a reason given meanwhile is stale).
+        for _ in 0..3 {
+            t.sent(&pic(), peer, None);
+        }
+        let s = t.take(t0, true).unwrap();
+        assert_eq!((s.direct_pct, s.relay_why), (100, None));
+        // The first moments go through the relay while looking, then the
+        // real reason is found: that one is reported, and stays.
+        t.sent(&pic(), None, looking);
+        t.sent(&pic(), None, strict);
+        t.sent(&pic(), None, looking); // the next attempt starts
+        let s = t.take(t0, true).unwrap();
+        assert_eq!(s.relay_why.as_deref(), strict);
+        // Only the start went through the relay: that is what it says.
+        t.sent(&pic(), None, looking);
+        t.sent(&pic(), peer, None);
+        t.sent(&pic(), peer, None);
+        let s = t.take(t0, true).unwrap();
+        assert_eq!(s.relay_why.as_deref(), looking);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["relay_why"], "looking for a direct path");
+        // Text messages never count.
+        for _ in 0..3 {
+            t.sent(&pic(), peer, None);
+        }
+        t.sent(&Message::Text("{}".into()), None, strict);
+        assert_eq!(t.take(t0, true).unwrap().relay_why, None);
     }
 
     /// A whole test against the in-process demo computer: pictures come,

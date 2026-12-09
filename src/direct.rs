@@ -636,6 +636,15 @@ pub struct DirectState {
 }
 
 const LOOKING: &str = "looking for a direct path";
+/// The host has its address but the viewer's offer hasn't come: the viewer
+/// found no UDP way to the relay (or gave up before offering).
+const NO_OFFER: &str = "no offer from the viewer (no UDP connection to the server there?)";
+
+/// A reason that only holds while an attempt is still under way: a report
+/// prefers any other ([`crate::stream_test::Tally`]).
+pub fn passing(why: &str) -> bool {
+    why == LOOKING || why == NO_OFFER
+}
 
 impl DirectState {
     pub fn new(viewer: bool) -> (DirectState, tokio::sync::mpsc::UnboundedReceiver<Event>) {
@@ -707,6 +716,8 @@ impl DirectState {
             } else {
                 "the remote computer is behind a strict NAT"
             });
+        } else if !self.viewer && self.peer.is_none() && self.why_not == Some(LOOKING) {
+            self.why_not = Some(NO_OFFER);
         }
         let offer = SessionMsg::DirectOffer {
             fp: ep.fingerprint.clone(),
@@ -749,6 +760,9 @@ impl DirectState {
             self.bind();
         }
         addrs.truncate(MAX_ADDRS);
+        if self.why_not == Some(NO_OFFER) {
+            self.why_not = Some(LOOKING);
+        }
         if hard_nat {
             self.why_not = Some(if self.viewer {
                 "the remote computer is behind a strict NAT"
@@ -1197,6 +1211,27 @@ mod tests {
         v.allowed("http://127.0.0.1:1", port, vec![]);
         h.allowed("http://127.0.0.1:1", port, vec![]);
         (Side { st: v, ev: vev }, Side { st: h, ev: hev })
+    }
+
+    #[tokio::test]
+    async fn the_host_says_when_the_viewer_never_offered() {
+        let (mut v, mut h) = pair().await;
+        assert_eq!(h.st.why_not(), Some(LOOKING));
+        let Some(Event::Bound(n, ep)) = h.ev.recv().await else { panic!() };
+        let host_offer = h.st.bound(n, ep).expect("the host offers too");
+        assert!(matches!(host_offer, SessionMsg::DirectOffer { .. }));
+        // Nothing from the viewer yet (e.g. it has no UDP way to the relay).
+        assert_eq!(h.st.why_not(), Some(NO_OFFER));
+        assert!(passing(NO_OFFER) && passing(LOOKING));
+        assert!(!passing("no direct path found (firewall or NAT)"));
+        // Its offer comes: still trying, and then both get there.
+        let Some(Event::Bound(n, ep)) = v.ev.recv().await else { panic!() };
+        let viewer_offer = v.st.bound(n, ep).unwrap();
+        assert_eq!(deliver(&mut h.st, viewer_offer), None);
+        assert_eq!(h.st.why_not(), Some(LOOKING));
+        assert_eq!(deliver(&mut v.st, host_offer), None);
+        pump(&mut v, &mut h, both_direct).await;
+        assert_eq!(h.st.why_not(), None);
     }
 
     fn both_direct(v: &DirectState, h: &DirectState) -> bool {

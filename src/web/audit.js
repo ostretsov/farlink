@@ -78,6 +78,7 @@ function describe(e) {
       e.chars && plural(e.chars, 'typed character'), e.scrolls && plural(e.scrolls, 'wheel step')].filter(Boolean).join(', ')];
     case 'stream': return ['Picture', '', [
       `${e.secs} s`, `${e.pictures} pictures`, `${e.kb} KB`, `${e.direct_pct}% direct${e.direct_pct ? (e.lan ? ' (LAN)' : ' (internet)') : ''}`,
+      e.relay_why && `relay: ${esc(e.relay_why)}`,
       `video ${e.video_kb} KB · JPEG ${e.jpeg_kb} KB · PNG ${e.png_kb} KB`,
       e.rtt_ms != null && `round trip ${e.rtt_ms} ms (worst ${e.rtt_p95_ms} ms)`,
       e.capture_ms != null && `read ${e.capture_ms} ms + compress ${e.encode_ms} ms per picture`,

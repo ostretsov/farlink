@@ -953,6 +953,7 @@ mod tests {
                 capture_ms: Some(10),
                 encode_ms: Some(12),
                 pace_fps: Some(20.0),
+                relay_why: Some("no direct path found (firewall or NAT)".into()),
                 settings: "video q60 100% ≤30fps auto colour optimised".into(),
             }),
         ];

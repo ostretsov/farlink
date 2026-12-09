@@ -913,6 +913,7 @@ async fn stream_tests_measure_save_and_are_reported() {
         for e in &stream {
             assert!(e["pictures"].as_u64().unwrap() >= 3 && e["kb"].as_u64().unwrap() > 0, "{e}");
             assert_eq!((&e["client"], &e["direct_pct"]), (&json!("mcp"), &json!(0)), "{e}");
+            assert!(e["relay_why"].is_string(), "relay only: the host says why: {e}");
             assert!(e["capture_ms"].is_u64() && e["rtt_ms"].is_u64(), "{e}");
         }
         let _ = std::fs::remove_dir_all(dir);
