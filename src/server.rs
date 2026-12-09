@@ -4168,6 +4168,81 @@ async fn ws_guest(
     })
 }
 
+/// Ends a person's control session nobody has used for a while
+/// (`ServerConfig.person_idle_secs`). Use = mouse/keyboard input or a file
+/// request seen on the relay, or any helper report of what was done
+/// (`SessionMsg::Audit`, sent on the relay socket on either path: input is
+/// reported once a minute). Watching only, or a view-only session, never
+/// ends it; switching to control starts the clock again.
+#[derive(Debug, Clone)]
+pub struct IdleWatch {
+    limit: Option<Duration>,
+    last: Instant,
+}
+
+impl IdleWatch {
+    /// `limit`: `None` = never ends (administrators, links, setting 0).
+    pub fn new(limit: Option<Duration>, now: Instant) -> IdleWatch {
+        IdleWatch { limit, last: now }
+    }
+
+    pub fn used(&mut self, now: Instant) {
+        self.last = self.last.max(now);
+    }
+
+    /// Has the session been unused (and in control) for too long?
+    pub fn expired(&self, now: Instant, view_only: bool) -> bool {
+        !view_only
+            && self
+                .limit
+                .is_some_and(|l| now.saturating_duration_since(self.last) >= l)
+    }
+
+    /// How often to look: often enough to end it within ~1/10 of the limit.
+    pub fn check_every(&self) -> Duration {
+        self.limit
+            .map(|l| (l / 10).clamp(Duration::from_millis(50), Duration::from_secs(30)))
+            .unwrap_or(Duration::from_secs(3600))
+    }
+
+    /// Why the session ended, for the viewer and the audit log.
+    pub fn reason(&self) -> String {
+        let secs = self.limit.map(|l| l.as_secs()).unwrap_or(0);
+        let span = if secs >= 3600 && secs % 3600 == 0 {
+            match secs / 3600 {
+                1 => "1 hour".to_string(),
+                h => format!("{h} hours"),
+            }
+        } else if secs >= 60 && secs % 60 == 0 {
+            match secs / 60 {
+                1 => "1 minute".to_string(),
+                m => format!("{m} minutes"),
+            }
+        } else {
+            format!("{secs} seconds")
+        };
+        format!("Disconnected: the remote computer was not used for {span}")
+    }
+}
+
+/// Does this viewer message count as using the computer? Mouse clicks,
+/// keys, typed text, scrolling (what [`crate::audit::InputTally`] counts;
+/// a pointer that only moves doesn't) and file requests.
+pub fn viewer_message_is_use(text: &str) -> bool {
+    if !(text.starts_with(r#"{"t":"input""#) || text.starts_with(r#"{"t":"fs_"#)) {
+        return false;
+    }
+    match serde_json::from_str::<SessionMsg>(text) {
+        Ok(SessionMsg::Input { event }) => {
+            let mut t = crate::audit::InputTally::default();
+            t.count(&event);
+            t.take().is_some()
+        }
+        Ok(m) => m.is_file_request(),
+        Err(_) => false,
+    }
+}
+
 async fn send_closed(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>, reason: &str) {
     let m = SessionMsg::Closed {
         reason: reason.to_string(),
@@ -4241,6 +4316,10 @@ async fn viewer_loop(
     let locked = grant.is_some() && view_only;
     // The remote shell: administrators only (no user, no temporary link).
     let shell = grant.is_none() && admin;
+    // A person's control session ends after a while unused.
+    let person = grant.is_none() && !admin && user.is_some();
+    let idle_limit = (person && r.cfg.person_idle_secs > 0)
+        .then(|| Duration::from_secs(r.cfg.person_idle_secs));
     let mut view_only = view_only;
     let (session_id, host, mut kill) = match r
         .open_session(&machine, view_only, shell, grant, user, who, mcp, by)
@@ -4305,6 +4384,10 @@ async fn viewer_loop(
     }
     let view_only_now = Arc::new(std::sync::atomic::AtomicBool::new(view_only));
     let down_view_only = view_only_now.clone();
+    let idle = Arc::new(std::sync::Mutex::new(IdleWatch::new(idle_limit, Instant::now())));
+    let down_idle = idle.clone();
+    let mut idle_check = tokio::time::interval(idle.lock().unwrap().check_every());
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Pictures (host → viewer) flow in their own task: a big picture on its
     // way to a slow viewer never holds up mouse, keys and acks going back.
     let (to_viewer, mut to_viewer_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -4324,6 +4407,10 @@ async fn viewer_loop(
                             && t.as_str().starts_with(r#"{"t":"audit""#)
                         {
                             if let Ok(SessionMsg::Audit { action }) = serde_json::from_str(t.as_str()) {
+                                // Done on the computer (either path): it is in use.
+                                if !matches!(action, crate::audit::Action::Stream(_)) {
+                                    down_idle.lock().unwrap().used(Instant::now());
+                                }
                                 let mut e = down_entry(action.event());
                                 e.details = action.details();
                                 down_r.audit.record(e);
@@ -4401,6 +4488,8 @@ async fn viewer_loop(
                         let next = want || locked;
                         if next != view_only {
                             view_only = next;
+                            // Taking control starts the unused clock again.
+                            idle.lock().unwrap().used(Instant::now());
                             view_only_now.store(view_only, std::sync::atomic::Ordering::Relaxed);
                             if let Some(e) = r.sessions.lock().unwrap().get_mut(&session_id) {
                                 e.view.view_only = view_only;
@@ -4414,14 +4503,20 @@ async fn viewer_loop(
                         let _ = to_viewer.send(mode(view_only));
                         continue;
                     }
+                    if !view_only && viewer_message_is_use(t.as_str()) {
+                        idle.lock().unwrap().used(Instant::now());
+                    }
                     if viewer_message_allowed(t.as_str(), view_only, shell) && hs.send(Message::Text(t)).await.is_err() {
                         break "The remote computer disconnected".to_string();
                     }
                 }
                 // Uploaded file pieces: control sessions only.
                 Some(Ok(Message::Binary(b))) => {
-                    if !view_only && crate::proto::FileChunk::decode(&b).is_some() && hs.send(Message::Binary(b)).await.is_err() {
-                        break "The remote computer disconnected".to_string();
+                    if !view_only && crate::proto::FileChunk::decode(&b).is_some() {
+                        idle.lock().unwrap().used(Instant::now());
+                        if hs.send(Message::Binary(b)).await.is_err() {
+                            break "The remote computer disconnected".to_string();
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break String::new(),
@@ -4433,6 +4528,12 @@ async fn viewer_loop(
                 break reason;
             },
             _ = viewer_gone.notified() => break String::new(),
+            _ = idle_check.tick(), if idle_limit.is_some() => {
+                let watch = idle.lock().unwrap().clone();
+                if watch.expired(Instant::now(), view_only) {
+                    break watch.reason();
+                }
+            },
             _ = kill.changed() => {
                 break kill.borrow().clone().unwrap_or_else(|| "Session ended".into());
             }
@@ -4492,6 +4593,85 @@ async fn viewer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unused_control_session_expires_after_the_limit() {
+        let t0 = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let mut w = IdleWatch::new(Some(hour), t0);
+        assert!(!w.expired(t0 + hour - Duration::from_secs(1), false));
+        assert!(w.expired(t0 + hour, false));
+        assert!(
+            !w.expired(t0 + hour * 5, true),
+            "view-only sessions are never ended"
+        );
+        // Used half way: the hour starts again.
+        w.used(t0 + hour / 2);
+        assert!(!w.expired(t0 + hour, false));
+        assert!(w.expired(t0 + hour + hour / 2, false));
+        // An older time never winds the clock back.
+        w.used(t0);
+        assert!(!w.expired(t0 + hour, false));
+        assert_eq!(
+            w.reason(),
+            "Disconnected: the remote computer was not used for 1 hour"
+        );
+        // No limit (administrators, links, setting 0): never.
+        let never = IdleWatch::new(None, t0);
+        assert!(!never.expired(t0 + hour * 1000, false));
+    }
+
+    #[test]
+    fn the_idle_check_is_frequent_enough_and_the_reason_readable() {
+        let t0 = Instant::now();
+        let w = |secs| IdleWatch::new(Some(Duration::from_secs(secs)), t0);
+        assert_eq!(w(3600).check_every(), Duration::from_secs(30));
+        assert_eq!(w(2).check_every(), Duration::from_millis(200));
+        assert_eq!(
+            IdleWatch::new(Some(Duration::from_millis(100)), t0).check_every(),
+            Duration::from_millis(50)
+        );
+        assert!(w(7200).reason().ends_with("for 2 hours"));
+        assert!(w(1800).reason().ends_with("for 30 minutes"));
+        assert!(w(60).reason().ends_with("for 1 minute"));
+        assert!(w(90).reason().ends_with("for 90 seconds"));
+    }
+
+    #[test]
+    fn clicks_keys_text_scrolls_and_files_count_as_use_a_moving_pointer_not() {
+        use crate::proto::{InputEvent as I, MouseButton};
+        let input = |event| serde_json::to_string(&SessionMsg::Input { event }).unwrap();
+        let is_use = |m: &SessionMsg| viewer_message_is_use(&serde_json::to_string(m).unwrap());
+        assert!(viewer_message_is_use(&input(I::Key { key: "a".into(), down: true })));
+        assert!(!viewer_message_is_use(&input(I::Key { key: "a".into(), down: false })));
+        assert!(viewer_message_is_use(&input(I::Text { text: "hi".into() })));
+        assert!(viewer_message_is_use(&input(I::Scroll { dx: 0.0, dy: 1.0 })));
+        assert!(viewer_message_is_use(&input(I::MouseButton {
+            mon: 0,
+            x: 0.5,
+            y: 0.5,
+            button: MouseButton::Left,
+            down: true,
+        })));
+        assert!(!viewer_message_is_use(&input(I::MouseMove { mon: 0, x: 0.1, y: 0.2 })));
+        assert!(is_use(&SessionMsg::FsList { req: 1, path: "/".into() }));
+        assert!(!is_use(&SessionMsg::Watch { monitors: vec![0] }));
+        assert!(!is_use(&SessionMsg::Refresh));
+        assert!(!viewer_message_is_use("not json"));
+    }
+
+    #[test]
+    fn people_are_disconnected_after_an_hour_by_default() {
+        assert_eq!(ServerConfig::default().person_idle_secs, 3600);
+        let old: ServerConfig = serde_json::from_value(serde_json::json!({
+            "public_url": "https://rd.example.com",
+            "bind": "127.0.0.1:8470",
+            "data_dir": "/tmp/x",
+            "releases_dir": "/tmp/x/releases",
+        }))
+        .unwrap();
+        assert_eq!(old.person_idle_secs, 3600, "settings files from before");
+    }
 
     #[test]
     fn users_see_the_system_in_plain_words() {

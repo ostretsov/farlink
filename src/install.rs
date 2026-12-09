@@ -620,6 +620,7 @@ pub fn server_linux_plan(
         extra_stun_servers: crate::config::default_extra_stun(),
         agent_ping: None,
         audit: Default::default(),
+        person_idle_secs: 3600,
     };
     let mut steps = vec![
         Step::Mkdir("/opt/farlink-server".into()),

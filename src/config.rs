@@ -452,6 +452,15 @@ pub struct ServerConfig {
     /// (`max_mb`, default 50) and age (`keep_days`, 0 = no age limit).
     #[serde(default)]
     pub audit: crate::audit::AuditSettings,
+    /// A person's (role User) control session with no mouse/keyboard use or
+    /// file transfer for this long is ended by the relay, so nobody stays
+    /// connected to a computer for days. 0 = never. Default 3600 (1 hour).
+    #[serde(default = "default_person_idle_secs")]
+    pub person_idle_secs: u64,
+}
+
+fn default_person_idle_secs() -> u64 {
+    3600
 }
 
 fn default_stun_port() -> u16 {
@@ -501,6 +510,7 @@ impl Default for ServerConfig {
             extra_stun_servers: default_extra_stun(),
             agent_ping: None,
             audit: Default::default(),
+            person_idle_secs: default_person_idle_secs(),
         }
     }
 }

@@ -1748,6 +1748,7 @@ async fn https_with_certificate_files() {
         extra_stun_servers: Vec::new(),
         agent_ping: None,
         audit: Default::default(),
+        ..Default::default()
     };
     let (relay, _) = Relay::new(cfg).unwrap();
     let tls_listener = farlink::tls::listen(listener, &tls, &dir).unwrap();
@@ -6316,4 +6317,167 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
     }
     assert!(synced);
     assert_eq!(s.relay.activity_history.read(&pc, now).await, Some(vec![]));
+}
+
+/// Waits for the relay to end the session; its reason.
+async fn closed_reason(viewer: &mut Ws, within: Duration) -> Option<String> {
+    tokio::time::timeout(within, async {
+        loop {
+            match viewer.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(SessionMsg::Closed { reason }) = serde_json::from_str(&t) {
+                        return reason;
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => return "socket closed without a reason".to_string(),
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_unused_control_session_is_ended() {
+    let s = start_server_with(|c| c.person_idle_secs = 2).await;
+    let limit = Duration::from_secs(2);
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(
+                serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
+            )
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let enroll = created["install_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (mut agent, pc, secret) = fake_host_with(&s, &enroll, "ANNA-PC").await;
+    let anna = mine_token(&s).await;
+    let open = |path: String| {
+        let url = s.ws(&path);
+        tokio::spawn(async move { connect_async(url).await.unwrap().0 })
+    };
+    let key = SessionMsg::Input {
+        event: farlink::proto::InputEvent::Key {
+            key: "a".into(),
+            down: true,
+        },
+    };
+    let moved = SessionMsg::Input {
+        event: farlink::proto::InputEvent::MouseMove {
+            mon: 0,
+            x: 0.5,
+            y: 0.5,
+        },
+    };
+
+    // 1. Her keys keep it open past the limit; a moving pointer alone doesn't.
+    let task = open(format!("/ws/view/{pc}?token={anna}"));
+    let (host, view_only) = accept_session(&s, &mut agent, &pc, &secret).await;
+    assert!(!view_only);
+    let mut viewer = task.await.unwrap();
+    for _ in 0..8 {
+        send(&mut viewer, &key).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        closed_reason(&mut viewer, Duration::from_millis(100)).await.is_none(),
+        "typing for twice the limit: still open"
+    );
+    let last_key = std::time::Instant::now();
+    for _ in 0..3 {
+        send(&mut viewer, &moved).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let reason = closed_reason(&mut viewer, limit * 2)
+        .await
+        .expect("an unused session is ended");
+    let after = last_key.elapsed();
+    assert!(
+        after >= limit - Duration::from_millis(700) && after < limit + Duration::from_secs(1),
+        "ended about the limit after the last key, pointer moves ignored: {after:?}"
+    );
+    assert_eq!(
+        reason,
+        "Disconnected: the remote computer was not used for 2 seconds"
+    );
+    drop(host);
+
+    // 2. On the direct path the relay sees only the helper's reports of input:
+    // they keep it open too.
+    let task = open(format!("/ws/view/{pc}?token={anna}"));
+    let (mut host, _) = accept_session(&s, &mut agent, &pc, &secret).await;
+    let mut viewer = task.await.unwrap();
+    for _ in 0..8 {
+        let action = farlink::audit::Action::Input {
+            keys: 3,
+            clicks: 1,
+            chars: 0,
+            scrolls: 0,
+        };
+        send(&mut host, &SessionMsg::Audit { action }).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        closed_reason(&mut viewer, Duration::from_millis(100)).await.is_none(),
+        "in use on the computer: still open"
+    );
+    let reason = closed_reason(&mut viewer, limit * 2)
+        .await
+        .expect("ended once the reports stop");
+    assert!(reason.contains("not used"), "{reason}");
+    drop(host);
+
+    // 3. Watching only (view-only) is never ended; taking control starts the clock.
+    let task = open(format!("/ws/view/{pc}?token={anna}&view_only=1"));
+    let (host, view_only) = accept_session(&s, &mut agent, &pc, &secret).await;
+    assert!(view_only);
+    let mut viewer = task.await.unwrap();
+    assert!(
+        closed_reason(&mut viewer, limit + Duration::from_secs(1)).await.is_none(),
+        "view-only stays"
+    );
+    send(&mut viewer, &SessionMsg::SetViewOnly { view_only: false }).await;
+    let started = std::time::Instant::now();
+    let reason = closed_reason(&mut viewer, limit * 2)
+        .await
+        .expect("in control and unused: ended");
+    assert!(reason.contains("not used"), "{reason}");
+    assert!(
+        started.elapsed() >= limit - Duration::from_millis(100),
+        "the clock started when she took control"
+    );
+    drop(host);
+
+    // 4. The administrator's sessions are never ended for being unused.
+    let task = open(format!("/ws/view/{pc}?token={}", s.admin));
+    let (_host, _) = accept_session(&s, &mut agent, &pc, &secret).await;
+    let mut viewer = task.await.unwrap();
+    assert!(
+        closed_reason(&mut viewer, limit + Duration::from_secs(1)).await.is_none(),
+        "administrators stay"
+    );
+
+    // The audit log says why each of hers ended.
+    let audit_dir = s.relay.cfg.data_dir.join("audit");
+    let text: String = std::fs::read_dir(&audit_dir)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+        .collect();
+    let ended = text
+        .lines()
+        .filter(|l| l.contains(r#""event":"disconnect""#) && l.contains("not used for 2 seconds"))
+        .count();
+    assert_eq!(ended, 3, "{text}");
 }
