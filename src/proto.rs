@@ -535,6 +535,13 @@ pub enum AgentMsg {
     /// (`crate::activity_history`), oldest first; slots kept while the relay
     /// was out of reach come on the next connection. Older relays ignore it.
     ActivitySlots { slots: Vec<crate::activity::Slot> },
+    /// host -> relay: seconds each program's window was in the foreground
+    /// while the person here worked, per day (`crate::app_usage`): what was
+    /// added since the last one, every minute; kept while the relay was out
+    /// of reach. Older relays ignore it.
+    AppUsage {
+        times: Vec<crate::app_usage::AppTime>,
+    },
     /// host -> relay: the health of the computer's physical disks
     /// (`crate::disk_health`), on connecting and after every new check
     /// (Windows helpers, every 6 h). Older relays ignore it.

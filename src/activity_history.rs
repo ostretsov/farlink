@@ -21,6 +21,7 @@
 //! day, and `quietest` the start of the calmest [`QUIET_SLOTS`] stretch of it.
 
 use crate::activity::{SLOT_SECS, Slot};
+use crate::app_usage::AppTime;
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -50,8 +51,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 const QUEUE: usize = 2048;
 /// At most this many slots are taken from one message.
 const MAX_SLOTS_PER_MESSAGE: usize = 2 * crate::activity::MAX_UNSENT_SLOTS;
-/// Version of the tables (`PRAGMA user_version`); another one = start again.
-const SCHEMA_VERSION: i64 = 1;
+/// Version of the tables (`PRAGMA user_version`); another one = start again
+/// (1 = slots only: the `apps` table is added to it).
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS slots (
         machine TEXT NOT NULL,
@@ -63,6 +65,17 @@ const SCHEMA: &str = "
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS slots_by_start ON slots (start);
 ";
+/// Time in the foreground per program and day (`crate::app_usage`).
+const APPS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS apps (
+        machine TEXT NOT NULL,
+        day INTEGER NOT NULL,
+        exe TEXT NOT NULL,
+        secs INTEGER NOT NULL,
+        PRIMARY KEY (machine, day, exe)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS apps_by_day ON apps (day);
+";
 
 enum Cmd {
     Record {
@@ -73,6 +86,15 @@ enum Cmd {
         machine: String,
         since: u64,
         reply: oneshot::Sender<Option<Vec<Slot>>>,
+    },
+    RecordApps {
+        machine: String,
+        times: Vec<AppTime>,
+    },
+    ReadApps {
+        machine: String,
+        since_day: i64,
+        reply: oneshot::Sender<Option<Vec<AppTime>>>,
     },
     Forget(String),
     Prune(u64),
@@ -139,6 +161,34 @@ impl History {
         let cmd = Cmd::Read {
             machine: machine.to_string(),
             since: cutoff(now),
+            reply,
+        };
+        if !self.send(cmd) {
+            return None;
+        }
+        tokio::time::timeout(QUERY_TIMEOUT, rx).await.ok()?.ok()?
+    }
+
+    /// Adds the foreground time a helper sent (`crate::app_usage`; checked
+    /// and trimmed first).
+    pub fn record_apps(&self, machine: &str, times: Vec<AppTime>, now: u64) {
+        let times = crate::app_usage::clean(times, now);
+        if !times.is_empty() {
+            self.send(Cmd::RecordApps {
+                machine: machine.to_string(),
+                times,
+            });
+        }
+    }
+
+    /// The foreground time of one computer of the last
+    /// [`crate::app_usage::KEEP_DAYS`], by day; `None` when the database
+    /// can't answer (now).
+    pub async fn read_apps(&self, machine: &str, now: u64) -> Option<Vec<AppTime>> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = Cmd::ReadApps {
+            machine: machine.to_string(),
+            since_day: crate::app_usage::first_kept_day(now),
             reply,
         };
         if !self.send(cmd) {
@@ -224,6 +274,14 @@ fn run(mut db: Db, rx: Receiver<Cmd>) {
                 reply,
             } => {
                 let _ = reply.send(db.read(&machine, since));
+            }
+            Cmd::RecordApps { machine, times } => db.record_apps(&machine, &times),
+            Cmd::ReadApps {
+                machine,
+                since_day,
+                reply,
+            } => {
+                let _ = reply.send(db.read_apps(&machine, since_day));
             }
             Cmd::Forget(machine) => db.forget(&machine),
             Cmd::Prune(now) => db.prune(now),
@@ -341,16 +399,56 @@ impl Db {
         })
     }
 
+    fn record_apps(&mut self, machine: &str, times: &[AppTime]) {
+        self.with("saving program times", |c| {
+            let t = c.transaction()?;
+            {
+                // Helpers send what was added since they last sent.
+                let mut put = t.prepare_cached(
+                    "INSERT INTO apps (machine, day, exe, secs) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (machine, day, exe) DO UPDATE SET
+                       secs = min(secs + excluded.secs, 86400)",
+                )?;
+                for a in times {
+                    put.execute(rusqlite::params![machine, a.day, a.exe, a.secs as i64])?;
+                }
+            }
+            t.commit()
+        });
+    }
+
+    fn read_apps(&mut self, machine: &str, since_day: i64) -> Option<Vec<AppTime>> {
+        self.with("reading program times", |c| {
+            let mut q = c.prepare_cached(
+                "SELECT day, exe, secs FROM apps
+                 WHERE machine = ?1 AND day >= ?2 ORDER BY day, exe",
+            )?;
+            let rows = q.query_map(rusqlite::params![machine, since_day], |r| {
+                Ok(AppTime {
+                    day: r.get(0)?,
+                    exe: r.get(1)?,
+                    secs: r.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     fn forget(&mut self, machine: &str) {
         self.with("forgetting a computer", |c| {
-            c.execute("DELETE FROM slots WHERE machine = ?1", [machine])
+            c.execute("DELETE FROM slots WHERE machine = ?1", [machine])?;
+            c.execute("DELETE FROM apps WHERE machine = ?1", [machine])
                 .map(|_| ())
         });
     }
 
     fn prune(&mut self, now: u64) {
         self.with("deleting old slots", |c| {
-            let n = c.execute("DELETE FROM slots WHERE start < ?1", [cutoff(now) as i64])?;
+            let n = c.execute("DELETE FROM slots WHERE start < ?1", [cutoff(now) as i64])?
+                + c.execute(
+                    "DELETE FROM apps WHERE day < ?1",
+                    [crate::app_usage::first_kept_day(now)],
+                )?;
             if n > 0 {
                 log::debug!("activity history: {n} old slots deleted");
                 // Give the freed pages back (auto_vacuum = INCREMENTAL): each
@@ -398,6 +496,13 @@ fn open_existing(path: &Path) -> Result<Connection> {
     match version {
         0 => {
             c.execute_batch(SCHEMA).context("making the tables")?;
+            c.execute_batch(APPS_SCHEMA).context("making the tables")?;
+            c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        // Made before program times were kept: the slots stay.
+        1 => {
+            c.execute_batch(APPS_SCHEMA)
+                .context("adding the program table")?;
             c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         SCHEMA_VERSION => {}
@@ -952,6 +1057,87 @@ mod tests {
             .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, 2, "INCREMENTAL");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn app(day: i64, exe: &str, secs: u32) -> AppTime {
+        AppTime {
+            day,
+            exe: exe.into(),
+            secs,
+        }
+    }
+
+    #[tokio::test]
+    async fn program_times_add_up_and_go_with_their_computer() {
+        let now = crate::util::now_secs();
+        let today = (now / DAY) as i64;
+        let dir = temp();
+        let h = History::open(dir.join(FILE));
+        h.record_apps(
+            "pc1",
+            vec![app(today, "outlook.exe", 60), app(today, "chrome.exe", 5)],
+            now,
+        );
+        h.record_apps("pc1", vec![app(today, "outlook.exe", 40)], now);
+        h.record_apps("pc1", vec![app(today - 1, "outlook.exe", 10)], now);
+        h.record_apps("pc2", vec![app(today, "excel.exe", 7)], now);
+        // Days past the 60 kept never get in.
+        h.record_apps("pc1", vec![app(today - 200, "old.exe", 7)], now);
+        assert!(settled(&h).await);
+        assert_eq!(
+            h.read_apps("pc1", now).await.unwrap(),
+            vec![
+                app(today - 1, "outlook.exe", 10),
+                app(today, "chrome.exe", 5),
+                app(today, "outlook.exe", 100)
+            ]
+        );
+        // Two months later yesterday's are gone, today's still there.
+        h.record("pc1", vec![slot(now - now % SLOT_SECS, 0, 3)], now);
+        h.prune(now + crate::app_usage::KEEP_DAYS as u64 * DAY);
+        assert!(settled(&h).await);
+        let later = h
+            .read_apps("pc1", now + crate::app_usage::KEEP_DAYS as u64 * DAY)
+            .await
+            .unwrap();
+        assert_eq!(later.len(), 2, "{later:?}");
+        assert!(later.iter().all(|a| a.day == today));
+        h.forget("pc1");
+        assert!(settled(&h).await);
+        assert_eq!(h.read_apps("pc1", now).await.unwrap(), vec![]);
+        assert_eq!(h.read("pc1", now).await.unwrap(), vec![]);
+        assert_eq!(h.read_apps("pc2", now).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_program_times_keeps_its_slots() {
+        let t0 = recent();
+        let dir = temp();
+        let path = dir.join(FILE);
+        {
+            // What version 1 made.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute(
+                "INSERT INTO slots (machine, start, utc_offset, mouse, keys) VALUES ('pc1', ?1, 0, 0, 9)",
+                [t0 as i64],
+            )
+            .unwrap();
+        }
+        let h = History::open(path.clone());
+        let now = t0 + DAY;
+        h.record_apps("pc1", vec![app((t0 / DAY) as i64, "outlook.exe", 30)], now);
+        assert!(settled(&h).await);
+        assert_eq!(h.read("pc1", now).await.unwrap(), vec![slot(t0, 0, 9)]);
+        assert_eq!(h.read_apps("pc1", now).await.unwrap().len(), 1);
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
         let _ = std::fs::remove_dir_all(dir);
     }
 

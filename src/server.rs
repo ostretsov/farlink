@@ -85,9 +85,13 @@ fn with_header(html: &str, active: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n    ");
-    html.replacen("<!--header-->", &HEADER_HTML
+    html.replacen(
+        "<!--header-->",
+        &HEADER_HTML
             .replace("<!--nav-->", &nav)
-            .replace("<!--version-->", crate::VERSION), 1)
+            .replace("<!--version-->", crate::VERSION),
+        1,
+    )
 }
 
 /// The admin page (Computers, Users and Version are its parts) and the log pages.
@@ -1252,6 +1256,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/machines/{id}/ups-test", post(api_ups_test))
         .route("/api/machines/{id}/uninstall", post(api_uninstall))
         .route("/api/machines/{id}/activity", get(api_activity_history))
+        .route("/api/machines/{id}/apps", get(api_app_usage))
         .route("/api/machines/update-all", post(api_update_all))
         .route("/api/locate", post(api_locate))
         .route(
@@ -3404,8 +3409,6 @@ async fn api_power(
     }
 }
 
-/// Start the UPS self-test of a computer (administrators only). Audited
-/// (`ups_test`) whether or not it started.
 /// When a computer was used, day by day (`crate::activity_history`;
 /// administrators only, like the live activity). 503 while the history
 /// can't be read.
@@ -3435,6 +3438,43 @@ async fn api_activity_history(
     }
 }
 
+#[derive(Deserialize)]
+struct AppsQuery {
+    days: Option<u32>,
+}
+
+/// Which programs a computer's person used over the last `days` days
+/// (`crate::app_usage`; administrators only). 503 while it can't be read.
+async fn api_app_usage(
+    State(r): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<AppsQuery>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    if !r.read_store(|s| s.machines.contains_key(&id)) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "Unknown computer"})),
+        )
+            .into_response();
+    }
+    let now = now_secs();
+    let days = q.days.unwrap_or(crate::app_usage::KEEP_DAYS as u32);
+    match r.activity_history.read_apps(&id, now).await {
+        Some(times) => Json(crate::app_usage::summarize(&times, now, days)).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "The programs used can't be read right now"})),
+        )
+            .into_response(),
+    }
+}
+
+/// Start the UPS self-test of a computer (administrators only). Audited
+/// (`ups_test`) whether or not it started.
 async fn api_ups_test(
     State(r): State<Shared>,
     ext: axum::http::Extensions,
@@ -3968,6 +4008,11 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
                             r.activity_history.record(&id, slots, now_secs());
                         }
                     }
+                    Ok(AgentMsg::AppUsage { times }) => {
+                        if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
+                            r.activity_history.record_apps(&id, times, now_secs());
+                        }
+                    }
                     Ok(AgentMsg::DiskHealth { disks }) => {
                         if r.agents.lock().unwrap().get(&id).is_some_and(|a| a.conn == conn) {
                             let bad = disks.iter().filter(|d| d.health != crate::disk_health::Health::Healthy).count();
@@ -4320,8 +4365,8 @@ async fn viewer_loop(
     let shell = grant.is_none() && admin;
     // A person's control session ends after a while unused.
     let person = grant.is_none() && !admin && user.is_some();
-    let idle_limit = (person && r.cfg.person_idle_secs > 0)
-        .then(|| Duration::from_secs(r.cfg.person_idle_secs));
+    let idle_limit =
+        (person && r.cfg.person_idle_secs > 0).then(|| Duration::from_secs(r.cfg.person_idle_secs));
     let mut view_only = view_only;
     let (session_id, host, mut kill) = match r
         .open_session(&machine, view_only, shell, grant, user, who, mcp, by)
@@ -4386,7 +4431,10 @@ async fn viewer_loop(
     }
     let view_only_now = Arc::new(std::sync::atomic::AtomicBool::new(view_only));
     let down_view_only = view_only_now.clone();
-    let idle = Arc::new(std::sync::Mutex::new(IdleWatch::new(idle_limit, Instant::now())));
+    let idle = Arc::new(std::sync::Mutex::new(IdleWatch::new(
+        idle_limit,
+        Instant::now(),
+    )));
     let down_idle = idle.clone();
     let mut idle_check = tokio::time::interval(idle.lock().unwrap().check_every());
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4644,10 +4692,19 @@ mod tests {
         use crate::proto::{InputEvent as I, MouseButton};
         let input = |event| serde_json::to_string(&SessionMsg::Input { event }).unwrap();
         let is_use = |m: &SessionMsg| viewer_message_is_use(&serde_json::to_string(m).unwrap());
-        assert!(viewer_message_is_use(&input(I::Key { key: "a".into(), down: true })));
-        assert!(!viewer_message_is_use(&input(I::Key { key: "a".into(), down: false })));
+        assert!(viewer_message_is_use(&input(I::Key {
+            key: "a".into(),
+            down: true
+        })));
+        assert!(!viewer_message_is_use(&input(I::Key {
+            key: "a".into(),
+            down: false
+        })));
         assert!(viewer_message_is_use(&input(I::Text { text: "hi".into() })));
-        assert!(viewer_message_is_use(&input(I::Scroll { dx: 0.0, dy: 1.0 })));
+        assert!(viewer_message_is_use(&input(I::Scroll {
+            dx: 0.0,
+            dy: 1.0
+        })));
         assert!(viewer_message_is_use(&input(I::MouseButton {
             mon: 0,
             x: 0.5,
@@ -4655,8 +4712,15 @@ mod tests {
             button: MouseButton::Left,
             down: true,
         })));
-        assert!(!viewer_message_is_use(&input(I::MouseMove { mon: 0, x: 0.1, y: 0.2 })));
-        assert!(is_use(&SessionMsg::FsList { req: 1, path: "/".into() }));
+        assert!(!viewer_message_is_use(&input(I::MouseMove {
+            mon: 0,
+            x: 0.1,
+            y: 0.2
+        })));
+        assert!(is_use(&SessionMsg::FsList {
+            req: 1,
+            path: "/".into()
+        }));
         assert!(!is_use(&SessionMsg::Watch { monitors: vec![0] }));
         assert!(!is_use(&SessionMsg::Refresh));
         assert!(!viewer_message_is_use("not json"));

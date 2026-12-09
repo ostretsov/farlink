@@ -6319,6 +6319,131 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
     assert_eq!(s.relay.activity_history.read(&pc, now).await, Some(vec![]));
 }
 
+#[tokio::test]
+async fn programs_used_are_added_up_and_shown_to_administrators_only() {
+    use farlink::app_usage::{AppTime, AppsView};
+    let s = start_server().await;
+    let (base, admin) = (s.url.clone(), s.admin.clone());
+    let created: serde_json::Value = blocking(move || {
+        ureq::post(&format!("{base}/api/users"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(
+                serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
+            )
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    })
+    .await;
+    let anna_token = created["install_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (mut agent, pc, _) = fake_host_with(&s, &anna_token, "ANNA-PC").await;
+    let apps = |token: String, id: String, days: u32| {
+        let base = s.url.clone();
+        blocking(move || {
+            let mut r = ureq::get(&format!("{base}/api/machines/{id}/apps?days={days}"))
+                .header("Authorization", &format!("Bearer {token}"))
+                .call()?;
+            Ok::<AppsView, ureq::Error>(r.body_mut().read_json()?)
+        })
+    };
+    assert!(
+        apps(s.admin.clone(), pc.clone(), 60)
+            .await
+            .unwrap()
+            .apps
+            .is_empty()
+    );
+
+    let today = (farlink::util::now_secs() / 86_400) as i64;
+    let t = |day: i64, exe: &str, secs: u32| AppTime {
+        day,
+        exe: exe.into(),
+        secs,
+    };
+    // Two reports a minute apart add up; a day 20 days ago is only in the
+    // longer period.
+    send(
+        &mut agent,
+        &AgentMsg::AppUsage {
+            times: vec![t(today, "outlook.exe", 1200), t(today, "chrome.exe", 300)],
+        },
+    )
+    .await;
+    send(
+        &mut agent,
+        &AgentMsg::AppUsage {
+            times: vec![
+                t(today, "outlook.exe", 600),
+                t(today - 20, "excel.exe", 1000),
+            ],
+        },
+    )
+    .await;
+    let mut view = AppsView::default();
+    for _ in 0..500 {
+        view = apps(s.admin.clone(), pc.clone(), 60).await.unwrap();
+        if view.total_secs == 3100 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(view.total_secs, 3100);
+    assert_eq!(view.days_used, 2);
+    let shares: Vec<(&str, u64)> = view.apps.iter().map(|a| (a.exe.as_str(), a.secs)).collect();
+    assert_eq!(
+        shares,
+        vec![
+            ("outlook.exe", 1800),
+            ("excel.exe", 1000),
+            ("chrome.exe", 300)
+        ]
+    );
+    let week = apps(s.admin.clone(), pc.clone(), 7).await.unwrap();
+    assert_eq!(week.days, 7);
+    assert_eq!(week.total_secs, 2100);
+    assert_eq!(week.apps[0].exe, "outlook.exe");
+    assert!(
+        (week.apps[0].pct - 85.7).abs() < 0.05,
+        "{}",
+        week.apps[0].pct
+    );
+
+    // Anna may use her computer but not see what she runs on it.
+    let url = s.url.clone();
+    let anna =
+        blocking(move || farlink::net::Api::login(&url, "anna", "anna-pass-1").unwrap()).await;
+    assert!(apps(anna, pc.clone(), 60).await.is_err());
+    // An unknown computer has none.
+    assert!(
+        apps(s.admin.clone(), "no-such-pc".into(), 60)
+            .await
+            .is_err()
+    );
+
+    // A removed computer's programs go with it.
+    let (base, admin, id) = (s.url.clone(), s.admin.clone(), pc.clone());
+    blocking(move || {
+        ureq::delete(&format!("{base}/api/machines/{id}"))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .call()
+            .unwrap();
+    })
+    .await;
+    assert!(s.relay.activity_history.sync().await);
+    let now = farlink::util::now_secs();
+    assert_eq!(
+        s.relay.activity_history.read_apps(&pc, now).await,
+        Some(vec![])
+    );
+}
+
 /// Waits for the relay to end the session; its reason.
 async fn closed_reason(viewer: &mut Ws, within: Duration) -> Option<String> {
     tokio::time::timeout(within, async {
@@ -6392,7 +6517,9 @@ async fn a_persons_unused_control_session_is_ended() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(
-        closed_reason(&mut viewer, Duration::from_millis(100)).await.is_none(),
+        closed_reason(&mut viewer, Duration::from_millis(100))
+            .await
+            .is_none(),
         "typing for twice the limit: still open"
     );
     let last_key = std::time::Instant::now();
@@ -6430,7 +6557,9 @@ async fn a_persons_unused_control_session_is_ended() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(
-        closed_reason(&mut viewer, Duration::from_millis(100)).await.is_none(),
+        closed_reason(&mut viewer, Duration::from_millis(100))
+            .await
+            .is_none(),
         "in use on the computer: still open"
     );
     let reason = closed_reason(&mut viewer, limit * 2)
@@ -6445,7 +6574,9 @@ async fn a_persons_unused_control_session_is_ended() {
     assert!(view_only);
     let mut viewer = task.await.unwrap();
     assert!(
-        closed_reason(&mut viewer, limit + Duration::from_secs(1)).await.is_none(),
+        closed_reason(&mut viewer, limit + Duration::from_secs(1))
+            .await
+            .is_none(),
         "view-only stays"
     );
     send(&mut viewer, &SessionMsg::SetViewOnly { view_only: false }).await;
@@ -6465,7 +6596,9 @@ async fn a_persons_unused_control_session_is_ended() {
     let (_host, _) = accept_session(&s, &mut agent, &pc, &secret).await;
     let mut viewer = task.await.unwrap();
     assert!(
-        closed_reason(&mut viewer, limit + Duration::from_secs(1)).await.is_none(),
+        closed_reason(&mut viewer, limit + Duration::from_secs(1))
+            .await
+            .is_none(),
         "administrators stay"
     );
 

@@ -67,6 +67,8 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     let mut power = crate::power::watch();
     // Mouse and keyboard use of the person here, measured all the time.
     let activity = crate::activity::Watch::start(opts.demo);
+    // Which programs the person here uses (while they use the computer).
+    let apps = crate::app_usage::Watch::start(opts.demo, activity.clone());
     // Disk health, checked every few hours whether the relay is there or not.
     let disks = crate::disk_health::Watch::start(opts.demo);
     // UPS batteries, read every few seconds.
@@ -85,6 +87,7 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
             locate_clicks: &mut locate_clicks,
             power: &mut power,
             activity: &activity,
+            apps: &apps,
             disks: &disks,
             ups: &ups,
             notices: &notices,
@@ -116,6 +119,7 @@ struct Agent<'a> {
     locate_clicks: &'a mut tokio::sync::mpsc::UnboundedReceiver<Instant>,
     power: &'a mut tokio::sync::mpsc::UnboundedReceiver<PowerEvent>,
     activity: &'a crate::activity::Watch,
+    apps: &'a crate::app_usage::Watch,
     disks: &'a crate::disk_health::Watch,
     ups: &'a crate::ups::Watch,
     notices: &'a Arc<std::sync::Mutex<crate::notice::Notices>>,
@@ -204,6 +208,10 @@ async fn agent_connection(
     let mut heard = Instant::now();
     let mut activity_tick = tokio::time::interval(crate::activity::SEND_EVERY);
     let mut activity_sent = None;
+    let mut apps_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + crate::app_usage::SEND_EVERY,
+        crate::app_usage::SEND_EVERY,
+    );
     // The newest disk reading goes once per connection (and again when a
     // newer one is made).
     let mut disk_tick = tokio::time::interval(Duration::from_secs(2));
@@ -248,6 +256,17 @@ async fn agent_connection(
                     let msg = AgentMsg::ActivitySlots { slots: slots.clone() };
                     if let Err(e) = sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await {
                         agent.activity.put_back(slots);
+                        return Err(e.into());
+                    }
+                }
+            }
+            _ = apps_tick.tick() => {
+                // Kept for later when it can't go.
+                let times = agent.apps.take();
+                if !times.is_empty() {
+                    let msg = AgentMsg::AppUsage { times: times.clone() };
+                    if let Err(e) = sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await {
+                        agent.apps.put_back(times);
                         return Err(e.into());
                     }
                 }
@@ -2060,8 +2079,14 @@ mod pace_tests {
                 seq += 1;
                 let bytes = size(seq);
                 free_at = free_at.max(t) + bytes / link.kb_per_sec;
-                noise = noise.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let jitter = if link.jitter > 0 { (noise >> 33) % link.jitter } else { 0 };
+                noise = noise
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let jitter = if link.jitter > 0 {
+                    (noise >> 33) % link.jitter
+                } else {
+                    0
+                };
                 last_ack = last_ack.max(free_at + link.rtt + jitter);
                 acks.push_back((last_ack, seq, t));
                 flow.sent(seq, at(t));
@@ -2096,10 +2121,26 @@ mod pace_tests {
         // take longer to get through than the round trip, which is not a
         // sign of pictures piling up.
         for link in [
-            Link { rtt: 30, jitter: 10, kb_per_sec: 2_500 },
-            Link { rtt: 30, jitter: 0, kb_per_sec: 2_500 },
-            Link { rtt: 10, jitter: 5, kb_per_sec: 6_000 },
-            Link { rtt: 3, jitter: 0, kb_per_sec: 1_500 },
+            Link {
+                rtt: 30,
+                jitter: 10,
+                kb_per_sec: 2_500,
+            },
+            Link {
+                rtt: 30,
+                jitter: 0,
+                kb_per_sec: 2_500,
+            },
+            Link {
+                rtt: 10,
+                jitter: 5,
+                kb_per_sec: 6_000,
+            },
+            Link {
+                rtt: 3,
+                jitter: 0,
+                kb_per_sec: 1_500,
+            },
         ] {
             let run = simulate(&link, video_with_big_ones);
             assert!(
@@ -2114,14 +2155,22 @@ mod pace_tests {
 
     #[test]
     fn wifi_jitter_is_not_taken_for_pictures_piling_up() {
-        let link = Link { rtt: 5, jitter: 40, kb_per_sec: 5_000 };
+        let link = Link {
+            rtt: 5,
+            jitter: 40,
+            kb_per_sec: 5_000,
+        };
         let run = simulate(&link, |_| 8_000);
         assert!(run.fps >= 24.0, "{:.1} pictures/s", run.fps);
     }
 
     #[test]
     fn a_far_link_keeps_full_pace_too() {
-        let link = Link { rtt: 180, jitter: 10, kb_per_sec: 2_500 };
+        let link = Link {
+            rtt: 180,
+            jitter: 10,
+            kb_per_sec: 2_500,
+        };
         let run = simulate(&link, video_with_big_ones);
         assert!(run.fps >= 24.0, "{:.1} pictures/s", run.fps);
     }
@@ -2131,7 +2180,11 @@ mod pace_tests {
         // 150 KB/s carries ~10 pictures of 15 KB a second: sending 30 would
         // only make every reaction wait behind a queue.
         for rtt in [30, 180] {
-            let link = Link { rtt, jitter: 0, kb_per_sec: 150 };
+            let link = Link {
+                rtt,
+                jitter: 0,
+                kb_per_sec: 150,
+            };
             let run = simulate(&link, |_| 15_000);
             assert!(run.fps <= 12.0, "{rtt} ms: {:.1} pictures/s", run.fps);
             assert!(

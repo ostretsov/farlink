@@ -164,6 +164,12 @@ tr.auditbad td { background: rgba(239, 107, 107, .06); }
 /* Activity history (when a computer is used): one bar per day, 06:00 to 06:00 */
 dialog.histdlg { width: min(1000px, 94vw); }
 .hstrip { height: 34px; border-radius: 4px; box-shadow: 0 0 0 1px var(--line); cursor: pointer; }
+dialog.appsdlg { width: min(760px, 94vw); }
+.apps { display: grid; grid-template-columns: minmax(120px, max-content) 1fr 62px 92px 82px; gap: 7px 14px; align-items: center; max-height: 60vh; overflow-y: auto; }
+.apps .exe { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.apps .bar { height: 14px; border-radius: 4px; background: var(--panel2); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
+.apps .bar span { display: block; height: 100%; background: var(--accent); }
+.apps .num { text-align: right; font-variant-numeric: tabular-nums; }
 .hstrip.day { height: 15px; cursor: default; flex: 1; }
 .hhours { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin: 4px 0 12px; }
 .hdays { max-height: 52vh; overflow-y: auto; margin-top: 12px; padding-right: 4px; }

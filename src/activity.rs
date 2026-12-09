@@ -226,6 +226,8 @@ pub struct Watch {
     meter: Arc<Mutex<Meter>>,
     book: Arc<Mutex<SlotBook>>,
     working: Arc<std::sync::atomic::AtomicBool>,
+    /// Unix second of the last mouse or keyboard use that counted (0 = none yet).
+    last_use: Arc<AtomicU64>,
     start: Instant,
 }
 
@@ -236,6 +238,7 @@ impl Watch {
             meter: Arc::default(),
             book: Arc::default(),
             working: Arc::default(),
+            last_use: Arc::default(),
             start: Instant::now(),
         };
         let w2 = w.clone();
@@ -283,6 +286,7 @@ impl Watch {
                 .unwrap()
                 .observe(now, p, injected_recently());
             if mouse > 0.0 || keys > 0 {
+                self.last_use.store(unix_now(), Ordering::Relaxed);
                 if offset.0.elapsed() > Duration::from_secs(60) {
                     offset = (Instant::now(), local_offset_minutes());
                 }
@@ -307,6 +311,16 @@ impl Watch {
 }
 
 impl Watch {
+    /// Seconds since the person here last used the mouse or keyboard
+    /// (Farlink's administrators' input doesn't count); `None` = not since the
+    /// helper started, or it can't be measured.
+    pub fn idle_secs(&self) -> Option<u64> {
+        match self.last_use.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(unix_now().saturating_sub(at)),
+        }
+    }
+
     /// Slots of the history that are over, to send to the relay (oldest first).
     pub fn take_slots(&self) -> Vec<Slot> {
         self.book.lock().unwrap().take_finished(unix_now())
@@ -536,7 +550,7 @@ mod x11 {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     //! Windows: `GetCursorPos` + `GetAsyncKeyState` on the desktop that gets
     //! input (the thread follows it: lock screen, UAC). Never run on real
     //! Windows yet.
@@ -551,25 +565,47 @@ mod win {
         GetCursorPos, GetSystemMetrics, SM_CYSCREEN,
     };
 
+    #[derive(Default)]
     pub struct WinProbe {
+        desk: InputDesktop,
+    }
+
+    /// Keeps the calling thread on the desktop that gets input (looked at
+    /// again once a second, or at once after [`InputDesktop::lost`]).
+    pub struct InputDesktop {
         desk: HDESK,
         followed: Option<Instant>,
     }
 
-    impl Default for WinProbe {
+    impl Default for InputDesktop {
         fn default() -> Self {
-            WinProbe {
+            InputDesktop {
                 desk: std::ptr::null_mut(),
                 followed: None,
             }
         }
     }
 
-    // The desktop handle is only used on the activity thread.
-    unsafe impl Send for WinProbe {}
+    // The desktop handle is only used on the thread that follows it.
+    unsafe impl Send for InputDesktop {}
 
-    impl WinProbe {
-        fn follow_input_desktop(&mut self) {
+    impl InputDesktop {
+        /// Moves this thread to the input desktop when it is time to look.
+        pub fn follow(&mut self) {
+            if self
+                .followed
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+            {
+                self.follow_now();
+            }
+        }
+
+        /// Look again on the next [`InputDesktop::follow`].
+        pub fn lost(&mut self) {
+            self.followed = None;
+        }
+
+        fn follow_now(&mut self) {
             unsafe {
                 let desk = OpenInputDesktop(0, 0, GENERIC_ALL);
                 if desk.is_null() {
@@ -590,15 +626,10 @@ mod win {
 
     impl InputProbe for WinProbe {
         fn probe(&mut self) -> Option<Probe> {
-            if self
-                .followed
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
-            {
-                self.follow_input_desktop();
-            }
+            self.desk.follow();
             let mut pos = POINT { x: 0, y: 0 };
             if unsafe { GetCursorPos(&mut pos) } == 0 {
-                self.followed = None;
+                self.desk.lost();
                 return None;
             }
             let mut keys: Keys = [0; 4];

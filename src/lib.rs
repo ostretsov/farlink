@@ -11,6 +11,7 @@ pub mod activity;
 pub mod activity_history;
 pub mod announce;
 pub mod app_install;
+pub mod app_usage;
 pub mod audio;
 pub mod audit;
 pub mod autostart;

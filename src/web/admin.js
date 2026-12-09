@@ -730,6 +730,42 @@ function renderHistory() {
 }
 $('histDlg').addEventListener('close', () => { hist = null; });
 
+// ---- Programs used (src/app_usage.rs): the share of time each program's
+// window was in the foreground while the person worked.
+let appsFor = null;
+function hoursText(secs) {
+  const m = Math.round(secs / 60);
+  return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+}
+function openApps(id) {
+  const m = data.machines.find((x) => x.id === id);
+  appsFor = id;
+  $('aName').textContent = m ? m.name : id;
+  $('appsDlg').showModal();
+  loadApps();
+}
+async function loadApps() {
+  const id = appsFor, days = $('aDays').value;
+  if (!id) return;
+  $('appsBody').innerHTML = '<p class="muted">Loading…</p>';
+  let v;
+  try { v = await api('GET', '/api/machines/' + encodeURIComponent(id) + '/apps?days=' + days); }
+  catch (e) { if (appsFor === id) $('appsBody').innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+  if (appsFor !== id || $('aDays').value !== days) return;
+  if (!v.apps.length) {
+    $('appsBody').innerHTML = '<p class="muted">Nothing recorded in this period. Its Farlink host counts the program in the foreground while someone uses the mouse or keyboard there (administrators\' own sessions don\'t count) and reports every minute.</p>';
+    return;
+  }
+  const top = v.apps[0].secs;
+  const rows = v.apps.map((a) => `<span class="exe">${esc(a.exe)}</span>
+    <div class="bar" title="${esc(a.exe)}: ${a.pct}%"><span style="width:${(a.secs / top * 100).toFixed(1)}%"></span></div>
+    <span class="num"><b>${a.pct < 0.1 ? '&lt;0.1' : a.pct}%</b></span><span class="num muted">${hoursText(a.secs)}</span>
+    <span class="num muted" title="Days it was used on">${a.days} day${a.days === 1 ? '' : 's'}</span>`).join('');
+  $('appsBody').innerHTML = `<p class="muted" style="margin-top:0">${esc(v.from)} – ${esc(v.to)} · ${hoursText(v.total_secs)} of use on ${v.days_used} day${v.days_used === 1 ? '' : 's'} ·
+    share of the time each program's window was in front</p><div class="apps">${rows}</div>`;
+}
+$('appsDlg').addEventListener('close', () => { appsFor = null; });
+
 function closeMenu() { document.querySelectorAll('.ctxmenu').forEach((el) => el.remove()); }
 function rowMenu(ev, id) {
   ev.preventDefault();
@@ -743,6 +779,7 @@ function rowMenu(ev, id) {
     ['Notes…', () => openNotes(id)],
     ['Tags…', () => openTags(id)],
     ['When it is used…', () => openHistory(id)],
+    ['Programs used…', () => openApps(id)],
     ['Audit log', () => { location.href = '/audit#machine=' + encodeURIComponent(id); }],
     ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
     ['Remove…', () => removeMachine(id), 'danger'],

@@ -88,6 +88,17 @@
   <div class="row" style="margin-top:20px;justify-content:flex-end"><button type="button" onclick="closeHistory()">Close</button></div>
 </dialog>
 
+<dialog id="appsDlg" class="appsdlg">
+  <div class="row" style="align-items:baseline">
+    <h2 style="margin-top:0">Programs used on <span id="aName"></span></h2><span class="spacer"></span>
+    <select id="aDays" onchange="loadApps()" aria-label="Period">
+      <option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="60" selected>Last 60 days</option>
+    </select>
+  </div>
+  <div id="appsBody"></div>
+  <div class="row" style="margin-top:20px;justify-content:flex-end"><button type="button" onclick="appsDlg.close()">Close</button></div>
+</dialog>
+
 <dialog id="uninstallDlg" style="max-width:520px">
   <form method="dialog" onsubmit="uninstallHost(event)">
     <h2 style="margin-top:0">Uninstall the Farlink host from <span id="xName"></span>?</h2>
