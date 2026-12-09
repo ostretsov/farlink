@@ -1757,9 +1757,12 @@ pub struct FlowControl {
     /// and the latest one.
     rtt_sum: (Duration, u32),
     last_rtt: Option<Duration>,
-    /// Since the last [`Self::take_pressure`]: pictures queued on the way
-    /// (round trip grew), or were held back with the window at its largest.
+    /// Since the last [`Self::take_pressure`]: pictures were held back with
+    /// the window at its largest.
     pressure: bool,
+    /// Since the last [`Self::take_pressure`]: acks counted, and the least
+    /// any of them came back later than the queue-free round trip allows.
+    late: (u32, Option<Duration>),
 }
 
 impl FlowControl {
@@ -1782,6 +1785,7 @@ impl FlowControl {
             rtt_sum: (Duration::ZERO, 0),
             last_rtt: None,
             pressure: false,
+            late: (0, None),
         }
     }
 
@@ -1802,8 +1806,17 @@ impl FlowControl {
     }
 
     /// Did pictures pile up on the way since the last call? (See [`AutoPace`].)
+    ///
+    /// Only when *every* ack since then (at least two) came back late: a
+    /// queue that keeps growing delays them all, while one big picture (a
+    /// keyframe, a sharp lossless part, a full screen) or a Wi-Fi hiccup
+    /// delays only those around it. On a link of a few ms those take longer
+    /// than the 20 ms allowed, and counting them used to hold near
+    /// sessions at the slowest pace.
     pub fn take_pressure(&mut self) -> bool {
-        std::mem::take(&mut self.pressure)
+        let (acks, least_late) = std::mem::take(&mut self.late);
+        let queued = acks >= 2 && least_late.is_some_and(|d| d > Duration::ZERO);
+        std::mem::take(&mut self.pressure) || queued
     }
 
     /// The viewer is far away (round trip of [`Self::FAR`] or more): bytes
@@ -1857,8 +1870,13 @@ impl FlowControl {
                 rtt
             }
         };
-        let queueing = rtt > base + (base / 2).max(Duration::from_millis(20));
-        self.pressure |= queueing;
+        let allowed = base + (base / 2).max(Duration::from_millis(20));
+        let queueing = rtt > allowed;
+        let late = rtt.saturating_sub(allowed);
+        self.late = (
+            self.late.0 + 1,
+            Some(self.late.1.map_or(late, |l| l.min(late))),
+        );
         if now.duration_since(self.changed) < rtt.max(Duration::from_millis(10)) {
             return;
         }
@@ -1993,6 +2011,135 @@ mod pace_tests {
         pace.picture(Duration::from_millis(5));
         pace.step(now + AutoPace::EVERY, &video, &mut flow);
         assert!(pace.regular(&video) > Duration::from_millis(33));
+    }
+
+    /// A network path for [`simulate`]: pictures leave one after another at
+    /// `kb_per_sec`, each ack comes back `rtt` (+ up to `jitter`) after its
+    /// picture got through, in order (one stream).
+    struct Link {
+        rtt: u64,
+        jitter: u64,
+        kb_per_sec: u64,
+    }
+
+    /// What the helper did over a simulated session.
+    struct Run {
+        /// Pictures per second sent over the last half.
+        fps: f64,
+        /// Average round trip (ms) over the last half.
+        rtt: f64,
+    }
+
+    /// Drive [`FlowControl`] + [`AutoPace`] the way `run_screen` does, on a
+    /// screen that changes all the time: `size(n)` = bytes of picture `n`,
+    /// each costing 10 ms to read and compress. 1 ms steps, 20 s.
+    fn simulate(link: &Link, size: impl Fn(u32) -> u64) -> Run {
+        let q = Quality::preset(Preset::Balanced);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut flow = FlowControl::new(t0);
+        let mut pace = AutoPace::new(t0, &q);
+        let mut acks = std::collections::VecDeque::<(u64, u32, u64)>::new();
+        let (mut free_at, mut last_ack, mut next_picture) = (0u64, 0u64, 0u64);
+        let mut seq = 0u32;
+        let mut noise = 12345u64;
+        let (mut sent, mut rtt_sum, mut rtt_n) = (0u32, 0u64, 0u64);
+        const END: u64 = 20_000;
+        for t in 0..END {
+            while let Some(&(when, s, sent_at)) = acks.front()
+                && when <= t
+            {
+                acks.pop_front();
+                flow.acked(s, at(when));
+                if t >= END / 2 {
+                    rtt_sum += when - sent_at;
+                    rtt_n += 1;
+                }
+            }
+            if t >= next_picture && flow.can_send(at(t)) {
+                seq += 1;
+                let bytes = size(seq);
+                free_at = free_at.max(t) + bytes / link.kb_per_sec;
+                noise = noise.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let jitter = if link.jitter > 0 { (noise >> 33) % link.jitter } else { 0 };
+                last_ack = last_ack.max(free_at + link.rtt + jitter);
+                acks.push_back((last_ack, seq, t));
+                flow.sent(seq, at(t));
+                pace.picture(Duration::from_millis(10));
+                if t >= END / 2 {
+                    sent += 1;
+                }
+                next_picture = t + pace.regular(&q).as_millis() as u64;
+            }
+            pace.step(at(t), &q, &mut flow);
+        }
+        Run {
+            fps: sent as f64 / (END / 2 / 1000) as f64,
+            rtt: rtt_sum as f64 / rtt_n.max(1) as f64,
+        }
+    }
+
+    /// Mostly small video frames, now and then a big one (a keyframe, a
+    /// sharp lossless part, a full screen): 200 KB every 2 s or so.
+    fn video_with_big_ones(n: u32) -> u64 {
+        if n % 60 == 0 {
+            200_000
+        } else {
+            // 2–40 KB, mixed (typing, scrolling, a menu opening).
+            2_000 + (n as u64).wrapping_mul(2654435761) % 38_000
+        }
+    }
+
+    #[test]
+    fn a_near_link_keeps_full_pace_despite_big_pictures() {
+        // The helper's own LAN / a person at home 35 ms away: big pictures
+        // take longer to get through than the round trip, which is not a
+        // sign of pictures piling up.
+        for link in [
+            Link { rtt: 30, jitter: 10, kb_per_sec: 2_500 },
+            Link { rtt: 30, jitter: 0, kb_per_sec: 2_500 },
+            Link { rtt: 10, jitter: 5, kb_per_sec: 6_000 },
+            Link { rtt: 3, jitter: 0, kb_per_sec: 1_500 },
+        ] {
+            let run = simulate(&link, video_with_big_ones);
+            assert!(
+                run.fps >= 24.0,
+                "{} ms, {} KB/s: {:.1} pictures/s",
+                link.rtt,
+                link.kb_per_sec,
+                run.fps
+            );
+        }
+    }
+
+    #[test]
+    fn wifi_jitter_is_not_taken_for_pictures_piling_up() {
+        let link = Link { rtt: 5, jitter: 40, kb_per_sec: 5_000 };
+        let run = simulate(&link, |_| 8_000);
+        assert!(run.fps >= 24.0, "{:.1} pictures/s", run.fps);
+    }
+
+    #[test]
+    fn a_far_link_keeps_full_pace_too() {
+        let link = Link { rtt: 180, jitter: 10, kb_per_sec: 2_500 };
+        let run = simulate(&link, video_with_big_ones);
+        assert!(run.fps >= 24.0, "{:.1} pictures/s", run.fps);
+    }
+
+    #[test]
+    fn a_link_too_slow_for_the_pictures_slows_the_pace_down() {
+        // 150 KB/s carries ~10 pictures of 15 KB a second: sending 30 would
+        // only make every reaction wait behind a queue.
+        for rtt in [30, 180] {
+            let link = Link { rtt, jitter: 0, kb_per_sec: 150 };
+            let run = simulate(&link, |_| 15_000);
+            assert!(run.fps <= 12.0, "{rtt} ms: {:.1} pictures/s", run.fps);
+            assert!(
+                run.rtt <= rtt as f64 + 400.0,
+                "{rtt} ms: round trip {:.0} ms, pictures queue",
+                run.rtt
+            );
+        }
     }
 }
 
