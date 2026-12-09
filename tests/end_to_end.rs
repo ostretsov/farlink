@@ -5145,8 +5145,21 @@ async fn the_audit_page_and_api_are_for_the_administrator() {
                         .split("</a>")
                         .next()
                         .unwrap()
-                        .ends_with(item),
+                        .contains(&format!(">{item}")),
                 "{path}: {item}"
+            );
+            // The relay's version beside "Version", the live count beside "Users".
+            assert!(
+                html.contains(&format!(
+                    "Version<small class=\"ver\" title=\"Relay server version\">v{}</small></a>",
+                    farlink::VERSION
+                )),
+                "{path}: version beside Version"
+            );
+            assert!(
+                html.contains("Users<span class=\"count hidden\" id=\"navConnected\"")
+                    && html.contains("/assets/live.js"),
+                "{path}: live count beside Users"
             );
         }
         let (_, admin_js, _) = get_as(&format!("{base}/assets/admin.js"), "");
@@ -6635,4 +6648,68 @@ async fn a_persons_unused_control_session_is_ended() {
         .filter(|l| l.contains(r#""event":"disconnect""#) && l.contains("not used for 2 seconds"))
         .count();
     assert_eq!(ended, 3, "{text}");
+}
+
+/// Reads Server-Sent Events from a raw HTTP connection until one named `name`.
+async fn next_event(rd: &mut tokio::io::BufReader<tokio::net::TcpStream>, name: &str) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut event = String::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(10), rd.read_line(&mut line))
+            .await
+            .expect("an event in time")
+            .unwrap();
+        assert!(n > 0, "stream ended");
+        let line = line.trim_end();
+        if let Some(e) = line.strip_prefix("event:") {
+            event = e.trim().to_string();
+        } else if let Some(d) = line.strip_prefix("data:")
+            && event == name
+        {
+            return d.trim().to_string();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_web_admin_hears_how_many_are_connected_now() {
+    use tokio::io::AsyncWriteExt;
+    let s = start_server().await;
+    let addr = s.url.trim_start_matches("http://").to_string();
+
+    // Not signed in: refused.
+    let status = blocking({
+        let u = format!("{}/api/events?token=nope", s.url);
+        move || match farlink::dns::http().get(&u).call() {
+            Ok(r) => r.status().as_u16(),
+            Err(ureq::Error::StatusCode(c)) => c,
+            Err(e) => panic!("{e}"),
+        }
+    })
+    .await;
+    assert_eq!(status, 401);
+
+    let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    conn.write_all(
+        format!(
+            "GET /api/events?token={} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n",
+            s.admin
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut rd = tokio::io::BufReader::new(conn);
+    assert_eq!(next_event(&mut rd, "connected").await, "0");
+
+    // A viewer connects: 1; it leaves: 0 again.
+    let (mut agent, id, secret) = fake_host(&s).await;
+    let url = s.ws(&format!("/ws/view/{id}?token={}", s.admin));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host, _) = accept_session(&s, &mut agent, &id, &secret).await;
+    let mut viewer = viewer_task.await.unwrap();
+    assert_eq!(next_event(&mut rd, "connected").await, "1");
+    viewer.close(None).await.unwrap();
+    assert_eq!(next_event(&mut rd, "connected").await, "0");
 }

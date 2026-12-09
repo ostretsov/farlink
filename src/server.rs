@@ -44,6 +44,7 @@ const ADMIN_JS: &str = include_str!("web/admin.js");
 const VIEWER_JS: &str = include_str!("web/viewer.js");
 const HEADER_HTML: &str = include_str!("web/header.html");
 const NAV_JS: &str = include_str!("web/nav.js");
+const LIVE_JS: &str = include_str!("web/live.js");
 
 /// The pages of the web admin's top menu, in order: (address, label, hover text).
 const NAV_PAGES: [(&str, &str, &str); 5] = [
@@ -81,17 +82,24 @@ fn with_header(html: &str, active: &str) -> String {
             } else {
                 ""
             };
-            format!(r#"<a href="{href}"{current} title="{title}">{label}</a>"#)
+            // Beside "Users": sessions open now (`/api/events`, live.js);
+            // beside "Version": this relay's version.
+            let extra = match *href {
+                "/users" => {
+                    r#"<span class="count hidden" id="navConnected" title="Connected now"></span>"#
+                        .to_string()
+                }
+                "/version" => format!(
+                    r#"<small class="ver" title="Relay server version">v{}</small>"#,
+                    crate::VERSION
+                ),
+                _ => String::new(),
+            };
+            format!(r#"<a href="{href}"{current} title="{title}">{label}{extra}</a>"#)
         })
         .collect::<Vec<_>>()
         .join("\n    ");
-    html.replacen(
-        "<!--header-->",
-        &HEADER_HTML
-            .replace("<!--nav-->", &nav)
-            .replace("<!--version-->", crate::VERSION),
-        1,
-    )
+    html.replacen("<!--header-->", &HEADER_HTML.replace("<!--nav-->", &nav), 1)
 }
 
 /// The admin page (Computers, Users and Version are its parts) and the log pages.
@@ -165,6 +173,9 @@ pub struct Relay {
     load: Mutex<HashMap<String, crate::sysstat::LoadHistory>>,
     pending: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, SessionEntry>>,
+    /// How many sessions are open right now ("Connected now"), for the
+    /// web admin's live count next to "Users" (`/api/events`).
+    connected: watch::Sender<usize>,
     sha_cache: Mutex<HashMap<PathBuf, (SystemTime, u64, String)>>,
     update_status: Mutex<crate::server_update::UpdateStatus>,
     /// Wakes the update loop for a check right now.
@@ -329,6 +340,7 @@ impl Relay {
             load: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            connected: watch::channel(0).0,
             sha_cache: Mutex::new(HashMap::new()),
             update_status: Mutex::new(update_status),
             update_now: tokio::sync::Notify::new(),
@@ -898,13 +910,17 @@ impl Relay {
             grant,
             user,
         };
-        self.sessions.lock().unwrap().insert(
-            session_id.clone(),
-            SessionEntry {
-                view,
-                kill: kill_tx,
-            },
-        );
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.insert(
+                session_id.clone(),
+                SessionEntry {
+                    view,
+                    kill: kill_tx,
+                },
+            );
+            self.connected.send_replace(sessions.len());
+        }
         Ok((session_id, host, kill_rx))
     }
 }
@@ -1203,6 +1219,15 @@ pub fn router(relay: Shared) -> Router {
         .route("/logs", get(|| async { page("/logs") }))
         .route("/audit", get(|| async { page("/audit") }))
         .route(
+            "/assets/live.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    LIVE_JS,
+                )
+            }),
+        )
+        .route(
             "/assets/nav.js",
             get(|| async {
                 (
@@ -1273,6 +1298,7 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/grants", post(api_create_grant))
         .route("/api/grants/{token}", delete(api_revoke))
         .route("/api/sessions/{id}/end", post(api_end_session))
+        .route("/api/events", get(api_events))
         .route("/api/enroll/rotate", post(api_rotate))
         .route("/api/server/check-update", post(api_check_update))
         .route("/api/guest/{token}", get(api_guest_info))
@@ -2750,6 +2776,55 @@ pub fn overview(r: &Relay) -> Overview {
         announcement: r.read_store(announcement_view),
     }
 }
+
+/// Live numbers for the web admin's top bar (administrators), as Server-Sent
+/// Events: `connected` = how many sessions are open right now, sent at once
+/// and on every change. The token comes in the address (`?token=`): a
+/// browser's `EventSource` can't send headers. Who it is gets looked up again
+/// on every change and every `EVENTS_RECHECK`, so signing out or losing the
+/// administrator role ends the stream.
+async fn api_events(State(r): State<Shared>, Query(q): Query<HashMap<String, String>>) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let token = q.get("token").cloned().unwrap_or_default();
+    let still_admin = {
+        let r = r.clone();
+        move || {
+            r.read_store(|s| s.who(&token, now_secs()))
+                .is_some_and(|w| w.is_admin())
+        }
+    };
+    if !still_admin() {
+        return unauthorized();
+    }
+    let rx = r.connected.subscribe();
+    let stream = futures_util::stream::unfold((rx, true), move |(mut rx, first)| {
+        let still_admin = still_admin.clone();
+        async move {
+            if !first {
+                loop {
+                    match tokio::time::timeout(EVENTS_RECHECK, rx.changed()).await {
+                        Ok(Ok(())) => break,
+                        Ok(Err(_)) => return None,
+                        Err(_) if still_admin() => continue,
+                        Err(_) => return None,
+                    }
+                }
+                if !still_admin() {
+                    return None;
+                }
+            }
+            let n = *rx.borrow_and_update();
+            let ev = Event::default().event("connected").data(n.to_string());
+            Some((Ok::<_, std::convert::Infallible>(ev), (rx, false)))
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// How often an open `/api/events` stream checks its sign-in is still good.
+const EVENTS_RECHECK: Duration = Duration::from_secs(30);
 
 async fn api_overview(State(r): State<Shared>, headers: HeaderMap) -> Response {
     match who(&r, &headers) {
@@ -4589,7 +4664,11 @@ async fn viewer_loop(
             }
         }
     };
-    r.sessions.lock().unwrap().remove(&session_id);
+    {
+        let mut sessions = r.sessions.lock().unwrap();
+        sessions.remove(&session_id);
+        r.connected.send_replace(sessions.len());
+    }
     let bye = SessionMsg::Closed {
         reason: "viewer left".into(),
     };
