@@ -85,7 +85,9 @@ fn with_header(html: &str, active: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n    ");
-    html.replacen("<!--header-->", &HEADER_HTML.replace("<!--nav-->", &nav), 1)
+    html.replacen("<!--header-->", &HEADER_HTML
+            .replace("<!--nav-->", &nav)
+            .replace("<!--version-->", crate::VERSION), 1)
 }
 
 /// The admin page (Computers, Users and Version are its parts) and the log pages.

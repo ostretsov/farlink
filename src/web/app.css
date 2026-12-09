@@ -9,6 +9,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font-size: 17.5px; 
 a { color: var(--accent); }
 header.top { min-height: 71px; display: flex; flex-wrap: wrap; align-items: center; gap: 12.5px 17.5px; padding: 15px 27.5px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .logo { color: inherit; text-decoration: none; display: flex; align-items: center; gap: 12.5px; font-weight: 700; letter-spacing: .4px; font-size: 20px; }
+.logo .ver { font-size: 12.5px; font-weight: 500; letter-spacing: 0; color: var(--muted); margin-left: -6px; align-self: flex-end; padding-bottom: 3px; }
 .logo i { width: 27.5px; height: 27.5px; background: url(/assets/icon.svg) center / contain no-repeat; display: inline-block; }
 .spacer { flex: 1; }
 /* Pages of the web admin, in the top bar */
