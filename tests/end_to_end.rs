@@ -2634,6 +2634,28 @@ async fn ups_batteries_are_reported_judged_kept_and_forgotten() {
         r.units[0].reasons,
         ["the battery failed the UPS's last self-test"]
     );
+    assert_eq!(r.units[0].warning, None, "shuts down at 60%: fine");
+
+    // The computer would run the UPS down to 10%: a warning beside the
+    // battery's own verdict, kept apart from it.
+    let mut late = ups.clone();
+    late.test = Some(TestResult::Error);
+    late.shutdown_at = Some(10);
+    send(&mut agent, &AgentMsg::Ups { units: vec![late] }).await;
+    let o = wait_overview(&s, |o| {
+        ups_of(o).is_some_and(|r| r.units[0].warning.is_some())
+    })
+    .await;
+    let r = ups_of(&o).unwrap();
+    assert!(
+        r.units[0]
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("only at 10%")
+    );
+    assert_eq!(r.units[0].reasons.len(), 1, "not a battery reason");
+    assert_eq!(r.level, Level::Replace);
 
     // Offline: still shown, and still there after a relay restart.
     drop(agent);

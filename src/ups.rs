@@ -33,7 +33,9 @@
 //!   charge fell to ≤ [`RUNTIME_REPLACE`] of what it was at a similar load;
 //!   [`Level::Watch`] for a self-test warning, a runtime fall to ≤
 //!   [`RUNTIME_WATCH`], very short runtime at full charge, [`AGE_WATCH_YEARS`]
-//!   years in use, or overload. The UPS knows best after a self-test: a UPS
+//!   years in use, or overload. Apart from that, [`shutdown_warning`]: the
+//!   computer (Windows power plan) shuts down on battery only below
+//!   [`SHUTDOWN_AT_LEAST`] % or never. The UPS knows best after a self-test: a UPS
 //!   that never ran one is "healthy" only as far as it can tell.
 
 use crate::disk_health::Level;
@@ -49,6 +51,10 @@ pub const REFRESH: Duration = Duration::from_secs(10 * 60);
 pub const RUNTIME_REPLACE: f64 = 0.5;
 /// … down to this share = Watch.
 pub const RUNTIME_WATCH: f64 = 0.7;
+/// The computer should shut down on battery with at least this % left: an
+/// old battery's charge falls fast near the end, and a lower limit leaves
+/// too little for a clean shutdown ([`shutdown_warning`]).
+pub const SHUTDOWN_AT_LEAST: u8 = 60;
 /// Less runtime than this at full charge (and a light load) = Watch.
 pub const SHORT_RUNTIME_SECS: u32 = 180;
 /// UPS batteries last 3–5 years.
@@ -151,6 +157,11 @@ pub struct Ups {
     /// Result of the UPS's last self-test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test: Option<TestResult>,
+    /// Battery % at which the computer shuts itself down (or hibernates)
+    /// while it runs on this UPS: Windows' power plan, [`shutdown_level`].
+    /// `Some(0)` = never; `None` = not known (Linux, hosts before this).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_at: Option<u8>,
 }
 
 impl Ups {
@@ -377,6 +388,7 @@ pub fn decode(dev: &mut dyn HidUps, maker: &str, model: &str, serial: &str) -> O
         low_battery: flag(dev, LOW).unwrap_or(false),
         overload: flag(dev, OVERLOADED).unwrap_or(false),
         test: first(dev, SELF_TEST).and_then(TestResult::from_hid),
+        shutdown_at: None,
     })
 }
 
@@ -395,6 +407,7 @@ pub fn changed_enough(old: &[Ups], new: &[Ups], since: Duration) -> bool {
                 u.overload,
                 u.test,
                 u.charging,
+                u.shutdown_at,
             )
         };
         if state(a) != state(b) {
@@ -568,6 +581,62 @@ pub fn assess(u: &Ups, h: Option<&UpsHistory>, now: u64) -> (Level, Vec<String>)
     }
 }
 
+/// What Windows does when the battery reaches a level (power plan
+/// "Low/Critical battery action", on battery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryAction {
+    Nothing,
+    Sleep,
+    Hibernate,
+    ShutDown,
+}
+
+impl BatteryAction {
+    /// The power plan's value (0–3).
+    pub fn from_index(v: u32) -> BatteryAction {
+        match v {
+            1 => BatteryAction::Sleep,
+            2 => BatteryAction::Hibernate,
+            3 => BatteryAction::ShutDown,
+            _ => BatteryAction::Nothing,
+        }
+    }
+}
+
+/// Battery % at which the computer shuts down or hibernates, from the power
+/// plan's (level %, action) pairs ("low" and "critical"): the highest level
+/// that does either, 0 = none does. Sleep doesn't count: a sleeping
+/// computer keeps drawing from the battery and loses its work when it runs
+/// out.
+pub fn shutdown_level(rules: &[(u32, BatteryAction)]) -> u8 {
+    rules
+        .iter()
+        .filter(|(_, a)| matches!(a, BatteryAction::Hibernate | BatteryAction::ShutDown))
+        .map(|&(l, _)| l.min(100) as u8)
+        .max()
+        .unwrap_or(0)
+}
+
+/// A warning when the computer would run its UPS down too far before
+/// shutting down (under [`SHUTDOWN_AT_LEAST`] %, or never).
+pub fn shutdown_warning(u: &Ups) -> Option<String> {
+    let at = u.shutdown_at?;
+    let fix = format!(
+        "set Windows' critical battery level to {SHUTDOWN_AT_LEAST}% or more, action Shut down (Power Options)"
+    );
+    if at == 0 {
+        Some(format!(
+            "the computer never shuts down on battery, it runs the UPS empty: {fix}"
+        ))
+    } else if at < SHUTDOWN_AT_LEAST {
+        Some(format!(
+            "the computer shuts down on battery only at {at}%: {fix}"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Level in words, for a UPS battery.
 pub fn level_label(l: Level) -> &'static str {
     match l {
@@ -586,6 +655,10 @@ pub struct UpsView {
     pub level: Level,
     #[serde(default)]
     pub reasons: Vec<String>,
+    /// A setting to change on the computer ([`shutdown_warning`]): apart
+    /// from the battery's health.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// When Farlink first saw it.
     #[serde(default)]
     pub first_seen: u64,
@@ -603,6 +676,18 @@ pub struct UpsView {
     pub runtime_trend: Option<(u32, u32, f64)>,
 }
 
+impl UpsView {
+    /// The level its marks are drawn in: at least Watch while a setting
+    /// needs changing.
+    pub fn shown_level(&self) -> Level {
+        if self.warning.is_some() {
+            self.level.max(Level::Watch)
+        } else {
+            self.level
+        }
+    }
+}
+
 /// The UPSes of a computer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpsReport {
@@ -616,7 +701,12 @@ pub struct UpsReport {
 impl UpsReport {
     /// The first UPS (what the list icon shows).
     pub fn main(&self) -> Option<&UpsView> {
-        self.units.iter().max_by_key(|u| u.level)
+        self.units.iter().max_by_key(|u| u.shown_level())
+    }
+
+    /// Whether any UPS needs a look: its battery, or a setting.
+    pub fn needs_look(&self) -> bool {
+        self.units.iter().any(|u| u.shown_level() >= Level::Watch)
     }
 
     /// One line per UPS: "CyberPower CP1500PFCLCD: replace battery — why; why".
@@ -630,8 +720,14 @@ impl UpsReport {
                 } else if let Some(c) = u.ups.charge {
                     s.push_str(&format!(" · {c}%"));
                 }
-                if !u.reasons.is_empty() {
-                    s.push_str(&format!(" — {}", u.reasons.join("; ")));
+                let why: Vec<&str> = u
+                    .reasons
+                    .iter()
+                    .chain(&u.warning)
+                    .map(String::as_str)
+                    .collect();
+                if !why.is_empty() {
+                    s.push_str(&format!(" — {}", why.join("; ")));
                 }
                 s
             })
@@ -766,6 +862,7 @@ impl UpsStore {
                     ups: u.clone(),
                     level,
                     reasons,
+                    warning: shutdown_warning(u),
                     first_seen: h.map_or(m.checked, |h| h.first_seen),
                     on_battery_since: h.and_then(|h| h.on_battery_since).filter(|_| u.on_battery),
                     outages,
@@ -921,6 +1018,7 @@ pub fn demo_ups() -> Ups {
         watts: Some(900),
         input_volts: Some(121.0),
         test: Some(TestResult::Passed),
+        shutdown_at: Some(SHUTDOWN_AT_LEAST),
         ..Default::default()
     }
 }
@@ -1344,7 +1442,46 @@ mod win {
                 out.push(u);
             }
         }
+        if !out.is_empty() {
+            let at = shutdown_at();
+            for u in &mut out {
+                u.shutdown_at = at;
+            }
+        }
         out
+    }
+
+    /// The active power plan's "on battery" low and critical battery
+    /// levels and actions → [`shutdown_level`] (`None`: not readable).
+    fn shutdown_at() -> Option<u8> {
+        use windows_sys::Win32::System::Power::{PowerGetActiveScheme, PowerReadDCValueIndex};
+        use windows_sys::core::GUID;
+        const SUB_BATTERY: GUID = GUID::from_u128(0xe73a048d_bf27_4f12_9731_8b2076e8891f);
+        const CRITICAL_LEVEL: GUID = GUID::from_u128(0x9a66d8d7_4ff7_4ef9_b5a2_5a326ca2a469);
+        const CRITICAL_ACTION: GUID = GUID::from_u128(0x637ea02f_bbcb_4015_8e2c_a1c7b9c0b546);
+        const LOW_LEVEL: GUID = GUID::from_u128(0x8183ba9a_e910_48da_8769_14ae6dc1170a);
+        const LOW_ACTION: GUID = GUID::from_u128(0xd8742dcb_3e6a_4b3c_b3fe_374623cdcf06);
+        unsafe {
+            let mut scheme: *mut GUID = std::ptr::null_mut();
+            if PowerGetActiveScheme(std::ptr::null_mut(), &mut scheme) != 0 || scheme.is_null() {
+                return None;
+            }
+            let read = |setting: &GUID| {
+                let mut v = 0u32;
+                (PowerReadDCValueIndex(std::ptr::null_mut(), scheme, &SUB_BATTERY, setting, &mut v)
+                    == 0)
+                    .then_some(v)
+            };
+            let critical = read(&CRITICAL_LEVEL).zip(read(&CRITICAL_ACTION));
+            let low = read(&LOW_LEVEL).zip(read(&LOW_ACTION));
+            LocalFree(scheme as _);
+            let rules: Vec<(u32, BatteryAction)> = [critical?]
+                .into_iter()
+                .chain(low)
+                .map(|(l, a)| (l, BatteryAction::from_index(a)))
+                .collect();
+            Some(shutdown_level(&rules))
+        }
     }
 }
 
@@ -1415,6 +1552,7 @@ mod tests {
                 low_battery: false,
                 overload: false,
                 test: Some(TestResult::Passed),
+                shutdown_at: None,
             }
         );
         assert_eq!(u.name(), "CyberPower CP1500PFCLCD");
@@ -1767,6 +1905,86 @@ mod tests {
         *w.latest.lock().unwrap() = (1, vec![demo_ups()]);
         assert_eq!(w.start_test(), Ok(()));
         assert!(w.demo_test.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn the_shutdown_level_counts_only_shutting_down_or_hibernating() {
+        use BatteryAction::*;
+        assert_eq!(shutdown_level(&[(5, ShutDown), (10, Nothing)]), 5);
+        assert_eq!(shutdown_level(&[(5, ShutDown), (65, Hibernate)]), 65);
+        assert_eq!(
+            shutdown_level(&[(70, Sleep), (5, Nothing)]),
+            0,
+            "sleep runs it empty"
+        );
+        assert_eq!(shutdown_level(&[]), 0);
+        assert_eq!(shutdown_level(&[(250, ShutDown)]), 100);
+        assert_eq!(BatteryAction::from_index(3), ShutDown);
+        assert_eq!(BatteryAction::from_index(2), Hibernate);
+        assert_eq!(BatteryAction::from_index(1), Sleep);
+        assert_eq!(BatteryAction::from_index(0), Nothing);
+        assert_eq!(BatteryAction::from_index(9), Nothing);
+    }
+
+    #[test]
+    fn shutting_down_below_60_percent_is_a_warning() {
+        let at = |p: Option<u8>| Ups {
+            shutdown_at: p,
+            ..demo_ups()
+        };
+        assert_eq!(shutdown_warning(&at(None)), None, "not known: quiet");
+        assert_eq!(shutdown_warning(&at(Some(60))), None);
+        assert_eq!(shutdown_warning(&at(Some(95))), None);
+        let low = shutdown_warning(&at(Some(59))).unwrap();
+        assert!(low.contains("only at 59%") && low.contains("60%"), "{low}");
+        let never = shutdown_warning(&at(Some(0))).unwrap();
+        assert!(never.contains("never shuts down"), "{never}");
+
+        // In the report: apart from the battery's health, yet marked.
+        let mut s = UpsStore::default();
+        s.record("pc", vec![at(Some(5))], 0);
+        let r = s.report("pc", 0).unwrap();
+        let u = &r.units[0];
+        assert_eq!(u.level, Level::Ok, "the battery itself is fine");
+        assert!(u.reasons.is_empty());
+        assert!(u.warning.as_deref().unwrap().contains("only at 5%"));
+        assert_eq!(u.shown_level(), Level::Watch);
+        assert!(r.needs_look());
+        assert!(r.summary()[0].contains("only at 5%"), "{:?}", r.summary());
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["units"][0]["shutdown_at"], 5);
+        assert!(json["units"][0]["warning"].is_string());
+
+        // A battery to replace stays red.
+        let mut bad = at(Some(5));
+        bad.replace_battery = true;
+        s.record("pc", vec![bad], 1);
+        let r = s.report("pc", 1).unwrap();
+        assert_eq!(r.units[0].shown_level(), Level::Replace);
+
+        s.record("pc", vec![at(Some(60))], 2);
+        let r = s.report("pc", 2).unwrap();
+        assert_eq!(r.units[0].warning, None);
+        assert!(!r.needs_look());
+    }
+
+    #[test]
+    fn a_new_shutdown_level_is_sent_at_once() {
+        let a = demo_ups();
+        let b = Ups {
+            shutdown_at: Some(5),
+            ..a.clone()
+        };
+        assert!(changed_enough(
+            std::slice::from_ref(&a),
+            &[b],
+            Duration::ZERO
+        ));
+        assert!(!changed_enough(
+            std::slice::from_ref(&a),
+            &[a.clone()],
+            Duration::ZERO
+        ));
     }
 
     #[test]

@@ -304,15 +304,24 @@ function upsLines(u) {
   facts.push('self-test: ' + (u.test ? u.test.replace('_', ' ') : 'not reported'));
   const cuts = (u.outages || []).length;
   if (cuts) facts.push(cuts + (cuts === 1 ? ' power cut' : ' power cuts') + ' in 30 days');
-  return [name + (u.watts ? ' (' + u.watts + ' W)' : ''), '  ' + facts.join(', ')].concat((u.reasons || []).map((w) => '  ' + w)).join('\n');
+  const why = (u.reasons || []).concat(u.warning ? ['WARNING: ' + u.warning] : []);
+  return [name + (u.watts ? ' (' + u.watts + ' W)' : ''), '  ' + facts.join(', ')].concat(why.map((w) => '  ' + w)).join('\n');
+}
+// The level a UPS's marks show: at least "watch" while a setting needs
+// changing (ups.rs `UpsView::shown_level`).
+const UPS_ORDER = ['unknown', 'ok', 'watch', 'replace'];
+function upsShown(u) {
+  return u.warning && UPS_ORDER.indexOf(u.level) < 2 ? 'watch' : u.level;
 }
 function upsIcon(m) {
   const r = m.ups;
   if (!r || !r.units.length) return '';
-  const u = r.units.reduce((a, b) => (['unknown', 'ok', 'watch', 'replace'].indexOf(b.level) > ['unknown', 'ok', 'watch', 'replace'].indexOf(a.level) ? b : a));
+  const u = r.units.reduce((a, b) => (UPS_ORDER.indexOf(upsShown(b)) > UPS_ORDER.indexOf(upsShown(a)) ? b : a));
   const fill = Math.max(12, u.charge == null ? 100 : u.charge);
   const title = 'UPS\n' + r.units.map(upsLines).join('\n\n');
-  return `<span class="batt ${u.level}${u.on_battery ? ' onbatt' : ''}" title="${esc(title)}"><i style="width:${fill}%"></i></span>`;
+  const warn = r.units.find((x) => x.warning);
+  const mark = warn ? `<span class="battwarn" title="${esc(warn.warning)}">⚠</span>` : '';
+  return `<span class="batt ${upsShown(u)}${u.on_battery ? ' onbatt' : ''}" title="${esc(title)}"><i style="width:${fill}%"></i></span>${mark}`;
 }
 
 // ["olga", "Domain corp.example.com"]: who is signed in, and the Windows

@@ -2069,6 +2069,9 @@ pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
             for why in &u.reasons {
                 out.push_str(&format!("    why: {why}\n"));
             }
+            if let Some(w) = &u.warning {
+                out.push_str(&format!("    WARNING: {w}\n"));
+            }
         }
     }
     out
@@ -2886,6 +2889,20 @@ mod tests {
             "{t}"
         );
         assert_eq!(t.matches("UPS:").count(), 1, "Office PC has none: {t}");
+
+        // A computer that would run its UPS down to 10% is warned about.
+        let late = crate::ups::Ups {
+            shutdown_at: Some(10),
+            ..crate::ups::demo_ups()
+        };
+        ups.record("m2", vec![late], 7300 - 30);
+        ov.machines[0].ups = ups.report("m2", 7300);
+        let st = ups_status(&ov, Some("m2"));
+        assert!(
+            st.contains("WARNING: the computer shuts down on battery only at 10%"),
+            "{st}"
+        );
+        assert!(list_computers(&ov, None).contains("only at 10%"));
     }
 
     #[test]

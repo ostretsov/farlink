@@ -159,6 +159,7 @@ tr.auditbad td { background: rgba(239, 107, 107, .06); }
 .batt.watch { color: #f2b84b; }
 .batt.replace { color: #ef6b6b; }
 .batt::after { background: currentColor; }
+.battwarn { color: #f2b84b; margin-right: 6px; cursor: help; }
 .batt.onbatt { animation: battblink 1.4s ease-in-out infinite; }
 @keyframes battblink { 50% { opacity: .35; } }
 /* Activity history (when a computer is used): one bar per day, 06:00 to 06:00 */

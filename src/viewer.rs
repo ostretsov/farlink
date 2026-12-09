@@ -1856,7 +1856,7 @@ fn has_warning(m: &MachineView) -> bool {
         || m.disk_health
             .as_ref()
             .is_some_and(|r| r.level >= Level::Watch)
-        || m.ups.as_ref().is_some_and(|r| r.level >= Level::Watch)
+        || m.ups.as_ref().is_some_and(|r| r.needs_look())
 }
 
 /// Whether a UPS is connected to the computer (its last reading named one).
@@ -2431,6 +2431,7 @@ pub fn sample_overview() -> Overview {
             watts: Some(410),
             input_volts: Some(0.0),
             test: None,
+            shutdown_at: Some(10),
             ..demo_ups()
         };
         ups.record(
@@ -4714,7 +4715,7 @@ impl ViewerApp {
                     )
                 };
                 // Users see no hostname or helper version (the relay leaves them out).
-                let helper = (!m.version.is_empty()).then(|| format!("helper {}", m.version));
+                let helper = (!m.version.is_empty()).then(|| format!("host {}", m.version));
                 // Only while online: an offline computer's last stats are gone anyway.
                 let up = mv
                     .stats
@@ -8082,7 +8083,7 @@ fn disk_level_color(l: crate::disk_health::Level) -> Color32 {
 /// as it is charged; it pulses while the computer runs on it.
 fn paint_battery(ui: &egui::Ui, r: Rect, u: &crate::ups::UpsView) {
     let p = ui.painter();
-    let mut color = disk_level_color(u.level);
+    let mut color = disk_level_color(u.shown_level());
     if u.ups.on_battery {
         let t = ui.input(|i| i.time) as f32;
         color = color.gamma_multiply(0.55 + 0.45 * (t * std::f32::consts::TAU / 1.4).sin().abs());
@@ -8318,6 +8319,9 @@ fn ups_card(
                         l => disk_level_color(l),
                     }),
                 );
+            }
+            if let Some(w) = &u.warning {
+                indent(ui, RichText::new(w).color(AMBER).strong());
             }
         }
     });
@@ -11299,6 +11303,12 @@ mod tests {
         assert!(
             !has_warning(&o.machines[base]) && has_ups(&o.machines[base]),
             "a healthy UPS"
+        );
+        fine.units[0].warning = Some("shuts down at 10%".into());
+        o.machines[base].ups = Some(fine.clone());
+        assert!(
+            has_warning(&o.machines[base]),
+            "a healthy UPS the computer runs down too far"
         );
         fine.units.clear();
         o.machines[base].ups = Some(fine);
