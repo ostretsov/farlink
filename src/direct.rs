@@ -1217,7 +1217,9 @@ mod tests {
     async fn the_host_says_when_the_viewer_never_offered() {
         let (mut v, mut h) = pair().await;
         assert_eq!(h.st.why_not(), Some(LOOKING));
-        let Some(Event::Bound(n, ep)) = h.ev.recv().await else { panic!() };
+        let Some(Event::Bound(n, ep)) = h.ev.recv().await else {
+            panic!()
+        };
         let host_offer = h.st.bound(n, ep).expect("the host offers too");
         assert!(matches!(host_offer, SessionMsg::DirectOffer { .. }));
         // Nothing from the viewer yet (e.g. it has no UDP way to the relay).
@@ -1225,7 +1227,9 @@ mod tests {
         assert!(passing(NO_OFFER) && passing(LOOKING));
         assert!(!passing("no direct path found (firewall or NAT)"));
         // Its offer comes: still trying, and then both get there.
-        let Some(Event::Bound(n, ep)) = v.ev.recv().await else { panic!() };
+        let Some(Event::Bound(n, ep)) = v.ev.recv().await else {
+            panic!()
+        };
         let viewer_offer = v.st.bound(n, ep).unwrap();
         assert_eq!(deliver(&mut h.st, viewer_offer), None);
         assert_eq!(h.st.why_not(), Some(LOOKING));

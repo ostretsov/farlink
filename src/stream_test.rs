@@ -1257,9 +1257,21 @@ mod tests {
             lan_peer,
             None,
         );
-        t.sent(&Message::Binary(tile(TileFormat::Png, false).into()), None, None);
-        t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None, None);
-        t.sent(&Message::Binary(tile(TileFormat::Png, true).into()), None, None);
+        t.sent(
+            &Message::Binary(tile(TileFormat::Png, false).into()),
+            None,
+            None,
+        );
+        t.sent(
+            &Message::Binary(tile(TileFormat::Png, true).into()),
+            None,
+            None,
+        );
+        t.sent(
+            &Message::Binary(tile(TileFormat::Png, true).into()),
+            None,
+            None,
+        );
         let timing = serde_json::to_string(&SessionMsg::Timing {
             capture_ms: 8.0,
             encode_ms: 12.0,
@@ -1279,14 +1291,22 @@ mod tests {
         assert!(s.settings.starts_with("video q60"), "{}", s.settings);
         // Started over, settings kept.
         assert_eq!(t.take(t0 + REPORT_EVERY * 3, true), None);
-        t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None, None);
+        t.sent(
+            &Message::Binary(tile(TileFormat::Jpeg, true).into()),
+            None,
+            None,
+        );
         assert_eq!(
             t.take(t0 + REPORT_EVERY * 3, true),
             None,
             "one stray picture"
         );
         for _ in 0..2 {
-            t.sent(&Message::Binary(tile(TileFormat::Jpeg, true).into()), None, None);
+            t.sent(
+                &Message::Binary(tile(TileFormat::Jpeg, true).into()),
+                None,
+                None,
+            );
         }
         let end = t.take(t0 + REPORT_EVERY * 3, true).unwrap();
         assert_eq!(
