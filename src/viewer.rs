@@ -1908,9 +1908,17 @@ fn in_use_pill(sessions: &[SessionView]) -> Option<(String, Color32)> {
 /// One connection in words: "Anna controls it through MCP (AI assistant)
 /// · for 12 min".
 fn session_line(s: &SessionView, now: u64) -> String {
-    let who = if s.who.is_empty() { "Someone" } else { s.who.as_str() };
+    let who = if s.who.is_empty() {
+        "Someone"
+    } else {
+        s.who.as_str()
+    };
     let verb = if s.view_only { "watches" } else { "controls" };
-    let via = if s.mcp { " through MCP (AI assistant)" } else { "" };
+    let via = if s.mcp {
+        " through MCP (AI assistant)"
+    } else {
+        ""
+    };
     format!(
         "{who} {verb} it{via} · for {}",
         human_duration(now.saturating_sub(s.started))
@@ -2603,7 +2611,11 @@ pub fn sample_overview() -> Overview {
         ("demo-srv", "Artem", false, true, 4 * 60),
         ("demo-anna", "Administrator", true, false, 17 * 60),
     ] {
-        if let Some(m) = o.machines.iter_mut().find(|m| m.machine.id == id && m.online) {
+        if let Some(m) = o
+            .machines
+            .iter_mut()
+            .find(|m| m.machine.id == id && m.online)
+        {
             m.sessions += 1;
             o.sessions.push(
                 serde_json::to_value(SessionView {

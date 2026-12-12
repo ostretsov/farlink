@@ -500,8 +500,18 @@ impl Relay {
     /// `Duration::MAX` = nobody since the relay started.
     pub fn quiet_for(&self, machine: Option<&str>) -> Option<Duration> {
         let here = |m: &str| machine.is_none_or(|x| x == m);
-        if self.sessions.lock().unwrap().values().any(|e| here(&e.view.machine_id))
-            || self.pending.lock().unwrap().values().any(|p| here(&p.machine_id))
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|e| here(&e.view.machine_id))
+            || self
+                .pending
+                .lock()
+                .unwrap()
+                .values()
+                .any(|p| here(&p.machine_id))
         {
             return None;
         }
@@ -547,8 +557,7 @@ impl Relay {
         for id in quiet {
             if let Some(a) = agents.get_mut(&id)
                 && a.offered.as_ref() != Some(&v)
-                && a
-                    .tx
+                && a.tx
                     .send(AgentMsg::UpdateAvailable {
                         version: v.clone(),
                         force: false,

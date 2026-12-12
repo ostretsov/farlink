@@ -50,7 +50,9 @@ impl InUse {
     /// Nobody connected now, nor within `quiet` before `now`.
     pub fn quiet(&self, quiet: Duration, now: Instant) -> bool {
         let s = self.0.lock().unwrap();
-        s.open == 0 && s.ended.is_none_or(|t| now.saturating_duration_since(t) >= quiet)
+        s.open == 0
+            && s.ended
+                .is_none_or(|t| now.saturating_duration_since(t) >= quiet)
     }
 }
 
@@ -2752,9 +2754,15 @@ mod tests {
         assert!(in_use.quiet(quiet, Instant::now()), "never used");
         let a = in_use.start();
         let b = in_use.start();
-        assert!(!in_use.quiet(Duration::ZERO, Instant::now()), "connected now");
+        assert!(
+            !in_use.quiet(Duration::ZERO, Instant::now()),
+            "connected now"
+        );
         drop(a);
-        assert!(!in_use.quiet(Duration::ZERO, Instant::now()), "one still open");
+        assert!(
+            !in_use.quiet(Duration::ZERO, Instant::now()),
+            "one still open"
+        );
         drop(b);
         let now = Instant::now();
         assert!(in_use.quiet(Duration::ZERO, now), "nobody connected now");

@@ -724,7 +724,11 @@ async fn published_updates_are_offered_and_verified() {
 async fn hosts_are_offered_updates_only_when_nobody_uses_them() {
     let s = start_server_with(|c| c.update_quiet_secs = 2).await;
     let (mut agent, id, secret) = fake_host(&s).await;
-    assert_eq!(s.relay.quiet_for(Some(&id)), Some(Duration::MAX), "never used");
+    assert_eq!(
+        s.relay.quiet_for(Some(&id)),
+        Some(Duration::MAX),
+        "never used"
+    );
     let url = s.ws(&format!("/ws/view/{id}?token={}", s.admin));
     let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
     let (_host, _) = accept_session(&s, &mut agent, &id, &secret).await;
@@ -746,7 +750,10 @@ async fn hosts_are_offered_updates_only_when_nobody_uses_them() {
     viewer.close(None).await.unwrap();
     let left = std::time::Instant::now();
     while s.relay.quiet_for(Some(&id)).is_none() {
-        assert!(left.elapsed() < Duration::from_secs(10), "session never ended");
+        assert!(
+            left.elapsed() < Duration::from_secs(10),
+            "session never ended"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(s.relay.offer_updates(), 0, "not right after either");
