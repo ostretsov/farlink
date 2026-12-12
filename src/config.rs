@@ -457,10 +457,21 @@ pub struct ServerConfig {
     /// connected to a computer for days. 0 = never. Default 3600 (1 hour).
     #[serde(default = "default_person_idle_secs")]
     pub person_idle_secs: u64,
+    /// Automatic updates wait until nobody has had a connection open for this
+    /// long: the server's own update (it ends every connection) until nobody
+    /// is connected to any computer, a computer's Farlink host until nobody is
+    /// connected to that computer. An administrator's "Update now" / "Update"
+    /// doesn't wait. 0 = don't wait. Default 900 (15 minutes).
+    #[serde(default = "default_update_quiet_secs")]
+    pub update_quiet_secs: u64,
 }
 
 fn default_person_idle_secs() -> u64 {
     3600
+}
+
+fn default_update_quiet_secs() -> u64 {
+    900
 }
 
 fn default_stun_port() -> u16 {
@@ -511,6 +522,7 @@ impl Default for ServerConfig {
             agent_ping: None,
             audit: Default::default(),
             person_idle_secs: default_person_idle_secs(),
+            update_quiet_secs: default_update_quiet_secs(),
         }
     }
 }

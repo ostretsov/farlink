@@ -125,6 +125,16 @@ struct AgentConn {
     /// Where it connected from (`guard::client_key`), to tell which computers
     /// sit behind the same router (Wake-on-LAN).
     public: Option<String>,
+    /// The version this connection was last told to update to (an offer is
+    /// made once, when nobody uses the computer: `Relay::offer_updates`).
+    offered: Option<String>,
+}
+
+/// When connections last ended ([`Relay::quiet_for`]).
+#[derive(Default)]
+struct LastUse {
+    any: Option<Instant>,
+    machines: HashMap<String, Instant>,
 }
 
 struct Pending {
@@ -173,6 +183,9 @@ pub struct Relay {
     load: Mutex<HashMap<String, crate::sysstat::LoadHistory>>,
     pending: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, SessionEntry>>,
+    /// When the last connection ended, per computer and anywhere (memory
+    /// only): automatic updates wait for quiet (`Relay::quiet_for`).
+    last_use: Mutex<LastUse>,
     /// How many sessions are open right now ("Connected now"), for the
     /// web admin's live count next to "Users" (`/api/events`).
     connected: watch::Sender<usize>,
@@ -340,6 +353,7 @@ impl Relay {
             load: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            last_use: Mutex::new(LastUse::default()),
             connected: watch::channel(0).0,
             sha_cache: Mutex::new(HashMap::new()),
             update_status: Mutex::new(update_status),
@@ -473,22 +487,76 @@ impl Relay {
         })
     }
 
-    /// Tell every connected host that is older than the published version.
-    pub fn push_updates(&self) -> usize {
+    /// A connection to `machine` just ended (for [`Relay::quiet_for`]).
+    fn note_used(&self, machine: &str) {
+        let now = Instant::now();
+        let mut last = self.last_use.lock().unwrap();
+        last.any = Some(now);
+        last.machines.insert(machine.to_string(), now);
+    }
+
+    /// How long nobody has had a connection open to `machine` (`None`: to
+    /// any computer). `None` = someone is connected (or connecting) now;
+    /// `Duration::MAX` = nobody since the relay started.
+    pub fn quiet_for(&self, machine: Option<&str>) -> Option<Duration> {
+        let here = |m: &str| machine.is_none_or(|x| x == m);
+        if self.sessions.lock().unwrap().values().any(|e| here(&e.view.machine_id))
+            || self.pending.lock().unwrap().values().any(|p| here(&p.machine_id))
+        {
+            return None;
+        }
+        let last = self.last_use.lock().unwrap();
+        let ended = match machine {
+            None => last.any,
+            Some(m) => last.machines.get(m).copied(),
+        };
+        Some(ended.map_or(Duration::MAX, |t| t.elapsed()))
+    }
+
+    /// Nobody has used `machine` (`None`: any computer) for
+    /// `ServerConfig.update_quiet_secs`: an automatic update may go ahead.
+    pub fn quiet_enough(&self, machine: Option<&str>) -> bool {
+        let need = Duration::from_secs(self.cfg.update_quiet_secs);
+        need.is_zero() || self.quiet_for(machine).is_some_and(|q| q >= need)
+    }
+
+    /// Tell every connected host that is older than the published version,
+    /// once per version, and only while nobody uses its computer (an update
+    /// restarts the host and ends its connections). Called every few seconds,
+    /// so a busy computer is told once it has been quiet long enough.
+    pub fn offer_updates(&self) -> usize {
         let Some(v) = self.release_version() else {
             return 0;
         };
-        let agents = self.agents.lock().unwrap();
+        let older: Vec<String> = self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, a)| {
+                crate::version::is_newer(&v, &a.version) && a.offered.as_ref() != Some(&v)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let quiet: Vec<String> = older
+            .into_iter()
+            .filter(|id| self.quiet_enough(Some(id)))
+            .collect();
+        let mut agents = self.agents.lock().unwrap();
         let mut n = 0;
-        for a in agents.values() {
-            if crate::version::is_newer(&v, &a.version)
-                && a.tx
+        for id in quiet {
+            if let Some(a) = agents.get_mut(&id)
+                && a.offered.as_ref() != Some(&v)
+                && a
+                    .tx
                     .send(AgentMsg::UpdateAvailable {
                         version: v.clone(),
                         force: false,
                     })
                     .is_ok()
             {
+                a.offered = Some(v.clone());
+                log::info!("told {id} to update {} -> {v}", a.version);
                 n += 1;
             }
         }
@@ -1494,6 +1562,7 @@ pub fn spawn_housekeeping(relay: Shared) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         let mut last_release = relay.release_version();
+        relay.offer_updates();
         let mut n: u64 = 0;
         loop {
             tick.tick().await;
@@ -1505,9 +1574,9 @@ pub fn spawn_housekeeping(relay: Shared) {
             let release = relay.release_version();
             if release != last_release {
                 last_release = release;
-                let pushed = relay.push_updates();
-                log::info!("new release published, {pushed} computers told to update");
+                log::info!("new release published; computers update once nobody uses them");
             }
+            relay.offer_updates();
         }
     });
 }
@@ -3985,6 +4054,7 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
             stats: None,
             activity: None,
             public: public.clone(),
+            offered: None,
         },
     ) {
         drop(old); // an older connection of the same machine: its loop ends (rx gives None)
@@ -4006,14 +4076,9 @@ async fn agent_loop(r: Shared, socket: WebSocket, public: Option<String>) {
         on: r.read_store(|s| s.locate),
     });
     let _ = tx.send(r.read_store(|s| s.announce_msg()));
-    if let Some(v) = r.release_version()
-        && crate::version::is_newer(&v, &version)
-    {
-        let _ = tx.send(AgentMsg::UpdateAvailable {
-            version: v,
-            force: false,
-        });
-    }
+    // An older host is told now if nobody uses the computer, else later
+    // (housekeeping).
+    r.offer_updates();
     // Only the `agents` entry may keep the channel open: when a newer connection
     // of the same machine replaces it, `rx` ends and this socket is closed, so
     // that helper reconnects. Kept open, it went on answering pings while the
@@ -4666,7 +4731,9 @@ async fn viewer_loop(
     };
     {
         let mut sessions = r.sessions.lock().unwrap();
-        sessions.remove(&session_id);
+        if let Some(e) = sessions.remove(&session_id) {
+            r.note_used(&e.view.machine_id);
+        }
         r.connected.send_replace(sessions.len());
     }
     let bye = SessionMsg::Closed {

@@ -9,6 +9,14 @@
 //!
 //! Order matters: the server is replaced before the computers are offered the
 //! new version, so computers never run ahead of their server.
+//!
+//! Nothing is installed in the middle of someone's work: replacing the server
+//! (which ends every connection) waits until nobody has been connected to any
+//! computer for `ServerConfig.update_quiet_secs` (`Relay::quiet_enough`); a
+//! release found meanwhile is kept and installed once it is quiet, without
+//! asking GitHub again. An administrator's "Update now" doesn't wait. Each
+//! computer's host is then offered the update once nobody uses that computer
+//! (`Relay::offer_updates`).
 
 use crate::util::sha256_hex;
 use crate::version::Version;
@@ -20,6 +28,8 @@ use std::time::Duration;
 
 pub const GITHUB_API: &str = "https://api.github.com";
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// While a found release waits for quiet, how often quiet is looked for.
+const QUIET_POLL: Duration = Duration::from_secs(30);
 const SUMS: &str = "SHA256SUMS.txt";
 /// Set across the restart: the version the new program file should be.
 const UPDATED_TO: &str = "FARLINK_UPDATED_TO";
@@ -231,6 +241,8 @@ pub fn parse_sums(text: &str) -> HashMap<String, String> {
 pub struct Applied {
     pub server_replaced: bool,
     pub published: Option<String>,
+    /// The server needs replacing but `ready` said not now: nothing changed.
+    pub waits: bool,
 }
 
 fn is_newer(a: &str, b: Option<&str>) -> bool {
@@ -243,18 +255,29 @@ fn is_newer(a: &str, b: Option<&str>) -> bool {
 
 /// Bring this server and its releases folder up to `latest`.
 /// `server_exe`: the program file to replace (`None` = leave the server alone).
+/// `ready`: may the server be replaced (and restarted) now? Asked before
+/// downloading and again right before anything changes; when it says no,
+/// nothing changes and the result `waits`.
 pub fn apply(
     latest: &Latest,
     running: &str,
     published: Option<&str>,
     releases_dir: &Path,
     server_exe: Option<(&Path, &str)>,
+    ready: &dyn Fn() -> bool,
 ) -> Result<Applied> {
     let mut done = Applied::default();
     let server_needed = server_exe.is_some() && is_newer(&latest.version, Some(running));
     let publish_needed = is_newer(&latest.version, published);
     if !server_needed && !publish_needed {
         return Ok(done);
+    }
+    let waits = Applied {
+        waits: true,
+        ..Applied::default()
+    };
+    if server_needed && !ready() {
+        return Ok(waits);
     }
     let sums_url = latest
         .assets
@@ -304,6 +327,10 @@ pub fn apply(
         if programs.is_empty() {
             bail!("release {} has no programs for computers", latest.version);
         }
+    }
+    // Someone may have connected while it downloaded.
+    if server_needed && !ready() {
+        return Ok(waits);
     }
 
     if let (Some(bytes), Some((exe, _))) = (server_bytes, server_exe) {
@@ -375,41 +402,77 @@ pub fn spawn(relay: crate::server::Shared, repo: String) {
     tokio::spawn(async move {
         log::info!("updates: following GitHub releases of {repo}");
         let mut tick = tokio::time::interval(CHECK_EVERY);
+        let mut poll = tokio::time::interval(QUIET_POLL);
+        // A release found while someone was connected: installed once quiet.
+        let mut waiting: Option<Latest> = None;
         loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = relay.update_now.notified() => log::info!("updates: check asked for by the administrator"),
-            }
+            // `asked`: the administrator's "Update now" (installs at once).
+            let asked = tokio::select! {
+                _ = tick.tick() => false,
+                _ = relay.update_now.notified() => {
+                    log::info!("updates: check asked for by the administrator");
+                    true
+                }
+                _ = poll.tick(), if waiting.is_some() => {
+                    if !relay.quiet_enough(None) {
+                        continue;
+                    }
+                    false
+                }
+            };
             relay.set_update_status(|s| s.checking = true);
             let (relay2, repo2, exe2, broken2) =
                 (relay.clone(), repo.clone(), exe.clone(), broken.clone());
-            let result = tokio::task::spawn_blocking(move || -> Result<(Applied, String)> {
-                // FARLINK_GITHUB_API: a stand-in GitHub for testing.
-                let api = std::env::var("FARLINK_GITHUB_API").unwrap_or_else(|_| GITHUB_API.into());
-                let latest = fetch_latest(&api, &repo2)?;
+            // Hourly checks ask GitHub again (there may be a newer one); the
+            // quiet poll installs what was found.
+            let known = waiting.take().filter(|_| !asked);
+            let result = tokio::task::spawn_blocking(move || -> Result<(Applied, Latest)> {
+                let latest = match known {
+                    Some(l) => l,
+                    None => {
+                        // FARLINK_GITHUB_API: a stand-in GitHub for testing.
+                        let api = std::env::var("FARLINK_GITHUB_API")
+                            .unwrap_or_else(|_| GITHUB_API.into());
+                        fetch_latest(&api, &repo2)?
+                    }
+                };
                 let published = relay2.release_version();
                 let target = crate::util::current_target();
                 let server = exe2
                     .as_deref()
                     .filter(|_| broken2.as_deref() != Some(&latest.version))
                     .map(|e| (e, target));
-                Ok((
-                    apply(
-                        &latest,
-                        crate::VERSION,
-                        published.as_deref(),
-                        &relay2.cfg.releases_dir,
-                        server,
-                    )?,
-                    latest.version,
-                ))
+                let ready = || asked || relay2.quiet_enough(None);
+                let done = apply(
+                    &latest,
+                    crate::VERSION,
+                    published.as_deref(),
+                    &relay2.cfg.releases_dir,
+                    server,
+                    &ready,
+                )?;
+                Ok((done, latest))
             })
             .await;
+            let result = result.map(|r| {
+                r.map(|(done, latest)| {
+                    let version = latest.version.clone();
+                    if done.waits {
+                        waiting = Some(latest);
+                    }
+                    (done, version)
+                })
+            });
             let (ok, text) = match &result {
                 Ok(Ok((done, version))) => (
                     true,
                     if done.server_replaced {
                         format!("updated to {version}, restarting")
+                    } else if done.waits {
+                        format!(
+                            "{version} found; installs once nobody has been connected for {}",
+                            quiet_words(relay.cfg.update_quiet_secs)
+                        )
                     } else if done.published.is_some() {
                         format!("published {version} for computers")
                     } else if broken.as_deref() == Some(version.as_str()) {
@@ -432,6 +495,9 @@ pub fn spawn(relay: crate::server::Shared, repo: String) {
             });
             match result {
                 Ok(Ok((done, version))) => {
+                    if done.waits {
+                        log::info!("updates: {text}");
+                    }
                     if let Some(v) = &done.published {
                         log::info!("updates: published {v} for computers");
                     }
@@ -449,6 +515,15 @@ pub fn spawn(relay: crate::server::Shared, repo: String) {
             }
         }
     });
+}
+
+/// "15 min", "1 h", "30 s" for the update status.
+fn quiet_words(secs: u64) -> String {
+    match secs {
+        s if s >= 3600 && s % 3600 == 0 => format!("{} h", s / 3600),
+        s if s >= 60 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
 }
 
 #[cfg(test)]
@@ -546,6 +621,7 @@ mod tests {
             Some("0.2.0"),
             dir,
             Some((Path::new("/x"), "x86_64-unknown-linux-gnu")),
+            &|| true,
         )
         .unwrap();
         assert_eq!(done, Applied::default());
@@ -554,8 +630,35 @@ mod tests {
             assets: HashMap::new(),
         };
         assert_eq!(
-            apply(&older, "0.2.0", Some("0.2.0"), dir, None).unwrap(),
+            apply(&older, "0.2.0", Some("0.2.0"), dir, None, &|| true).unwrap(),
             Applied::default()
         );
+    }
+
+    #[test]
+    fn replacing_the_server_waits_until_ready() {
+        // No assets at all: anything downloaded would fail.
+        let newer = Latest {
+            version: "0.3.0".into(),
+            assets: HashMap::new(),
+        };
+        let dir = Path::new("/nonexistent");
+        let server = Some((Path::new("/x"), "x86_64-unknown-linux-gnu"));
+        let done = apply(&newer, "0.2.0", Some("0.2.0"), dir, server, &|| false).unwrap();
+        assert!(done.waits && !done.server_replaced && done.published.is_none());
+        // Ready: it goes ahead (and fails here, there being nothing to fetch).
+        assert!(apply(&newer, "0.2.0", Some("0.2.0"), dir, server, &|| true).is_err());
+        // Only publishing for computers never waits: each computer's host
+        // waits for its own quiet (`Relay::offer_updates`).
+        assert!(apply(&newer, "0.3.0", Some("0.2.0"), dir, server, &|| false).is_err());
+        assert!(apply(&newer, "0.2.0", Some("0.2.0"), dir, None, &|| false).is_err());
+    }
+
+    #[test]
+    fn quiet_words_read_well() {
+        assert_eq!(quiet_words(900), "15 min");
+        assert_eq!(quiet_words(3600), "1 h");
+        assert_eq!(quiet_words(5400), "90 min");
+        assert_eq!(quiet_words(30), "30 s");
     }
 }

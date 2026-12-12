@@ -621,6 +621,7 @@ pub fn server_linux_plan(
         agent_ping: None,
         audit: Default::default(),
         person_idle_secs: 3600,
+        update_quiet_secs: 900,
     };
     let mut steps = vec![
         Step::Mkdir("/opt/farlink-server".into()),

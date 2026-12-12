@@ -21,6 +21,46 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// How often the host asks for updates on its own (the server also pushes).
 const UPDATE_CHECK: Duration = Duration::from_secs(6 * 3600);
+/// Updates (they restart the host, ending its connections) wait until nobody
+/// has been connected for this long: its own checks, and an offer from the
+/// relay that arrives while someone is connected. The relay's default
+/// (`ServerConfig.update_quiet_secs`). An administrator's "Update" doesn't wait.
+const UPDATE_QUIET: Duration = Duration::from_secs(15 * 60);
+
+/// Connections open on this computer and when the last one ended, so updates
+/// never interrupt someone's work.
+#[derive(Clone, Default)]
+pub struct InUse(Arc<std::sync::Mutex<InUseState>>);
+
+#[derive(Default)]
+struct InUseState {
+    open: usize,
+    ended: Option<Instant>,
+}
+
+/// Held by a session while it runs ([`InUse::start`]).
+pub struct InUseGuard(InUse);
+
+impl InUse {
+    pub fn start(&self) -> InUseGuard {
+        self.0.lock().unwrap().open += 1;
+        InUseGuard(self.clone())
+    }
+
+    /// Nobody connected now, nor within `quiet` before `now`.
+    pub fn quiet(&self, quiet: Duration, now: Instant) -> bool {
+        let s = self.0.lock().unwrap();
+        s.open == 0 && s.ended.is_none_or(|t| now.saturating_duration_since(t) >= quiet)
+    }
+}
+
+impl Drop for InUseGuard {
+    fn drop(&mut self) {
+        let mut s = (self.0).0.lock().unwrap();
+        s.open -= 1;
+        s.ended = Some(Instant::now());
+    }
+}
 const HEARTBEAT: Duration = Duration::from_secs(30);
 /// A screen still for this long gets its rough JPEG parts sent again sharp.
 const REFINE_AFTER: Duration = Duration::from_millis(300);
@@ -76,6 +116,8 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
     // "Someone connected" notices (each viewer once in a while), told by
     // the sessions' screen threads.
     let notices = Arc::new(std::sync::Mutex::new(crate::notice::Notices::default()));
+    // Open connections, so updates wait for nobody to be connected.
+    let in_use = InUse::default();
     // The administrators' message for everyone stays on screen while the
     // relay is out of reach.
     let (mut announcer, mut announce_done) = crate::announce::Announcer::new(opts.demo);
@@ -91,6 +133,7 @@ pub async fn run_agent(cfg_path: PathBuf, mut cfg: HostConfig, opts: HostOptions
             disks: &disks,
             ups: &ups,
             notices: &notices,
+            in_use: &in_use,
         };
         match agent_connection(
             &cfg_path,
@@ -123,6 +166,7 @@ struct Agent<'a> {
     disks: &'a crate::disk_health::Watch,
     ups: &'a crate::ups::Watch,
     notices: &'a Arc<std::sync::Mutex<crate::notice::Notices>>,
+    in_use: &'a InUse,
     announcer: &'a mut crate::announce::Announcer,
     announce_done: &'a mut tokio::sync::mpsc::UnboundedReceiver<crate::announce::Outcome>,
 }
@@ -206,6 +250,9 @@ async fn agent_connection(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = Instant::now();
+    // The relay offered an update while someone was connected: installed
+    // once nobody has been for `UPDATE_QUIET`.
+    let mut offer_waits = false;
     let mut activity_tick = tokio::time::interval(crate::activity::SEND_EVERY);
     let mut activity_sent = None;
     let mut apps_tick = tokio::time::interval_at(
@@ -354,7 +401,9 @@ async fn agent_connection(
                         let server = cfg.server_url.clone();
                         // A person's (or a link's) input is someone using this computer.
                         let counts = crate::activity::counts_as_use(&by);
+                        let in_use = agent.in_use.start();
                         tokio::spawn(async move {
+                            let _in_use = in_use;
                             if let Err(e) = run_session(server, id, secret, session_id, view_only, shell, counts, Some(on_viewing), demo).await {
                                 log::warn!("session ended: {e:#}");
                             }
@@ -427,6 +476,13 @@ async fn agent_connection(
                         if !force && (opts.no_update || !crate::version::is_newer(&version, crate::VERSION)) {
                             continue;
                         }
+                        // The relay offers only while nobody is connected, but
+                        // someone may have connected since: not now.
+                        if !force && !agent.in_use.quiet(Duration::ZERO, Instant::now()) {
+                            log::info!("update to {version} waits: someone is connected");
+                            offer_waits = true;
+                            continue;
+                        }
                         let result = if opts.no_update {
                             Err(UpdateError::new(Some(version.clone()), "updates are switched off on this computer".into(), String::new()))
                         } else {
@@ -454,8 +510,14 @@ async fn agent_connection(
                 .ok();
                 let hb = AgentMsg::Heartbeat { monitors: monitors.clone(), stats };
                 sink.send(Message::Text(serde_json::to_string(&hb)?.into())).await?;
-                if !opts.no_update && last_update_check.elapsed() > UPDATE_CHECK {
+                // Not in the middle of someone's work: tried again on a later
+                // heartbeat until nobody has been connected for a while.
+                if !opts.no_update
+                    && (offer_waits || last_update_check.elapsed() > UPDATE_CHECK)
+                    && agent.in_use.quiet(UPDATE_QUIET, Instant::now())
+                {
                     *last_update_check = Instant::now();
+                    offer_waits = false;
                     let result = run_update(&cfg.server_url, false).await;
                     heard = Instant::now(); // nothing was read meanwhile
                     match result {
@@ -2682,6 +2744,24 @@ pub mod service {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn updates_wait_until_nobody_is_connected() {
+        use super::{Duration, InUse, Instant};
+        let quiet = Duration::from_secs(900);
+        let in_use = InUse::default();
+        assert!(in_use.quiet(quiet, Instant::now()), "never used");
+        let a = in_use.start();
+        let b = in_use.start();
+        assert!(!in_use.quiet(Duration::ZERO, Instant::now()), "connected now");
+        drop(a);
+        assert!(!in_use.quiet(Duration::ZERO, Instant::now()), "one still open");
+        drop(b);
+        let now = Instant::now();
+        assert!(in_use.quiet(Duration::ZERO, now), "nobody connected now");
+        assert!(!in_use.quiet(quiet, now), "but just now");
+        assert!(in_use.quiet(quiet, now + quiet), "quiet long enough");
+    }
+
     #[test]
     fn spare_cpu_switches_with_a_gap() {
         let d = SpareCpu::decide;

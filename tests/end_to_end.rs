@@ -718,6 +718,52 @@ async fn published_updates_are_offered_and_verified() {
     }
 }
 
+/// Updates restart the host: an older host is told only once nobody has been
+/// connected to its computer for `update_quiet_secs`, and only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_are_offered_updates_only_when_nobody_uses_them() {
+    let s = start_server_with(|c| c.update_quiet_secs = 2).await;
+    let (mut agent, id, secret) = fake_host(&s).await;
+    assert_eq!(s.relay.quiet_for(Some(&id)), Some(Duration::MAX), "never used");
+    let url = s.ws(&format!("/ws/view/{id}?token={}", s.admin));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host, _) = accept_session(&s, &mut agent, &id, &secret).await;
+    let mut viewer = viewer_task.await.unwrap();
+    let _hello: SessionMsg = next_json(&mut viewer).await;
+
+    std::fs::create_dir_all(&s.relay.cfg.releases_dir).unwrap();
+    std::fs::write(s.relay.cfg.releases_dir.join("version.txt"), "99.0.0\n").unwrap();
+    assert_eq!(s.relay.quiet_for(Some(&id)), None, "someone is connected");
+    assert_eq!(s.relay.quiet_for(None), None);
+    assert_eq!(s.relay.offer_updates(), 0, "not while someone is connected");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), agent.next())
+            .await
+            .is_err(),
+        "nothing sent to the host"
+    );
+
+    viewer.close(None).await.unwrap();
+    let left = std::time::Instant::now();
+    while s.relay.quiet_for(Some(&id)).is_none() {
+        assert!(left.elapsed() < Duration::from_secs(10), "session never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.relay.offer_updates(), 0, "not right after either");
+    assert!(!s.relay.quiet_enough(None), "the server waits too");
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(s.relay.quiet_enough(None));
+    s.relay.offer_updates();
+    match next_json::<AgentMsg>(&mut agent).await {
+        AgentMsg::UpdateAvailable { version, force } => {
+            assert_eq!(version, "99.0.0");
+            assert!(!force);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.relay.offer_updates(), 0, "told once");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_desktop_app_package_is_offered_to_linux_apps_only() {
     let s = start_server().await;
@@ -1880,14 +1926,19 @@ async fn server_updates_itself_and_publishes_from_github() {
     let done = blocking(move || {
         let latest = fetch_latest(&api, "o/farlink").unwrap();
         assert_eq!(latest.version, "0.9.0");
-        apply(
-            &latest,
-            "0.1.0",
-            Some("0.1.0"),
-            &r,
-            Some((&e, "x86_64-unknown-linux-gnu")),
-        )
-        .unwrap()
+        // Someone connects while it downloads: nothing changes, it waits.
+        let asked = std::cell::Cell::new(0);
+        let busy_later = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        let server = Some((e.as_path(), "x86_64-unknown-linux-gnu"));
+        let waits = apply(&latest, "0.1.0", Some("0.1.0"), &r, server, &busy_later).unwrap();
+        assert!(waits.waits && !waits.server_replaced && waits.published.is_none());
+        assert_eq!(asked.get(), 2, "asked before downloading and again after");
+        assert_eq!(std::fs::read(&e).unwrap(), b"old server");
+        assert!(!r.join("version.txt").exists(), "nothing published");
+        apply(&latest, "0.1.0", Some("0.1.0"), &r, server, &|| true).unwrap()
     })
     .await;
     assert!(done.server_replaced);
@@ -1942,6 +1993,7 @@ async fn server_updates_itself_and_publishes_from_github() {
             Some("0.9.0"),
             &r,
             Some((&e, "x86_64-unknown-linux-gnu")),
+            &|| true,
         )
         .unwrap_err()
     })

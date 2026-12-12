@@ -212,6 +212,15 @@ sudo farlink-server publish 0.2.0 ./releases --config /etc/farlink-server/config
 Every connected computer downloads it, checks its fingerprint (SHA-256) and restarts itself — no questions asked.
 The desktop app updates itself on its next start.
 
+**Updates never interrupt work.** A computer's Farlink host is told to update only once nobody (you, a person, a
+temporary link, Claude through `farlink mcp`, an open shell or files window) has been connected to that computer
+for 15 minutes. A server following GitHub releases (`update_from_github`) waits the same way before replacing
+itself, but for *every* computer: restarting the server ends all connections. Meanwhile the web admin's
+Version page says "… found; installs once nobody has been connected for 15 min". Change the wait with
+`"update_quiet_secs"` in the server settings (0 = don't wait). Asking for it yourself — **Update now** for the
+server, **Update** / **Update all** for computers — doesn't wait. The desktop app restarts into its update only
+while no connection is open.
+
 On Windows the desktop app installs itself the first time it is started: the downloaded `farlink.exe`
 copies itself to `%LOCALAPPDATA%\Programs\Farlink` (no administrator needed), adds Farlink to the Start
 menu and the Desktop and to Settings › Apps (uninstall there, or `farlink uninstall`), starts at login,
