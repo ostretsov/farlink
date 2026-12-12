@@ -6,7 +6,8 @@
 //!   speaks; Windows: `hid.dll` feature reports, [`win`]) → [`Ups`] →
 //!   `AgentMsg::Ups` when something changed enough ([`changed_enough`]: power
 //!   lost or back, a flag, the self-test result at once; charge, runtime and
-//!   load in bigger steps, or every [`REFRESH`]). Linux: nothing yet. The demo
+//!   load in bigger steps, or every [`REFRESH`]). Linux: what NUT's `upsd`
+//!   knows ([`nut`]: its USB driver holds the UPS). The demo
 //!   helper reports [`demo_ups`].
 //! * Reading ([`decode`], pure, tested with a fake device): the values NUT's
 //!   `usbhid-ups` reads for CyberPower (`cps-hid.c`), by HID usage and the
@@ -338,6 +339,30 @@ pub fn field_matches(field: &[Usage], chain: &[Usage], usage: Usage) -> bool {
     parents.iter().all(|p| rest.any(|c| c == p))
 }
 
+/// HID unit (`Unit` item: system + exponents of length, mass, time…) and
+/// unit exponent → factor from the raw value to SI (volts, watts, seconds,
+/// kelvin). HID's "SI linear" system counts in centimetres and grams, so a
+/// UPS reporting volts or watts (g·cm²/s³…) gives exponent 7 to mean "×1":
+/// 10⁷ times the CGS factor 10⁻⁷. Taking the exponent alone made every
+/// CyberPower "rated 4294967295 W" (810 × 10⁷, saturated).
+pub fn hid_scale(units: u32, exp: u32) -> f64 {
+    let signed = |n: u32| {
+        let n = (n & 0xF) as i32;
+        if n >= 8 { n - 16 } else { n }
+    };
+    let nibble = |i: u32| signed(units >> (4 * i));
+    // System 1 = SI linear: length in cm (10⁻² m), mass in g (10⁻³ kg).
+    let base = if units & 0xF == 1 {
+        -2 * nibble(1) - 3 * nibble(2)
+    } else {
+        0
+    };
+    10f64.powi(signed(exp) + base)
+}
+
+/// No desktop or rack UPS is rated for more (a bad reading otherwise).
+const MAX_WATTS: f64 = 100_000.0;
+
 fn first(dev: &mut dyn HidUps, places: &[Field]) -> Option<f64> {
     places
         .iter()
@@ -376,7 +401,9 @@ pub fn decode(dev: &mut dyn HidUps, maker: &str, model: &str, serial: &str) -> O
         load: first(dev, LOAD)
             .filter(|&l| l >= 0.0)
             .map(|l| l.min(255.0) as u8),
-        watts: first(dev, WATTS).filter(|&w| w > 0.0).map(|w| w as u32),
+        watts: first(dev, WATTS)
+            .filter(|&w| w > 0.0 && w <= MAX_WATTS)
+            .map(|w| w as u32),
         input_volts: first(dev, INPUT_VOLTS)
             .filter(|v| (0.0..1000.0).contains(v))
             .map(|v| v as f32),
@@ -901,8 +928,8 @@ impl Watch {
             demo,
             ..Default::default()
         };
-        if !demo && !cfg!(windows) {
-            return w; // Linux: later
+        if !demo && !cfg!(any(windows, target_os = "linux")) {
+            return w;
         }
         let latest = w.latest.clone();
         let demo_test = w.demo_test.clone();
@@ -1002,7 +1029,11 @@ fn start_quick_test() -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn start_quick_test() -> Result<(), String> {
-    Err("starting a UPS self-test works on Windows only for now".into())
+    Err(
+        "starting a UPS self-test from Farlink works on Windows only for now \
+         (Linux: NUT's `upscmd <ups> test.battery.start.quick`)"
+            .into(),
+    )
 }
 
 /// A made-up CyberPower for the demo helper and tests: on mains, full,
@@ -1029,9 +1060,238 @@ pub fn read() -> Vec<Ups> {
     win::read_all()
 }
 
+/// Linux: what NUT's `upsd` on this computer knows ([`nut`]). NUT's USB
+/// driver claims the UPS for itself, so asking it is the only way while it
+/// runs; without NUT no UPS is seen.
 #[cfg(not(windows))]
 pub fn read() -> Vec<Ups> {
-    Vec::new()
+    nut::read_all()
+}
+
+/// **NUT** (Network UPS Tools, `apt install nut`): its `upsd` answers a
+/// plain-text protocol on TCP 3493 (localhost by default, no password to
+/// read). `LIST UPS` → names, `LIST VAR <ups>` → variables
+/// (`battery.charge`, `ups.status` "OL CHRG"…) → [`from_vars`] (pure).
+pub mod nut {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    pub const PORT: u16 = 3493;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    /// A list longer than this is not a UPS's.
+    const MAX_LINES: usize = 2000;
+
+    /// Every UPS the local `upsd` knows (none when NUT doesn't run).
+    pub fn read_all() -> Vec<Ups> {
+        let upsmon = upsmon_running();
+        [
+            SocketAddr::from(([127, 0, 0, 1], PORT)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, PORT)),
+        ]
+        .into_iter()
+        .find_map(|a| read_from(a, upsmon).ok())
+        .unwrap_or_default()
+    }
+
+    /// Every UPS the `upsd` at `addr` knows; one whose driver is away
+    /// (`ERR DATA-STALE`, `DRIVER-NOT-CONNECTED`) is left out.
+    pub fn read_from(addr: SocketAddr, upsmon: bool) -> std::io::Result<Vec<Ups>> {
+        let stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        let mut c = Client {
+            r: BufReader::new(stream.try_clone()?),
+            w: stream,
+        };
+        let names: Vec<String> = c
+            .list("UPS")?
+            .iter()
+            .filter_map(|l| match words(l).as_slice() {
+                [t, name, ..] if t == "UPS" => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for name in names {
+            let Ok(lines) = c.list(&format!("VAR {name}")) else {
+                continue;
+            };
+            let vars: BTreeMap<String, String> = lines
+                .iter()
+                .filter_map(|l| match words(l).as_slice() {
+                    [t, ups, var, value] if t == "VAR" && *ups == name => {
+                        Some((var.clone(), value.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            out.extend(from_vars(&vars, upsmon));
+        }
+        let _ = c.w.write_all(b"LOGOUT\n");
+        Ok(out)
+    }
+
+    struct Client {
+        r: BufReader<TcpStream>,
+        w: TcpStream,
+    }
+
+    impl Client {
+        /// `LIST <what>` → the lines between `BEGIN LIST` and `END LIST`.
+        fn list(&mut self, what: &str) -> std::io::Result<Vec<String>> {
+            let bad = |m: String| std::io::Error::other(m);
+            self.w.write_all(format!("LIST {what}\n").as_bytes())?;
+            let begin = format!("BEGIN LIST {what}");
+            let end = format!("END LIST {what}");
+            let mut first = true;
+            let mut out = Vec::new();
+            loop {
+                let mut line = String::new();
+                if self.r.read_line(&mut line)? == 0 {
+                    return Err(bad("upsd closed the connection".into()));
+                }
+                let line = line.trim_end_matches(['\r', '\n']);
+                if first {
+                    if line != begin {
+                        return Err(bad(format!("upsd: {line}")));
+                    }
+                    first = false;
+                } else if line == end {
+                    return Ok(out);
+                } else if out.len() >= MAX_LINES {
+                    return Err(bad("upsd: list too long".into()));
+                } else {
+                    out.push(line.to_string());
+                }
+            }
+        }
+    }
+
+    /// A protocol line's words: spaces apart, `"…"` with `\"` and `\\`.
+    pub fn words(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut chars = line.chars().peekable();
+        loop {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            let Some(c) = chars.next() else { return out };
+            let mut w = String::new();
+            if c == '"' {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => w.extend(chars.next()),
+                        c => w.push(c),
+                    }
+                }
+            } else {
+                w.push(c);
+                while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                    w.push(c);
+                }
+            }
+            out.push(w);
+        }
+    }
+
+    /// `ups.test.result` → [`TestResult`] (NUT's own words: "Done and
+    /// passed", "No test initiated"…).
+    pub fn test_result(s: &str) -> Option<TestResult> {
+        let s = s.to_lowercase();
+        Some(if s.contains("no test") || s.contains("not run") {
+            TestResult::NotRun
+        } else if s.contains("progress") {
+            TestResult::InProgress
+        } else if s.contains("abort") {
+            TestResult::Aborted
+        } else if s.contains("warning") {
+            TestResult::Warning
+        } else if s.contains("error") || s.contains("fail") {
+            TestResult::Error
+        } else if s.contains("passed") {
+            TestResult::Passed
+        } else if s.contains("scheduled") {
+            TestResult::Scheduled
+        } else {
+            return None;
+        })
+    }
+
+    /// One UPS's variables → [`Ups`] (`None`: it tells neither charge,
+    /// runtime nor status). `upsmon` = NUT's monitor runs here: it shuts the
+    /// computer down on battery at the low-battery flag, which the driver
+    /// raises at `battery.charge.low` → [`Ups::shutdown_at`]; without it
+    /// nothing is known about shutting down.
+    pub fn from_vars(vars: &BTreeMap<String, String>, upsmon: bool) -> Option<Ups> {
+        let text = |names: &[&str]| {
+            names
+                .iter()
+                .filter_map(|n| vars.get(*n))
+                .map(|v| v.trim())
+                .find(|v| !v.is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+        let num = |name: &str| {
+            vars.get(name)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let status = text(&["ups.status"]);
+        let flags: Vec<&str> = status.split_whitespace().collect();
+        let has = |f: &str| flags.contains(&f);
+        let charge = num("battery.charge").map(|c| c.clamp(0.0, 100.0) as u8);
+        let runtime = num("battery.runtime")
+            .filter(|&r| r >= 0.0)
+            .map(|r| r as u32);
+        if charge.is_none() && runtime.is_none() && flags.is_empty() {
+            return None;
+        }
+        Some(Ups {
+            model: match text(&["device.model", "ups.model"]) {
+                m if m.is_empty() => "UPS".into(),
+                m => m,
+            },
+            maker: maker_name(&text(&["device.mfr", "ups.mfr"])),
+            serial: real_serial(&text(&["device.serial", "ups.serial"])),
+            on_battery: has("OB") || (has("DISCHRG") && !has("OL")),
+            charging: has("CHRG"),
+            charge,
+            runtime,
+            load: num("ups.load")
+                .filter(|&l| l >= 0.0)
+                .map(|l| l.min(255.0) as u8),
+            watts: num("ups.realpower.nominal")
+                .filter(|&w| w > 0.0 && w <= MAX_WATTS)
+                .map(|w| w as u32),
+            input_volts: num("input.voltage")
+                .filter(|v| (0.0..1000.0).contains(v))
+                .map(|v| v as f32),
+            temp: num("ups.temperature")
+                .or_else(|| num("battery.temperature"))
+                .filter(|c| (-30.0..100.0).contains(c))
+                .map(|c| c as f32),
+            replace_battery: has("RB"),
+            low_battery: has("LB"),
+            overload: has("OVER"),
+            test: test_result(&text(&["ups.test.result"])),
+            shutdown_at: if upsmon {
+                num("battery.charge.low").map(|c| c.clamp(0.0, 100.0) as u8)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// NUT's `upsmon` (the part that shuts the computer down) runs here.
+    fn upsmon_running() -> bool {
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        dir.flatten().any(|e| {
+            std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "upsmon")
+        })
+    }
 }
 
 /// Windows: HID feature reports through `hid.dll` (Windows' own UPS
@@ -1157,7 +1417,7 @@ mod win {
                     if c.LogicalMin < 0 && bits < 64 && v >= 1 << (bits - 1) {
                         v -= 1 << bits; // signed
                     }
-                    return Some(v as f64 * unit_scale(c.UnitsExp));
+                    return Some(v as f64 * hid_scale(c.Units, c.UnitsExp));
                 }
             }
             // 1-bit flags are "buttons" to Windows.
@@ -1203,13 +1463,6 @@ mod win {
             }
             None
         }
-    }
-
-    /// HID unit exponent (a 4-bit signed number) → factor.
-    fn unit_scale(exp: u32) -> f64 {
-        let e = (exp & 0xF) as i32;
-        let e = if e >= 8 { e - 16 } else { e };
-        10f64.powi(e)
     }
 
     fn wide(s: &[u16]) -> Vec<u16> {
@@ -1993,5 +2246,273 @@ mod tests {
         assert_eq!(minutes_text(700), "12 min");
         assert_eq!(minutes_text(3600), "1 h");
         assert_eq!(minutes_text(3900), "1 h 5 min");
+    }
+
+    #[test]
+    fn hid_units_give_volts_and_watts_not_ten_million_times_more() {
+        // What a CyberPower's descriptor says (NUT device dumps).
+        const VOLTS: u32 = 0x00F0_D121; // g·cm²/(s³·A), SI linear
+        const WATTS: u32 = 0x0000_D121; // g·cm²/s³
+        const SECONDS: u32 = 0x0000_1001;
+        const KELVIN: u32 = 0x0001_0001;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9 * b.abs().max(1.0);
+        assert!(close(810.0 * hid_scale(WATTS, 7), 810.0));
+        assert!(close(121.0 * hid_scale(VOLTS, 7), 121.0));
+        assert!(close(2730.0 * hid_scale(VOLTS, 5), 27.3), "decivolts");
+        assert!(close(hid_scale(SECONDS, 0), 1.0));
+        assert!(close(hid_scale(KELVIN, 0), 1.0));
+        // No unit: the exponent alone (4-bit signed: 0xE = -2).
+        assert!(close(hid_scale(0, 0), 1.0));
+        assert!(close(hid_scale(0, 0xE), 0.01));
+        assert!(close(hid_scale(0, 3), 1000.0));
+        // Other systems (English linear): no CGS correction.
+        assert!(close(hid_scale(0x0000_D123, 0), 1.0));
+
+        // A rating no UPS has is left out instead of shown.
+        let mut f = cyberpower(true, 100.0, 1530.0, false, 1.0);
+        for (path, v) in &mut f.0 {
+            if path.last() == Some(&CONFIG_ACTIVE_POWER) {
+                *v = 810.0 * 1e7;
+            }
+        }
+        let u = decode(&mut f, "CPS", "CST135UC2", "").unwrap();
+        assert_eq!(u.watts, None);
+    }
+
+    /// What NUT 2.7.4's `upsc` shows for a CyberPower CST135UC2 on Ubuntu
+    /// (serial made up).
+    fn nut_cst135(status: &str) -> BTreeMap<String, String> {
+        [
+            ("battery.charge", "100"),
+            ("battery.charge.low", "60"),
+            ("battery.charge.warning", "20"),
+            ("battery.mfr.date", "CPS"),
+            ("battery.runtime", "25600"),
+            ("battery.runtime.low", "300"),
+            ("battery.type", "PbAcid"),
+            ("battery.voltage", "27.3"),
+            ("battery.voltage.nominal", "24"),
+            ("device.mfr", "CPS"),
+            ("device.model", "CST135UC2"),
+            ("device.serial", "CXXXX0000001"),
+            ("device.type", "ups"),
+            ("driver.name", "usbhid-ups"),
+            ("input.voltage", "121.0"),
+            ("input.voltage.nominal", "120"),
+            ("output.voltage", "121.0"),
+            ("ups.load", "0"),
+            ("ups.mfr", "CPS"),
+            ("ups.model", "CST135UC2"),
+            ("ups.realpower.nominal", "810"),
+            ("ups.serial", "CXXXX0000001"),
+            ("ups.status", status),
+            ("ups.test.result", "No test initiated"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn reads_what_nut_knows() {
+        let u = nut::from_vars(&nut_cst135("OL"), true).unwrap();
+        assert_eq!(
+            u,
+            Ups {
+                model: "CST135UC2".into(),
+                maker: "CyberPower".into(),
+                serial: "CXXXX0000001".into(),
+                on_battery: false,
+                charging: false,
+                charge: Some(100),
+                runtime: Some(25600),
+                load: Some(0),
+                watts: Some(810),
+                input_volts: Some(121.0),
+                temp: None,
+                replace_battery: false,
+                low_battery: false,
+                overload: false,
+                test: Some(TestResult::NotRun),
+                shutdown_at: Some(60),
+            }
+        );
+        assert_eq!(u.name(), "CyberPower CST135UC2");
+        // Without upsmon nothing shuts the computer down that we know of.
+        assert_eq!(
+            nut::from_vars(&nut_cst135("OL"), false)
+                .unwrap()
+                .shutdown_at,
+            None
+        );
+
+        // Power cut, battery low and worn out, overloaded.
+        let u = nut::from_vars(&nut_cst135("OB DISCHRG LB RB OVER"), true).unwrap();
+        assert!(u.on_battery && u.low_battery && u.replace_battery && u.overload);
+        assert!(!u.charging);
+        let u = nut::from_vars(&nut_cst135("OL CHRG"), true).unwrap();
+        assert!(!u.on_battery && u.charging);
+        // Only DISCHRG (no OL / OB) still means the battery runs it.
+        assert!(
+            nut::from_vars(&nut_cst135("DISCHRG"), true)
+                .unwrap()
+                .on_battery
+        );
+
+        // Missing or odd values; ups.* when device.* is absent; temperature.
+        let mut v = nut_cst135("OL");
+        for k in ["device.model", "device.mfr", "device.serial"] {
+            v.remove(k);
+        }
+        v.insert("ups.serial".into(), "000000000000".into());
+        v.insert("ups.realpower.nominal".into(), "8100000000".into());
+        v.insert("ups.load".into(), "-1".into());
+        v.insert("battery.charge".into(), "140".into());
+        v.insert("ups.temperature".into(), "31.5".into());
+        let u = nut::from_vars(&v, true).unwrap();
+        assert_eq!(
+            (u.model.as_str(), u.maker.as_str()),
+            ("CST135UC2", "CyberPower")
+        );
+        assert_eq!(u.serial, "", "placeholder serials are not used");
+        assert_eq!(
+            (u.watts, u.load, u.charge, u.temp),
+            (None, None, Some(100), Some(31.5))
+        );
+
+        // Nothing about power: not a UPS reading.
+        let mut v = BTreeMap::new();
+        v.insert("device.model".to_string(), "X".to_string());
+        assert_eq!(nut::from_vars(&v, true), None);
+    }
+
+    #[test]
+    fn nut_test_results_and_quoting() {
+        use nut::test_result;
+        for (text, want) in [
+            ("No test initiated", Some(TestResult::NotRun)),
+            ("Done and passed", Some(TestResult::Passed)),
+            ("Done and warning", Some(TestResult::Warning)),
+            ("Done and error", Some(TestResult::Error)),
+            ("Aborted", Some(TestResult::Aborted)),
+            ("In progress", Some(TestResult::InProgress)),
+            ("Test scheduled", Some(TestResult::Scheduled)),
+            ("", None),
+            ("Bogus", None),
+        ] {
+            assert_eq!(test_result(text), want, "{text}");
+        }
+        assert_eq!(
+            nut::words(r#"VAR ups  ups.status "OL CHRG""#),
+            ["VAR", "ups", "ups.status", "OL CHRG"]
+        );
+        assert_eq!(
+            nut::words(r#"UPS cyberpower "a \"quoted\" desc \\ here""#),
+            ["UPS", "cyberpower", r#"a "quoted" desc \ here"#]
+        );
+        assert_eq!(nut::words(r#"VAR u x """#), ["VAR", "u", "x", ""]);
+        assert!(nut::words("   ").is_empty());
+    }
+
+    /// A tiny `upsd` on 127.0.0.1: answers LIST UPS / LIST VAR like NUT,
+    /// `ERR DATA-STALE` for "stale"; returns its address and what it was asked.
+    fn fake_upsd() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut asked = Vec::new();
+            for line in BufReader::new(s).lines() {
+                let line = line.unwrap();
+                asked.push(line.clone());
+                let reply = match line.as_str() {
+                    "LIST UPS" => {
+                        "BEGIN LIST UPS\nUPS cyberpower \"CyberPower \\\"by the server\\\"\"\n\
+                                   UPS stale \"driver away\"\nEND LIST UPS\n"
+                            .to_string()
+                    }
+                    "LIST VAR cyberpower" => {
+                        let mut r = "BEGIN LIST VAR cyberpower\n".to_string();
+                        for (k, v) in nut_cst135("OL CHRG") {
+                            r += &format!("VAR cyberpower {k} \"{v}\"\n");
+                        }
+                        r + "END LIST VAR cyberpower\n"
+                    }
+                    "LIST VAR stale" => "ERR DATA-STALE\n".into(),
+                    "LOGOUT" => {
+                        let _ = w.write_all(b"OK Goodbye\n");
+                        break;
+                    }
+                    _ => "ERR UNKNOWN-COMMAND\n".into(),
+                };
+                w.write_all(reply.as_bytes()).unwrap();
+            }
+            asked
+        });
+        (addr, t)
+    }
+
+    #[test]
+    fn asks_upsd_over_the_network() {
+        let (addr, upsd) = fake_upsd();
+        let units = nut::read_from(addr, false).unwrap();
+        assert_eq!(units.len(), 1, "the UPS whose driver is away is left out");
+        let u = &units[0];
+        assert_eq!(u.name(), "CyberPower CST135UC2");
+        assert_eq!(
+            (u.charge, u.runtime, u.watts),
+            (Some(100), Some(25600), Some(810))
+        );
+        assert!(u.charging && !u.on_battery);
+        assert_eq!(u.shutdown_at, None);
+        assert_eq!(
+            upsd.join().unwrap(),
+            [
+                "LIST UPS",
+                "LIST VAR cyberpower",
+                "LIST VAR stale",
+                "LOGOUT"
+            ]
+        );
+
+        // Nobody listening: an error (the host then reports no UPS).
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = free.local_addr().unwrap();
+        drop(free);
+        assert!(nut::read_from(gone, false).is_err());
+    }
+
+    /// The real `upsd` of this computer (NUT running): `cargo test -- --ignored real_nut --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_nut_upsd() {
+        let units = nut::read_all();
+        println!("{units:#?}");
+        assert!(!units.is_empty(), "no UPS from upsd on localhost:3493");
+        assert!(
+            units
+                .iter()
+                .all(|u| u.charge.is_some() || u.runtime.is_some())
+        );
+    }
+
+    /// A server that isn't upsd (or a NUT that refuses) is an error, not a hang.
+    #[test]
+    fn something_else_on_the_nut_port_is_refused() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            w.write_all(b"ERR ACCESS-DENIED\n").unwrap();
+        });
+        let e = nut::read_from(addr, false).unwrap_err();
+        assert!(e.to_string().contains("ACCESS-DENIED"), "{e}");
+        t.join().unwrap();
     }
 }
