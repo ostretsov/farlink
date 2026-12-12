@@ -28,11 +28,13 @@ pub trait Desktop {
     /// it out because the viewer draws it itself. With `false`, pointer
     /// moves alone no longer count as a change.
     fn set_pointer_in_picture(&mut self, _on: bool) {}
-    /// Occasional pictures only (previews, screenshots): never hold what a
-    /// live session needs. Windows allows one DXGI duplication per screen
-    /// per process, so a preview desktop holding it made every session that
-    /// started within the next minute fall back to slow GDI capture.
-    fn occasional_use(&mut self) {}
+    /// `false`: pictures only now and then (previews, screenshots, a session
+    /// that watches no screen), so hold nothing a live session needs;
+    /// `true` (the start): a session watches the screen. Windows allows one
+    /// DXGI duplication per screen per process, so a preview desktop or a
+    /// shell session holding it sent the session that showed the screen to
+    /// slow GDI capture.
+    fn live_capture(&mut self, _on: bool) {}
     /// Where the pointer is right now. `None` = this system can't tell; the
     /// pointer then stays in the pictures.
     fn pointer(&mut self) -> Option<PointerPos> {

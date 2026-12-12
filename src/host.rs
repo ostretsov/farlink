@@ -562,7 +562,7 @@ fn preview_worker(
             // Never hold the screen duplication a session that starts right
             // after the previews needs (Windows: one per screen per process).
             if let Some(d) = desk.as_mut() {
-                d.occasional_use();
+                d.live_capture(false);
             }
         }
         // Requests for small pictures that piled up meanwhile all get the same
@@ -1309,6 +1309,8 @@ pub fn run_screen_for(
     let mut last_change: Vec<Instant> = monitors.iter().map(|_| Instant::now()).collect();
     // Monitors the viewer has on screen (None = all).
     let mut watch: Option<Vec<u8>> = None;
+    // Told to the desktop (`Desktop::live_capture`): someone watches a screen.
+    let mut live = true;
     let mut idle = IdleTracker::new(Instant::now());
     let mut pace = AutoPace::new(Instant::now(), &quality);
     let mut seq: u32 = 0;
@@ -1432,6 +1434,12 @@ pub fn run_screen_for(
             let start = Instant::now();
             // Watching a screen: the person here is told.
             let watching = watch.as_ref().is_none_or(|w| !w.is_empty()) && !monitors.is_empty();
+            // Shell / files / assistant sessions watch no screen: they must
+            // not hold the screen duplication a session showing it needs.
+            if watching != live {
+                live = watching;
+                desk.live_capture(live);
+            }
             if let Some(tell) = on_viewing.as_mut()
                 && let Some(v) = notice.due(start, watching, view_only)
             {
@@ -3534,9 +3542,82 @@ mod tests {
         fn input(&mut self, monitors: &[MonitorInfo], ev: &crate::proto::InputEvent) -> Result<()> {
             self.0.input(monitors, ev)
         }
-        fn occasional_use(&mut self) {
-            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fn live_capture(&mut self, on: bool) {
+            if !on {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
+    }
+
+    /// A desktop that records what it was told about live capture.
+    struct LiveLog(TestPattern, Arc<std::sync::Mutex<Vec<bool>>>);
+
+    impl Desktop for LiveLog {
+        fn monitors(&mut self) -> Result<Vec<MonitorInfo>> {
+            self.0.monitors()
+        }
+        fn capture(&mut self, m: &MonitorInfo) -> Result<crate::codec::Frame> {
+            self.0.capture(m)
+        }
+        fn input(&mut self, monitors: &[MonitorInfo], ev: &crate::proto::InputEvent) -> Result<()> {
+            self.0.input(monitors, ev)
+        }
+        fn changed(&mut self) -> bool {
+            self.0.changed()
+        }
+        fn live_capture(&mut self, on: bool) {
+            self.1.lock().unwrap().push(on);
+        }
+    }
+
+    #[test]
+    fn sessions_that_watch_no_screen_hold_no_live_capture() {
+        // Prod (WAREHOUSE8, v0.1.81): an assistant's shell session (`Watch []`)
+        // held Windows' only screen duplication, so the session showing the
+        // screen right after it captured with slow GDI (70 ms per picture).
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let t = told.clone();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let th = std::thread::spawn(move || {
+            let open =
+                move || Ok(Box::new(LiveLog(TestPattern::dual(), t.clone())) as Box<dyn Desktop>);
+            run_screen_for(&open, false, false, None, cmd_rx, out_tx, s2)
+        });
+        let drain = |out_rx: &mut tokio::sync::mpsc::Receiver<Message>, ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                if out_rx.try_recv().is_err() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        };
+        cmd_tx
+            .send(SessionMsg::Quality {
+                quality: Quality::preset(Preset::Fast),
+            })
+            .unwrap();
+        cmd_tx.send(SessionMsg::Watch { monitors: vec![] }).unwrap();
+        drain(&mut out_rx, 300);
+        assert_eq!(
+            *told.lock().unwrap(),
+            vec![false],
+            "shell session: not live"
+        );
+        cmd_tx
+            .send(SessionMsg::Watch { monitors: vec![1] })
+            .unwrap();
+        drain(&mut out_rx, 300);
+        assert_eq!(
+            *told.lock().unwrap(),
+            vec![false, true],
+            "a screen opened: live again"
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(out_rx);
+        th.join().unwrap();
     }
 
     #[test]
@@ -3574,7 +3655,7 @@ mod tests {
         assert_eq!(
             marked.load(std::sync::atomic::Ordering::SeqCst),
             opened,
-            "every desktop the previews open is marked for occasional use"
+            "every desktop the previews open is told it is not live"
         );
     }
 }
