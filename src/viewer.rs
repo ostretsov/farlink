@@ -278,8 +278,9 @@ struct OpenSession {
     shell: Option<ShellView>,
     /// Screens being recorded to a video (administrators: `can_record`).
     recordings: HashMap<u8, ScreenRecording>,
-    /// "Rec" / "Stop rec" clicked in this screen's window.
-    record_toggle: Option<u8>,
+    /// "Rec" / "Stop rec" clicked in one of the screen windows: every
+    /// screen starts or stops together.
+    record_toggle: bool,
     /// An administrator's connection to a computer (not a temporary link):
     /// its screen windows offer "Record".
     can_record: bool,
@@ -1273,7 +1274,7 @@ impl OpenSession {
             files_remote: remembered_remote,
             shell: None,
             recordings: HashMap::new(),
-            record_toggle: None,
+            record_toggle: false,
             can_record: false,
         }
     }
@@ -1289,20 +1290,26 @@ impl OpenSession {
         }
     }
 
-    /// "Rec" / "Stop rec" for screen `mon`: what to tell the user.
-    fn toggle_recording(&mut self, mon: &MonitorInfo) -> String {
-        if let Some(r) = self.recordings.remove(&mon.index) {
-            return recording_saved(r.rec.stop());
+    /// "Rec" / "Stop rec": while any screen is recorded every recording
+    /// stops, else every screen in `monitors` starts recording, each into
+    /// its own file. What to tell the user, one line per screen.
+    fn toggle_recording(&mut self, monitors: &[MonitorInfo]) -> Vec<String> {
+        if !self.recordings.is_empty() {
+            return self.stop_recordings();
         }
-        let path = new_temp_file(&self.name, &mon.label(), "mp4");
-        match crate::record::Recording::start(&path) {
-            Ok(rec) => {
-                self.recordings
-                    .insert(mon.index, ScreenRecording { rec, seen: None });
-                format!("Recording {} to {}", mon.label(), path.display())
+        let mut said = Vec::new();
+        for mon in monitors {
+            let path = new_temp_file(&self.name, &mon.label(), "mp4");
+            match crate::record::Recording::start(&path) {
+                Ok(rec) => {
+                    self.recordings
+                        .insert(mon.index, ScreenRecording { rec, seen: None });
+                    said.push(format!("Recording {} to {}", mon.label(), path.display()));
+                }
+                Err(e) => said.push(format!("Can't record {}: {e:#}", mon.label())),
             }
-            Err(e) => format!("Can't record: {e:#}"),
         }
+        said
     }
 
     /// Stop every recording of this connection (it is closing): what was saved.
@@ -5725,9 +5732,9 @@ impl ViewerApp {
                     MonitorResult::Disconnect => to_close.push(s.id),
                     MonitorResult::Nothing => {}
                 }
-                if s.record_toggle.take() == Some(mon.index) {
-                    recorded.push(s.toggle_recording(mon));
-                }
+            }
+            if std::mem::take(&mut s.record_toggle) && !s.files_only {
+                recorded.extend(s.toggle_recording(&monitors));
             }
             // A screen gone from the computer: its recording ends.
             let gone: Vec<u8> = s
@@ -6484,16 +6491,25 @@ fn monitor_bar(
                 *result = MonitorResult::Disconnect;
             }
             if s.can_record {
-                let resp = match s.recordings.get(&mon.index) {
+                // All screens record together; this window shows its own file.
+                let any = s.recordings.get(&mon.index).or_else(|| s.recordings.values().next());
+                let resp = match any {
                     Some(r) => {
                         ctx.request_repaint_after(Duration::from_millis(500));
-                        record_button(ui, &format!("Stop rec {}", record_time(r.rec.elapsed())), true)
-                            .on_hover_text(format!("Recording this screen to {}. Click to stop and save it", r.rec.path().display()))
+                        let hint = match s.recordings.get(&mon.index) {
+                            Some(own) => format!(
+                                "Recording every screen, each to its own file; this one to {}. Click to stop and save them all",
+                                own.rec.path().display()
+                            ),
+                            None => "Recording the other screens. Click to stop and save them all".to_string(),
+                        };
+                        record_button(ui, &format!("Stop rec {}", record_time(r.rec.elapsed())), true).on_hover_text(hint)
                     }
-                    None => record_button(ui, "Rec", false).on_hover_text("Record this screen to a video (MP4) in the temporary folder"),
+                    None => record_button(ui, "Rec", false)
+                        .on_hover_text("Record every screen of this computer, each to its own video (MP4) in the temporary folder"),
                 };
                 if resp.clicked() {
-                    s.record_toggle = Some(mon.index);
+                    s.record_toggle = true;
                 }
             }
             let (label, hint) = if s.controls_hidden {
@@ -12063,7 +12079,7 @@ mod tests {
     }
 
     #[test]
-    fn administrators_record_a_screen_to_an_mp4_in_the_temporary_folder() {
+    fn administrators_record_every_screen_each_to_its_own_mp4_in_the_temporary_folder() {
         // Connected to nothing: only the pictures this test puts in.
         let (handle, _rx) = SessionHandle::recording(true);
         let mut s = OpenSession::new(
@@ -12083,56 +12099,98 @@ mod tests {
             height: 200,
             primary: true,
         };
+        let mon2 = MonitorInfo {
+            index: 1,
+            name: "Screen 2".into(),
+            x: 420,
+            y: 0,
+            width: 320,
+            height: 200,
+            primary: false,
+        };
+        let monitors = [mon.clone(), mon2.clone()];
         let mut layouts = LayoutStore::default();
-        let ctx = egui::Context::default();
+        // One context per screen window, as each is its own viewport.
+        let ctxs = [egui::Context::default(), egui::Context::default()];
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1800.0, 600.0));
-        let mut frame = |s: &mut OpenSession, events: Vec<egui::Event>| {
+        let mut frame = |s: &mut OpenSession, m: &MonitorInfo, events: Vec<egui::Event>| {
             let raw = egui::RawInput {
                 screen_rect: Some(screen),
                 events,
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |ui| {
-                monitor_window(ui, s, &mon, "m1", "fp", &mut layouts);
+            let mut out = ctxs[m.index as usize].run_ui(raw, |ui| {
+                monitor_window(ui, s, m, "m1", "fp", &mut layouts);
             });
             out.textures_delta.clear();
             drawn_texts(&out)
         };
+        // Clicks the button whose text starts with `label` in screen `m`'s window.
+        type Draw<'a> =
+            dyn FnMut(&mut OpenSession, &MonitorInfo, Vec<egui::Event>) -> Vec<(String, Pos2)> + 'a;
+        let click_button = |frame: &mut Draw, s: &mut OpenSession, m: &MonitorInfo, label: &str| {
+            frame(s, m, vec![]);
+            let at = frame(s, m, vec![])
+                .into_iter()
+                .find(|t| t.0.trim().starts_with(label))
+                .unwrap_or_else(|| panic!("no {label:?} in screen {}", m.index))
+                .1
+                + Vec2::new(5.0, 5.0);
+            let click = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(s, m, vec![egui::Event::PointerMoved(at)]);
+            frame(s, m, vec![click(true)]);
+            frame(s, m, vec![click(false)]);
+            // Away again, so the next button found isn't hovered by accident.
+            frame(s, m, vec![egui::Event::PointerGone]);
+        };
         // People and temporary links: no button.
         s.can_record = false;
-        frame(&mut s, vec![]);
-        assert!(!frame(&mut s, vec![]).iter().any(|t| t.0.trim() == "Rec"));
-
-        s.can_record = true;
-        frame(&mut s, vec![]);
-        let at = frame(&mut s, vec![])
-            .into_iter()
-            .find(|t| t.0.trim() == "Rec")
-            .expect("administrators get Record")
-            .1
-            + Vec2::new(5.0, 5.0);
-        let click = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        frame(&mut s, vec![egui::Event::PointerMoved(at)]);
-        frame(&mut s, vec![click(true)]);
-        frame(&mut s, vec![click(false)]);
-        assert_eq!(s.record_toggle, Some(0));
-        s.record_toggle = None;
-
-        let started = s.toggle_recording(&mon);
-        let path = s.recordings[&0].rec.path().to_path_buf();
-        assert!(started.contains(&path.display().to_string()), "{started}");
-        assert!(path.starts_with(std::env::temp_dir()));
-        assert_eq!(path.extension().unwrap(), "mp4");
-        let texts = frame(&mut s, vec![]);
+        frame(&mut s, &mon, vec![]);
         assert!(
-            texts.iter().any(|t| t.0.trim().starts_with("Stop rec 0:0")),
-            "the button says it is recording: {texts:?}"
+            !frame(&mut s, &mon, vec![])
+                .iter()
+                .any(|t| t.0.trim() == "Rec")
         );
+
+        // "Rec" in the first screen's window starts both screens.
+        s.can_record = true;
+        click_button(&mut frame, &mut s, &mon, "Rec");
+        assert!(std::mem::take(&mut s.record_toggle));
+        let started = s.toggle_recording(&monitors);
+        assert_eq!(started.len(), 2, "{started:?}");
+        assert_eq!(s.recordings.len(), 2);
+        let paths: Vec<PathBuf> = [0u8, 1]
+            .iter()
+            .map(|i| s.recordings[i].rec.path().to_path_buf())
+            .collect();
+        assert_ne!(paths[0], paths[1], "each screen has its own file");
+        for (said, path) in started.iter().zip(&paths) {
+            assert!(said.contains(&path.display().to_string()), "{said}");
+            assert!(path.starts_with(std::env::temp_dir()));
+            assert_eq!(path.extension().unwrap(), "mp4");
+        }
+        // Both windows say they are recording.
+        for m in &monitors {
+            frame(&mut s, m, vec![]);
+            let texts = frame(&mut s, m, vec![]);
+            assert!(
+                texts.iter().any(|t| t.0.trim().starts_with("Stop rec 0:0")),
+                "screen {} says it is recording: {texts:?}",
+                m.index
+            );
+        }
+        // The second screen gets its own pictures.
+        {
+            let mut sh = s.handle.shared.lock().unwrap();
+            let c = sh.canvases.entry(1).or_default();
+            c.frame = Some(Frame::filled(160, 100, [0, 200, 0, 255]));
+            c.generation += 1;
+        }
 
         // The screen as the connection shows it (half size), with the pointer.
         let show = |s: &OpenSession, color: [u8; 4], pointer: (i32, i32)| {
@@ -12145,9 +12203,10 @@ mod tests {
             sh.pointer = Some((pointer.0, pointer.1, 7));
         };
         show(&s, [0, 0, 200, 255], (200, 100));
-        let (wait, failed) = s.record_step(&[mon.clone()]);
+        let (wait, failed) = s.record_step(&monitors);
         assert!(wait.is_none() && failed.is_empty());
         assert_eq!(s.recordings[&0].rec.pushed, 1);
+        assert_eq!(s.recordings[&1].rec.pushed, 1);
         // Nothing changed: nothing recorded.
         std::thread::sleep(Duration::from_millis(80));
         s.record_step(&[mon.clone()]);
@@ -12167,17 +12226,45 @@ mod tests {
         s.record_step(&[mon.clone()]);
         assert_eq!(s.recordings[&0].rec.pushed, 3);
 
-        // The connection closes: the video is finished and named.
-        let saved = s.stop_recordings();
-        assert_eq!(saved, [format!("Recording saved: {}", path.display())]);
+        // "Stop rec" in the second screen's window stops both: two videos.
+        click_button(&mut frame, &mut s, &mon2, "Stop rec");
+        assert!(std::mem::take(&mut s.record_toggle));
+        let saved = s.toggle_recording(&monitors);
+        let expect: Vec<String> = paths
+            .iter()
+            .map(|p| format!("Recording saved: {}", p.display()))
+            .collect();
+        assert_eq!(saved, expect);
         assert!(s.recordings.is_empty());
-        let data = std::fs::read(&path).unwrap();
-        assert_eq!(&data[4..8], b"ftyp");
-        assert!(
-            data.windows(4).any(|w| w == b"moov"),
-            "the index is written"
-        );
-        std::fs::remove_file(&path).unwrap();
+        for path in &paths {
+            let data = std::fs::read(path).unwrap();
+            assert_eq!(&data[4..8], b"ftyp");
+            assert!(
+                data.windows(4).any(|w| w == b"moov"),
+                "the index is written"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        // Both windows offer "Rec" again.
+        for m in &monitors {
+            frame(&mut s, m, vec![]);
+            assert!(frame(&mut s, m, vec![]).iter().any(|t| t.0.trim() == "Rec"));
+        }
+
+        // Closing the connection while recording finishes every file.
+        let started = s.toggle_recording(&monitors);
+        assert_eq!(started.len(), 2, "{started:?}");
+        let paths: Vec<PathBuf> = [0u8, 1]
+            .iter()
+            .map(|i| s.recordings[i].rec.path().to_path_buf())
+            .collect();
+        let saved = s.stop_recordings();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert!(s.recordings.is_empty());
+        for path in &paths {
+            assert!(path.exists());
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
