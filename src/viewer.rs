@@ -13,7 +13,7 @@ use crate::proto::{
     InputEvent, MonitorInfo, MouseButton, PowerAction, SessionMsg, monitor_fingerprint,
 };
 use crate::quality::{Codec, ColorDepth, Preset, Quality};
-use crate::server::{MachineSummary, MachineView, Overview};
+use crate::server::{MachineSummary, MachineView, Overview, SessionView};
 use crate::tray::{Tray, TrayEvent, TrayStatus};
 use crate::util::{human_duration, normalize_server_url, now_secs};
 use eframe::egui::{
@@ -1827,10 +1827,12 @@ fn matches_tags(m: &MachineView, filter: &HashMap<String, TagPick>) -> bool {
         .all(|(t, pick)| m.machine.tags.contains(t) == (*pick == TagPick::With))
 }
 
-/// The "Warnings" and "UPS" chips before the tags above the list: left click
-/// = only computers that have it, right click = only those that don't.
+/// The "In use", "Warnings" and "UPS" chips before the tags above the list:
+/// left click = only computers that have it, right click = only those that
+/// don't.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StateFilter {
+    in_use: Option<TagPick>,
     warnings: Option<TagPick>,
     ups: Option<TagPick>,
 }
@@ -1839,7 +1841,9 @@ impl StateFilter {
     fn matches(&self, m: &MachineView) -> bool {
         let fits =
             |pick: Option<TagPick>, has: bool| pick.is_none_or(|p| has == (p == TagPick::With));
-        fits(self.warnings, has_warning(m)) && fits(self.ups, has_ups(m))
+        fits(self.in_use, in_use(m))
+            && fits(self.warnings, has_warning(m))
+            && fits(self.ups, has_ups(m))
     }
 
     fn is_empty(&self) -> bool {
@@ -1857,6 +1861,60 @@ fn has_warning(m: &MachineView) -> bool {
             .as_ref()
             .is_some_and(|r| r.level >= Level::Watch)
         || m.ups.as_ref().is_some_and(|r| r.needs_look())
+}
+
+/// Whether someone is connected to the computer right now (controlling or
+/// watching, through the app, a browser, a link or `farlink mcp`).
+fn in_use(m: &MachineView) -> bool {
+    m.sessions > 0
+}
+
+/// Who is connected to each computer, from the overview's session list
+/// (administrators only: the relay leaves it empty for people).
+fn sessions_by_machine(ov: &Overview) -> HashMap<String, Vec<SessionView>> {
+    let mut by: HashMap<String, Vec<SessionView>> = HashMap::new();
+    for s in ov
+        .sessions
+        .iter()
+        .filter_map(|v| serde_json::from_value::<SessionView>(v.clone()).ok())
+    {
+        by.entry(s.machine_id.clone()).or_default().push(s);
+    }
+    by
+}
+
+/// Purple of an AI assistant (`farlink mcp`), as the web admin's "MCP" tag.
+const MCP_COLOR: Color32 = Color32::from_rgb(185, 164, 255);
+
+/// The small pill in a computer's row while someone is connected to it:
+/// "controlled" when any connection may use mouse and keyboard, else
+/// "watched"; "MCP · " first when an AI assistant is among them.
+fn in_use_pill(sessions: &[SessionView]) -> Option<(String, Color32)> {
+    if sessions.is_empty() {
+        return None;
+    }
+    let what = if sessions.iter().any(|s| !s.view_only) {
+        "controlled"
+    } else {
+        "watched"
+    };
+    Some(if sessions.iter().any(|s| s.mcp) {
+        (format!("MCP · {what}"), MCP_COLOR)
+    } else {
+        (what.to_string(), ACCENT)
+    })
+}
+
+/// One connection in words: "Anna controls it through MCP (AI assistant)
+/// · for 12 min".
+fn session_line(s: &SessionView, now: u64) -> String {
+    let who = if s.who.is_empty() { "Someone" } else { s.who.as_str() };
+    let verb = if s.view_only { "watches" } else { "controls" };
+    let via = if s.mcp { " through MCP (AI assistant)" } else { "" };
+    format!(
+        "{who} {verb} it{via} · for {}",
+        human_duration(now.saturating_sub(s.started))
+    )
 }
 
 /// Whether a UPS is connected to the computer (its last reading named one).
@@ -2539,6 +2597,31 @@ pub fn sample_overview() -> Overview {
             m.machine.tags = tags.iter().map(|t| t.to_string()).collect();
         }
     }
+    // Someone works on the server through an AI assistant; Anna's laptop is
+    // watched by an administrator.
+    for (id, who, view_only, mcp, ago) in [
+        ("demo-srv", "Artem", false, true, 4 * 60),
+        ("demo-anna", "Administrator", true, false, 17 * 60),
+    ] {
+        if let Some(m) = o.machines.iter_mut().find(|m| m.machine.id == id && m.online) {
+            m.sessions += 1;
+            o.sessions.push(
+                serde_json::to_value(SessionView {
+                    id: format!("demo-session-{id}"),
+                    machine_id: id.into(),
+                    who: who.into(),
+                    view_only,
+                    started: now - ago,
+                    direct: false,
+                    mcp,
+                    rtt_ms: None,
+                    grant: None,
+                    user: None,
+                })
+                .unwrap(),
+            );
+        }
+    }
     for (i, mv) in o.machines.iter_mut().enumerate() {
         if let Some(s) = &mv.stats {
             let mem = s.mem_used as f32 * 100.0 / s.mem_total.max(1) as f32;
@@ -2672,7 +2755,8 @@ impl ViewerApp {
             if history_shot {
                 app.selected = Some("demo-office".into());
             }
-            if disks_shot && !history_shot {
+            // FARLINK_SHOT_IN_USE: the server, which an assistant controls (who is connected).
+            if (disks_shot && !history_shot) || std::env::var_os("FARLINK_SHOT_IN_USE").is_some() {
                 app.selected = Some("demo-srv".into());
             }
             // Hidden switch for checking the preview of a selected computer (no session open).
@@ -3852,6 +3936,19 @@ impl ViewerApp {
                             let n = ov.machines.iter().filter(|m| f(m)).count();
                             format!("{n} computer{}", if n == 1 { "" } else { "s" })
                         };
+                        let busy = Tag { id: String::new(), name: "In use".into(), color: "green".into() };
+                        let pick = self.state_filter.in_use;
+                        let hint = format!(
+                            "{} · {}",
+                            count(in_use),
+                            state_hint(pick, "someone is connected to (controls or watches, MCP included)", "nobody is connected to")
+                        );
+                        let r = tag_button(ui, &busy, pick).on_hover_text(hint);
+                        if r.clicked() {
+                            pick_state(&mut self.state_filter.in_use, TagPick::With);
+                        } else if r.secondary_clicked() {
+                            pick_state(&mut self.state_filter.in_use, TagPick::Without);
+                        }
                         let warnings = Tag { id: String::new(), name: "Warnings".into(), color: "amber".into() };
                         let pick = self.state_filter.warnings;
                         let hint = format!(
@@ -3965,13 +4062,15 @@ impl ViewerApp {
                 let mut listed: Vec<&MachineView> = ov.machines.iter().filter(|m| matches_search(m, &q) && matches_tags(m, tag_filter) && state_filter.matches(m)).collect();
                 sort_machines(&mut listed, sort_activity);
                 let mut menu_open = false;
+                let connected = sessions_by_machine(ov);
                 let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for m in listed {
                         let selected = self.selected.as_deref() == Some(m.machine.id.as_str());
                         let in_session = self.sessions.iter().any(|s| s.machine_id.as_deref() == Some(m.machine.id.as_str()));
                         let located = self.is_located(&m.machine.id);
                         any_located |= located;
-                        let mut resp = machine_row(ui, m, &tags_of(&m.machine, &ov.tags), selected, in_session, located, ov.now);
+                        let conn = connected.get(&m.machine.id).map_or(&[][..], Vec::as_slice);
+                        let mut resp = machine_row(ui, m, &tags_of(&m.machine, &ov.tags), conn, selected, in_session, located, ov.now);
                         if scroll_to.as_deref() == Some(m.machine.id.as_str()) {
                             resp.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -4049,7 +4148,7 @@ impl ViewerApp {
                         }
                     }
                     if !ov.machines.is_empty() && shown == 0 {
-                        ui.label(RichText::new("No computer matches the search and the picked tags.").color(MUTED));
+                        ui.label(RichText::new("No computer matches the search and the picked filters.").color(MUTED));
                     }
                     if ov.machines.is_empty() {
                         ui.label(
@@ -4738,6 +4837,24 @@ impl ViewerApp {
                         ))
                         .color(AMBER),
                     );
+                }
+                // Who is connected right now (administrators: people get no list).
+                if let Some(ov) = &self.overview
+                    && let Some(list) = sessions_by_machine(ov).remove(&m.id)
+                {
+                    for s in &list {
+                        let color = if s.mcp { MCP_COLOR } else { ACCENT };
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.0, color);
+                            ui.label(RichText::new(session_line(s, ov.now)).color(color))
+                                .on_hover_text(if s.direct {
+                                    "Straight between the computers (peer-to-peer)"
+                                } else {
+                                    "Through the relay server"
+                                });
+                        });
+                    }
                 }
                 self.helper_update_row(ctx, ui, mv);
             });
@@ -7799,6 +7916,7 @@ fn machine_row(
     ui: &mut egui::Ui,
     m: &MachineView,
     tags: &[&Tag],
+    connected: &[SessionView],
     selected: bool,
     in_session: bool,
     located: bool,
@@ -7898,29 +8016,36 @@ fn machine_row(
             m.machine.os
         )
     };
+    // Pills at the right of the second line (the row keeps its height):
+    // "new · 03:12 ago" and "controlled" / "MCP · watched"...
     let mut sub_right = rect.max.x - 24.0;
-    if let Some(ago) = m.added {
-        // "new · 03:12 ago" at the right: found at a glance in a long list.
-        let galley = p.layout_no_wrap(
-            format!("new · {} ago", hh_mm(ago)),
-            FontId::proportional(11.5),
-            NEW_PC,
-        );
+    let mut pills = 0;
+    let mut pill = |text: String, color: Color32| {
+        pills += 1;
+        let galley = p.layout_no_wrap(text, FontId::proportional(11.5), color);
         let size = galley.size() + Vec2::new(14.0, 4.0);
-        let pill = Rect::from_min_size(
+        let r = Rect::from_min_size(
             Pos2::new(sub_right - size.x, rect.min.y + 37.0 - size.y / 2.0),
             size,
         );
-        p.rect_filled(pill, CornerRadius::same(255), NEW_PC.gamma_multiply(0.16));
+        p.rect_filled(r, CornerRadius::same(255), color.gamma_multiply(0.16));
         p.rect_stroke(
-            pill,
+            r,
             CornerRadius::same(255),
-            Stroke::new(1.0, NEW_PC.gamma_multiply(0.6)),
+            Stroke::new(1.0, color.gamma_multiply(0.6)),
             egui::StrokeKind::Inside,
         );
-        p.galley(pill.center() - galley.size() / 2.0, galley, NEW_PC);
-        sub_right = pill.min.x - 8.0;
-    } else {
+        p.galley(r.center() - galley.size() / 2.0, galley, color);
+        sub_right = r.min.x - 8.0;
+    };
+    if let Some(ago) = m.added {
+        // Found at a glance in a long list.
+        pill(format!("new · {} ago", hh_mm(ago)), NEW_PC);
+    }
+    if let Some((text, color)) = in_use_pill(connected) {
+        pill(text, color);
+    }
+    if pills == 0 {
         sub_right = rect.max.x - 10.0;
     }
     one_line(
@@ -8046,11 +8171,12 @@ fn machine_row(
         );
         p.circle_filled(c + Vec2::new(2.5, 1.5), 1.6, color);
     }
-    let mut hover: Vec<String> = stats
-        .filter(|s| !s.disks.is_empty())
-        .map(disk_details)
-        .into_iter()
-        .collect();
+    let mut hover: Vec<String> = Vec::new();
+    if !connected.is_empty() {
+        let lines: Vec<String> = connected.iter().map(|s| session_line(s, now)).collect();
+        hover.push(format!("Connected now\n{}", lines.join("\n")));
+    }
+    hover.extend(stats.filter(|s| !s.disks.is_empty()).map(disk_details));
     if let Some(r) = &m.ups {
         hover.push(format!("UPS\n{}", r.summary().join("\n")));
     }
@@ -11244,6 +11370,7 @@ mod tests {
         let with = |w, u| StateFilter {
             warnings: w,
             ups: u,
+            ..Default::default()
         };
         let ups = shown(&o, with(None, Some(TagPick::With)));
         assert_eq!(ups, ["demo-office", "demo-srv", "demo-anna"]);
@@ -11316,6 +11443,54 @@ mod tests {
     }
 
     #[test]
+    fn computers_in_use_show_who_and_can_be_filtered() {
+        let o = sample_overview();
+        let by = sessions_by_machine(&o);
+        let srv = &by["demo-srv"];
+        assert_eq!(srv.len(), 1);
+        assert_eq!(
+            in_use_pill(srv).map(|p| p.0).as_deref(),
+            Some("MCP · controlled")
+        );
+        assert_eq!(
+            session_line(&srv[0], o.now),
+            "Artem controls it through MCP (AI assistant) · for 4 min"
+        );
+        let anna = &by["demo-anna"];
+        assert_eq!(in_use_pill(anna).map(|p| p.0).as_deref(), Some("watched"));
+        assert!(session_line(&anna[0], o.now).starts_with("Administrator watches it ·"));
+        assert_eq!(in_use_pill(&[]), None);
+        // One person controls, an assistant watches: controlled, MCP named.
+        let mut both = anna.clone();
+        both.push(SessionView {
+            view_only: false,
+            mcp: false,
+            ..srv[0].clone()
+        });
+        both[0].mcp = true;
+        assert_eq!(
+            in_use_pill(&both).map(|p| p.0).as_deref(),
+            Some("MCP · controlled")
+        );
+
+        let shown = |pick| -> Vec<String> {
+            let f = StateFilter {
+                in_use: Some(pick),
+                ..Default::default()
+            };
+            o.machines
+                .iter()
+                .filter(|m| f.matches(m))
+                .map(|m| m.machine.id.clone())
+                .collect()
+        };
+        let busy = shown(TagPick::With);
+        assert_eq!(busy.len(), 2, "{busy:?}");
+        assert!(busy.iter().all(|id| by.contains_key(id)));
+        assert_eq!(busy.len() + shown(TagPick::Without).len(), o.machines.len());
+    }
+
+    #[test]
     fn clicks_on_the_warnings_and_ups_chips_switch_and_take_them_off() {
         let mut p = None;
         pick_state(&mut p, TagPick::With);
@@ -11327,8 +11502,8 @@ mod tests {
         assert!(StateFilter::default().is_empty());
         assert!(
             !StateFilter {
-                warnings: None,
-                ups: Some(TagPick::Without)
+                ups: Some(TagPick::Without),
+                ..Default::default()
             }
             .is_empty()
         );
@@ -11408,7 +11583,8 @@ mod tests {
             app.state_filter,
             StateFilter {
                 warnings: Some(TagPick::With),
-                ups: Some(TagPick::With)
+                ups: Some(TagPick::With),
+                ..Default::default()
             }
         );
         let texts = listed(&mut app);

@@ -132,7 +132,7 @@ struct Pending {
     tx: oneshot::Sender<WebSocket>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionView {
     pub id: String,
     pub machine_id: String,

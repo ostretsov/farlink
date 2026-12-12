@@ -15,6 +15,30 @@ const TAG_COLORS = { grey: '#8b8d98', red: '#e5484d', orange: '#f76b15', amber: 
 // Tags picked above the list (this page only): id → 'with' (click: only computers
 // with it) or 'without' (right-click: computers with it are hidden).
 const tagFilter = new Map();
+// The "In use" chip before the tags: null, 'with' (only computers someone is
+// connected to) or 'without' (only those nobody is connected to).
+let inUseFilter = null;
+function matchesInUse(m) {
+  return inUseFilter === null || (m.sessions > 0) === (inUseFilter === 'with');
+}
+function toggleInUse(pick) { inUseFilter = inUseFilter === pick ? null : pick; render(); }
+// Who is connected to a computer right now (administrators get the list).
+function sessionsOn(m) { return (data.sessions || []).filter((s) => s.machine_id === m.id); }
+// "Anna controls it through MCP (AI assistant) · 12 min ago".
+function sessionLine(s) {
+  return `${s.who || 'Someone'} ${s.view_only ? 'watches' : 'controls'} it${s.mcp ? ' through MCP (AI assistant)' : ''} · connected ${ago(data.now - s.started)}`;
+}
+// The tag beside a computer's name while someone is connected (same line, so
+// the row keeps its height): "controlled" or "watched", "MCP · " for an AI
+// assistant; pointing at it says who.
+function inUseTag(m) {
+  if (!m.sessions) return '';
+  const ss = sessionsOn(m);
+  if (!ss.length) return '<span class="tag ctrl">in use</span>';
+  const what = ss.some((s) => !s.view_only) ? 'controlled' : 'watched';
+  const mcp = ss.some((s) => s.mcp);
+  return `<span class="tag ${mcp ? 'ai' : 'ctrl'}" title="${esc(ss.map(sessionLine).join('\n'))}">${mcp ? 'MCP · ' : ''}${what}</span>`;
+}
 // Whether a computer has every tag picked 'with' and none picked 'without'.
 function matchesTags(m, filter) {
   return [...filter].every(([id, pick]) => (m.tags || []).includes(id) === (pick === 'with'));
@@ -158,12 +182,21 @@ function render() {
   for (const id of [...tagFilter.keys()]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
   const tagNames = (m) => tagsOf(m).map((t) => t.name).join(' ');
   let ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.user_names || []).join(' ') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
-    && matchesTags(m, tagFilter));
+    && matchesTags(m, tagFilter) && (!admin || matchesInUse(m)));
   if (admin && sortActivity) ms = byActivity(ms);
   $('sortAct').checked = sortActivity;
   $('sortActBox').classList.toggle('on', sortActivity);
   $('tagbar').classList.toggle('hidden', !admin);
-  $('tagbar').innerHTML = tags.map((t) => {
+  const busy = data.machines.filter((m) => m.sessions > 0).length;
+  const busyHint = inUseFilter === 'with' ? 'showing only computers someone is connected to · click: stop · right-click: only those nobody is connected to'
+    : inUseFilter === 'without' ? 'showing only computers nobody is connected to · right-click: stop · click: only those someone is connected to'
+    : 'click: only computers someone is connected to (controls or watches, MCP included) · right-click: only those nobody is connected to';
+  const inUseChip = `<button class="pctag ${inUseFilter === 'with' ? 'on' : inUseFilter === 'without' ? 'off' : ''}" style="--c:#30a46c"
+      onclick="toggleInUse('with')" oncontextmenu="toggleInUse('without'); return false"
+      title="${busy} computer${busy === 1 ? '' : 's'} · ${busyHint}">${inUseFilter === 'with' ? '<span class="tagmark" aria-label="only with">✓</span>'
+      : inUseFilter === 'without' ? '<span class="tagmark" aria-label="without">⊘</span>' : ''}In use</button>`
+    + (tags.length ? '<span class="muted" style="opacity:.6">|</span>' : '');
+  $('tagbar').innerHTML = inUseChip + tags.map((t) => {
     const n = data.machines.filter((m) => (m.tags || []).includes(t.id)).length;
     const pick = tagFilter.get(t.id);
     const hint = pick === 'with' ? 'showing only computers with this tag · click: stop · right-click: hide them instead'
@@ -174,7 +207,7 @@ function render() {
     return `<button class="pctag ${pick === 'with' ? 'on' : pick === 'without' ? 'off' : ''}" style="--c:${tagColor(t)}"
       onclick="toggleTagFilter('${t.id}', 'with')" oncontextmenu="toggleTagFilter('${t.id}', 'without'); return false"
       title="${n} computer${n === 1 ? '' : 's'} · ${hint}">${mark}${esc(t.name)}</button>`;
-  }).join('') + (tagFilter.size ? '<button class="linkish" onclick="tagFilter.clear(); render()">Clear</button>' : '')
+  }).join('') + (tagFilter.size || inUseFilter ? '<button class="linkish" onclick="tagFilter.clear(); inUseFilter = null; render()">Clear</button>' : '')
     + `<button class="linkish" onclick="openTags(null)" title="Make tags with your own names and colours, then put them on computers from their ⋯ menu">${tags.length ? 'Edit tags' : '+ Tags'}</button>`;
   const outdated = data.machines.filter((m) => m.online && !m.up_to_date && !m.updating).length;
   $('updAll').classList.toggle('hidden', !admin || !outdated);
@@ -187,7 +220,7 @@ function render() {
   $('locateBox').classList.toggle('on', !!data.locate);
   $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''} ${m.added != null ? 'newpc' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
     <td><span class="dot ${m.online ? 'on' : ''}"></span><button class="pcname" onclick="openHistory('${m.id}')" title="When it is used">${esc(m.name)}</button>
-      ${m.sessions ? '<span class="tag ctrl">in use</span>' : ''}
+      ${inUseTag(m)}
       ${m.added != null ? `<span class="tag newpc" title="Added ${esc(new Date((data.now - m.added) * 1000).toLocaleString())}">new · ${hhmm(m.added)} ago</span>` : ''}
       ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
       ${!m.online && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
@@ -203,7 +236,7 @@ function render() {
       <a class="btn small primary" href="/view/${m.id}" target="_blank" ${m.online ? '' : 'style="opacity:.5"'}>Control</a>
       <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank">View</a>
       ${admin ? `<button class="small more" title="More" onclick="rowMenu(event, '${m.id}')">⋯</button>` : ''}</div></td></tr>`).join('')
-    || `<tr><td colspan="6" class="muted">${data.machines.length ? 'No computer matches the search and the picked tags.' : admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
+    || `<tr><td colspan="6" class="muted">${data.machines.length ? 'No computer matches the search and the picked filters.' : admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
 
   const byId = (id) => data.machines.find((m) => m.id === id);
   const otherAdmins = data.users.some((u) => u.role === 'admin');
