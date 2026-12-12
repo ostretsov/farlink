@@ -240,7 +240,7 @@ async fn agent_connection(
     let power_reply = reply_tx.clone();
     std::thread::Builder::new()
         .name("preview".into())
-        .spawn(move || preview_worker(demo, preview_rx, reply_tx))?;
+        .spawn(move || preview_worker(move || desktop(demo), preview_rx, reply_tx))?;
 
     // The first heartbeat goes right away, so the relay has the computer's
     // load and disks as soon as it is online.
@@ -542,7 +542,7 @@ const PREVIEW_KEEP_OPEN: Duration = Duration::from_secs(60);
 
 /// Answers [`AgentMsg::PreviewRequest`]s until the connection ends.
 fn preview_worker(
-    demo: bool,
+    mut open: impl FnMut() -> Result<Box<dyn Desktop>>,
     rx: std::sync::mpsc::Receiver<(u32, Option<u8>)>,
     tx: tokio::sync::mpsc::UnboundedSender<AgentMsg>,
 ) {
@@ -558,9 +558,12 @@ fn preview_worker(
         };
         let pending: Vec<(u32, Option<u8>)> = std::iter::once(first).chain(rx.try_iter()).collect();
         if desk.is_none() {
-            desk = desktop(demo)
-                .map_err(|e| log::debug!("preview: {e:#}"))
-                .ok();
+            desk = open().map_err(|e| log::debug!("preview: {e:#}")).ok();
+            // Never hold the screen duplication a session that starts right
+            // after the previews needs (Windows: one per screen per process).
+            if let Some(d) = desk.as_mut() {
+                d.occasional_use();
+            }
         }
         // Requests for small pictures that piled up meanwhile all get the same
         // ones; each full-size screenshot is taken on its own.
@@ -3484,7 +3487,7 @@ mod tests {
         // A full-size screenshot of the second screen, and one of a screen that isn't there.
         tx.send((10, Some(1))).unwrap();
         tx.send((11, Some(5))).unwrap();
-        let th = std::thread::spawn(move || preview_worker(true, rx, out_tx));
+        let th = std::thread::spawn(move || preview_worker(|| desktop(true), rx, out_tx));
         let mut answered = Vec::new();
         for _ in 0..5 {
             match out_rx.blocking_recv().unwrap() {
@@ -3515,6 +3518,63 @@ mod tests {
         assert!(
             out_rx.blocking_recv().is_none(),
             "worker ended when the connection went away"
+        );
+    }
+
+    /// A desktop that tells whether it was put on occasional use.
+    struct Occasional(TestPattern, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Desktop for Occasional {
+        fn monitors(&mut self) -> Result<Vec<MonitorInfo>> {
+            self.0.monitors()
+        }
+        fn capture(&mut self, m: &MonitorInfo) -> Result<crate::codec::Frame> {
+            self.0.capture(m)
+        }
+        fn input(&mut self, monitors: &[MonitorInfo], ev: &crate::proto::InputEvent) -> Result<()> {
+            self.0.input(monitors, ev)
+        }
+        fn occasional_use(&mut self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn previews_never_hold_what_a_session_needs() {
+        // Windows allows one screen duplication per screen per process: a
+        // preview desktop holding it sent sessions started right after the
+        // previews to slow GDI capture for up to a minute.
+        let marked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (m, o) = (marked.clone(), opened.clone());
+        let th = std::thread::spawn(move || {
+            preview_worker(
+                move || {
+                    o.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Box::new(Occasional(TestPattern::dual(), m.clone())) as Box<dyn Desktop>)
+                },
+                rx,
+                out_tx,
+            )
+        });
+        tx.send((1, None)).unwrap();
+        tx.send((2, Some(0))).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                out_rx.blocking_recv().unwrap(),
+                AgentMsg::Preview { .. }
+            ));
+        }
+        drop(tx);
+        th.join().unwrap();
+        let opened = opened.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(opened >= 1);
+        assert_eq!(
+            marked.load(std::sync::atomic::Ordering::SeqCst),
+            opened,
+            "every desktop the previews open is marked for occasional use"
         );
     }
 }

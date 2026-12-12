@@ -41,6 +41,8 @@ pub struct WinDesktop {
     dxgi: Option<Duplicator>,
     /// When to try DXGI again after it failed.
     dxgi_retry: Instant,
+    /// `false` = GDI only ([`Desktop::occasional_use`]).
+    dxgi_allowed: bool,
     /// Reused GDI capture surfaces per monitor size.
     gdi: HashMap<(i32, i32), GdiSurface>,
     /// Monitors as last reported (to know which ones DXGI covers).
@@ -67,6 +69,7 @@ impl WinDesktop {
             desk_name: String::new(),
             dxgi: None,
             dxgi_retry: Instant::now(),
+            dxgi_allowed: true,
             gdi: HashMap::new(),
             monitors: Vec::new(),
             pointer: (0, 0, 0, false),
@@ -108,7 +111,7 @@ impl WinDesktop {
 
     /// Start DXGI duplication when it is missing and a retry is due.
     fn ensure_dxgi(&mut self) {
-        if self.dxgi.is_some() || Instant::now() < self.dxgi_retry {
+        if !self.dxgi_allowed || self.dxgi.is_some() || Instant::now() < self.dxgi_retry {
             return;
         }
         match Duplicator::new() {
@@ -708,6 +711,11 @@ impl Desktop for WinDesktop {
         self.pointer_in_picture = on;
     }
 
+    fn occasional_use(&mut self) {
+        self.dxgi_allowed = false;
+        self.dxgi = None;
+    }
+
     fn pointer(&mut self) -> Option<PointerPos> {
         let p = unsafe { pointer_now() }?;
         self.cursor = p.cursor as usize;
@@ -798,5 +806,22 @@ impl Drop for WinDesktop {
                 CloseDesktop(self.desk);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_desktop_for_occasional_pictures_never_duplicates_screens() {
+        // Windows allows one DXGI duplication per screen per process; the
+        // preview desktop must leave it to sessions.
+        let mut d = WinDesktop::open().unwrap();
+        d.occasional_use();
+        let _ = d.monitors();
+        let _ = d.changed();
+        let _ = d.changed();
+        assert!(d.dxgi.is_none());
     }
 }
