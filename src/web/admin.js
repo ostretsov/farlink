@@ -329,7 +329,7 @@ const UPS_LEVEL = { ok: 'battery healthy', watch: 'battery: watch', replace: 're
 function mins(s) { return s < 60 ? s + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : Math.floor(s / 3600) + ' h ' + Math.round(s % 3600 / 60) + ' min'; }
 function upsLines(u) {
   const name = u.maker && !u.model.toLowerCase().includes(u.maker.toLowerCase()) ? u.maker + ' ' + u.model : u.model;
-  const facts = [UPS_LEVEL[u.level] || UPS_LEVEL.unknown];
+  const facts = [u.no_answer ? 'not answering' : UPS_LEVEL[u.level] || UPS_LEVEL.unknown];
   if (u.on_battery) facts.push('ON BATTERY');
   if (u.charge != null) facts.push(u.charge + '% charged');
   if (u.runtime != null) facts.push('lasts about ' + mins(u.runtime));
@@ -350,7 +350,8 @@ function upsIcon(m) {
   const r = m.ups;
   if (!r || !r.units.length) return '';
   const u = r.units.reduce((a, b) => (UPS_ORDER.indexOf(upsShown(b)) > UPS_ORDER.indexOf(upsShown(a)) ? b : a));
-  const fill = Math.max(12, u.charge == null ? 100 : u.charge);
+  // Not answering (ups.rs `Ups.no_answer`): outline only, nothing is known.
+  const fill = u.no_answer ? 0 : Math.max(12, u.charge == null ? 100 : u.charge);
   const title = 'UPS\n' + r.units.map(upsLines).join('\n\n');
   const warn = r.units.find((x) => x.warning);
   const mark = warn ? `<span class="battwarn" title="${esc(warn.warning)}">⚠</span>` : '';

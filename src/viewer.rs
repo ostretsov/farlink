@@ -8259,11 +8259,7 @@ fn paint_battery(ui: &egui::Ui, r: Rect, u: &crate::ups::UpsView) {
         CornerRadius::ZERO,
         color,
     );
-    let charge = u
-        .ups
-        .charge
-        .map_or(1.0, |c| c as f32 / 100.0)
-        .clamp(0.0, 1.0);
+    let charge = battery_fill(&u.ups);
     let inner = body.shrink(2.4);
     if charge > 0.0 {
         let fill = Rect::from_min_size(
@@ -8272,6 +8268,15 @@ fn paint_battery(ui: &egui::Ui, r: Rect, u: &crate::ups::UpsView) {
         );
         p.rect_filled(fill, CornerRadius::same(1), color);
     }
+}
+
+/// How far the battery icon is filled: its charge; full when the UPS doesn't
+/// say, empty (outline only) when it isn't answering.
+fn battery_fill(u: &crate::ups::Ups) -> f32 {
+    if u.no_answer {
+        return 0.0;
+    }
+    u.charge.map_or(1.0, |c| c as f32 / 100.0).clamp(0.0, 1.0)
 }
 
 /// The UPS card's self-test button: sending, and what became of it.
@@ -8305,7 +8310,7 @@ fn ups_card(
     test: &UpsTestButton,
 ) -> bool {
     use crate::disk_health::Level;
-    use crate::ups::{level_label, minutes_text};
+    use crate::ups::minutes_text;
     let mut clicked = false;
     card(ui, f32::INFINITY, |ui| {
         ui.horizontal(|ui| {
@@ -8372,7 +8377,7 @@ fn ups_card(
                     .strong(),
                 );
             }
-            let mut facts = vec![level_label(u.level).to_string()];
+            let mut facts = vec![u.verdict().to_string()];
             if !x.on_battery {
                 if let Some(c) = x.charge {
                     facts.push(format!(
@@ -11375,6 +11380,36 @@ mod tests {
                 ("demo-tag-wol", TagPick::Without)
             ]),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_ups_not_answering_stays_in_the_list_under_warnings() {
+        let mut o = sample_overview();
+        let m = o
+            .machines
+            .iter_mut()
+            .find(|m| m.ups.is_none() && !has_warning(m))
+            .expect("a computer with no UPS and no warning");
+        let good = crate::ups::demo_ups();
+        let quiet = crate::ups::nut::not_answering(Some(&good), "cyberpower", "");
+        let mut store = crate::ups::UpsStore::default();
+        store.record("x", vec![good.clone()], 1000);
+        store.record("x", vec![quiet.clone()], 1015);
+        m.ups = store.report("x", 1015);
+        assert!(has_ups(m), "still shown, not hidden");
+        assert!(has_warning(m), "under the Warnings chip");
+        let u = m.ups.as_ref().unwrap().main().unwrap();
+        assert_eq!(disk_level_color(u.shown_level()), AMBER);
+        assert_eq!(u.verdict(), "not answering");
+        assert_eq!(battery_fill(&quiet), 0.0, "outline only: no charge known");
+        assert_eq!(battery_fill(&good), 1.0);
+        assert_eq!(
+            battery_fill(&crate::ups::Ups {
+                charge: Some(40),
+                ..good
+            }),
+            0.4
         );
     }
 

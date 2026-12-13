@@ -163,7 +163,15 @@ pub struct Ups {
     /// `Some(0)` = never; `None` = not known (Linux, hosts before this).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_at: Option<u8>,
+    /// The UPS is connected but not answering (NUT: `ERR DATA-STALE` /
+    /// `DRIVER-NOT-CONNECTED`, usually a bad USB link): only who it is
+    /// (and the last self-test) is known, nothing live ([`nut::not_answering`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_answer: bool,
 }
+
+/// What a UPS that isn't answering gets instead of a verdict on its battery.
+pub const NO_ANSWER_WARNING: &str = "the UPS is not answering over USB, so its battery can't be checked: check its USB cable (a port on the computer itself, no hub); with NUT on Linux try `sudo systemctl restart nut-driver`";
 
 impl Ups {
     /// Same UPS in every reading: its serial, else its model.
@@ -416,6 +424,7 @@ pub fn decode(dev: &mut dyn HidUps, maker: &str, model: &str, serial: &str) -> O
         overload: flag(dev, OVERLOADED).unwrap_or(false),
         test: first(dev, SELF_TEST).and_then(TestResult::from_hid),
         shutdown_at: None,
+        no_answer: false,
     })
 }
 
@@ -435,6 +444,7 @@ pub fn changed_enough(old: &[Ups], new: &[Ups], since: Duration) -> bool {
                 u.test,
                 u.charging,
                 u.shutdown_at,
+                u.no_answer,
             )
         };
         if state(a) != state(b) {
@@ -543,6 +553,10 @@ pub fn runtime_trend(days: &[RuntimePoint], now: u64) -> Option<(u32, u32, f64)>
 
 /// The verdict on a UPS's battery: level, reasons.
 pub fn assess(u: &Ups, h: Option<&UpsHistory>, now: u64) -> (Level, Vec<String>) {
+    if u.no_answer {
+        // Nothing live to judge; `UpsView.warning` says why.
+        return (Level::Unknown, Vec::new());
+    }
     let mut replace = Vec::new();
     let mut watch = Vec::new();
     if u.replace_battery {
@@ -713,6 +727,15 @@ impl UpsView {
             self.level
         }
     }
+
+    /// Its verdict in words: "not answering" or the battery's level.
+    pub fn verdict(&self) -> &'static str {
+        if self.ups.no_answer {
+            "not answering"
+        } else {
+            level_label(self.level)
+        }
+    }
 }
 
 /// The UPSes of a computer.
@@ -741,7 +764,7 @@ impl UpsReport {
         self.units
             .iter()
             .map(|u| {
-                let mut s = format!("{}: {}", u.ups.name(), level_label(u.level));
+                let mut s = format!("{}: {}", u.ups.name(), u.verdict());
                 if u.ups.on_battery {
                     s.push_str(&format!(" · ON BATTERY ({})", u.ups.charge_text()));
                 } else if let Some(c) = u.ups.charge {
@@ -791,8 +814,17 @@ impl UpsStore {
         let m = self.machines.entry(machine.to_string()).or_default();
         let mut save = m.units.len() != units.len()
             || m.units.iter().zip(&units).any(|(a, b)| {
-                (a.key(), a.on_battery, a.replace_battery, a.test, a.overload)
-                    != (b.key(), b.on_battery, b.replace_battery, b.test, b.overload)
+                let state = |u: &Ups| {
+                    (
+                        u.key(),
+                        u.on_battery,
+                        u.replace_battery,
+                        u.test,
+                        u.overload,
+                        u.no_answer,
+                    )
+                };
+                state(a) != state(b)
             });
         let before: BTreeMap<String, Option<TestResult>> =
             m.units.iter().map(|u| (u.key(), u.test)).collect();
@@ -804,6 +836,11 @@ impl UpsStore {
                     ..Default::default()
                 }
             });
+            if u.no_answer {
+                // Nothing known now: a power cut on the way stays open, no
+                // runtime point, the self-test result kept.
+                continue;
+            }
             if before.get(&u.key()).is_some_and(|t| *t != u.test) {
                 h.test_at = Some(now);
                 save = true;
@@ -889,7 +926,11 @@ impl UpsStore {
                     ups: u.clone(),
                     level,
                     reasons,
-                    warning: shutdown_warning(u),
+                    warning: if u.no_answer {
+                        Some(NO_ANSWER_WARNING.to_string())
+                    } else {
+                        shutdown_warning(u)
+                    },
                     first_seen: h.map_or(m.checked, |h| h.first_seen),
                     on_battery_since: h.and_then(|h| h.on_battery_since).filter(|_| u.on_battery),
                     outages,
@@ -1084,19 +1125,56 @@ pub mod nut {
 
     /// Every UPS the local `upsd` knows (none when NUT doesn't run).
     pub fn read_all() -> Vec<Ups> {
+        static LAST: std::sync::Mutex<BTreeMap<String, Ups>> =
+            std::sync::Mutex::new(BTreeMap::new());
         let upsmon = upsmon_running();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         [
             SocketAddr::from(([127, 0, 0, 1], PORT)),
             SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, PORT)),
         ]
         .into_iter()
-        .find_map(|a| read_from(a, upsmon).ok())
+        .find_map(|a| read_from(a, upsmon, &mut last).ok())
         .unwrap_or_default()
     }
 
-    /// Every UPS the `upsd` at `addr` knows; one whose driver is away
-    /// (`ERR DATA-STALE`, `DRIVER-NOT-CONNECTED`) is left out.
-    pub fn read_from(addr: SocketAddr, upsmon: bool) -> std::io::Result<Vec<Ups>> {
+    /// `upsd`'s answer for a UPS whose driver has no data from it.
+    fn is_not_answering(e: &std::io::Error) -> bool {
+        let m = e.to_string();
+        m.contains("ERR DATA-STALE") || m.contains("ERR DRIVER-NOT-CONNECTED")
+    }
+
+    /// A UPS `upsd` knows but has no data from: who it was at its last good
+    /// reading (`last`), else its NUT description or name; nothing live.
+    pub fn not_answering(last: Option<&Ups>, name: &str, desc: &str) -> Ups {
+        match last {
+            Some(u) => Ups {
+                model: u.model.clone(),
+                maker: u.maker.clone(),
+                serial: u.serial.clone(),
+                watts: u.watts,
+                test: u.test,
+                shutdown_at: u.shutdown_at,
+                no_answer: true,
+                ..Ups::default()
+            },
+            None => Ups {
+                model: if desc.trim().is_empty() { name } else { desc.trim() }.to_string(),
+                no_answer: true,
+                ..Ups::default()
+            },
+        }
+    }
+
+    /// Every UPS the `upsd` at `addr` knows. One whose driver has no data
+    /// (`ERR DATA-STALE`, `DRIVER-NOT-CONNECTED`) comes as
+    /// [`not_answering`], named after its last good reading in `last` (per
+    /// NUT name, updated here).
+    pub fn read_from(
+        addr: SocketAddr,
+        upsmon: bool,
+        last: &mut BTreeMap<String, Ups>,
+    ) -> std::io::Result<Vec<Ups>> {
         let stream = TcpStream::connect_timeout(&addr, TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
@@ -1104,18 +1182,26 @@ pub mod nut {
             r: BufReader::new(stream.try_clone()?),
             w: stream,
         };
-        let names: Vec<String> = c
+        let names: Vec<(String, String)> = c
             .list("UPS")?
             .iter()
             .filter_map(|l| match words(l).as_slice() {
-                [t, name, ..] if t == "UPS" => Some(name.clone()),
+                [t, name, rest @ ..] if t == "UPS" => {
+                    Some((name.clone(), rest.first().cloned().unwrap_or_default()))
+                }
                 _ => None,
             })
             .collect();
+        last.retain(|n, _| names.iter().any(|(name, _)| name == n));
         let mut out = Vec::new();
-        for name in names {
-            let Ok(lines) = c.list(&format!("VAR {name}")) else {
-                continue;
+        for (name, desc) in names {
+            let lines = match c.list(&format!("VAR {name}")) {
+                Ok(lines) => lines,
+                Err(e) if is_not_answering(&e) => {
+                    out.push(not_answering(last.get(&name), &name, &desc));
+                    continue;
+                }
+                Err(_) => continue,
             };
             let vars: BTreeMap<String, String> = lines
                 .iter()
@@ -1126,7 +1212,10 @@ pub mod nut {
                     _ => None,
                 })
                 .collect();
-            out.extend(from_vars(&vars, upsmon));
+            if let Some(u) = from_vars(&vars, upsmon) {
+                last.insert(name, u.clone());
+                out.push(u);
+            }
         }
         let _ = c.w.write_all(b"LOGOUT\n");
         Ok(out)
@@ -1280,6 +1369,7 @@ pub mod nut {
             } else {
                 None
             },
+            no_answer: false,
         })
     }
 
@@ -1806,6 +1896,7 @@ mod tests {
                 overload: false,
                 test: Some(TestResult::Passed),
                 shutdown_at: None,
+                no_answer: false,
             }
         );
         assert_eq!(u.name(), "CyberPower CP1500PFCLCD");
@@ -2335,6 +2426,7 @@ mod tests {
                 overload: false,
                 test: Some(TestResult::NotRun),
                 shutdown_at: Some(60),
+                no_answer: false,
             }
         );
         assert_eq!(u.name(), "CyberPower CST135UC2");
@@ -2414,40 +2506,47 @@ mod tests {
         assert!(nut::words("   ").is_empty());
     }
 
-    /// A tiny `upsd` on 127.0.0.1: answers LIST UPS / LIST VAR like NUT,
-    /// `ERR DATA-STALE` for "stale"; returns its address and what it was asked.
-    fn fake_upsd() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+    /// A tiny `upsd` on 127.0.0.1, one connection per entry of `rounds`
+    /// (`true` = "cyberpower" has no data that time): answers LIST UPS /
+    /// LIST VAR like NUT, `ERR DATA-STALE` for "stale", `ERR
+    /// DRIVER-NOT-CONNECTED` for "unplugged"; returns its address and what
+    /// it was asked.
+    fn fake_upsd(
+        rounds: Vec<bool>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let t = std::thread::spawn(move || {
-            let (s, _) = l.accept().unwrap();
-            let mut w = s.try_clone().unwrap();
             let mut asked = Vec::new();
-            for line in BufReader::new(s).lines() {
-                let line = line.unwrap();
-                asked.push(line.clone());
-                let reply = match line.as_str() {
-                    "LIST UPS" => {
-                        "BEGIN LIST UPS\nUPS cyberpower \"CyberPower \\\"by the server\\\"\"\n\
-                                   UPS stale \"driver away\"\nEND LIST UPS\n"
-                            .to_string()
-                    }
-                    "LIST VAR cyberpower" => {
-                        let mut r = "BEGIN LIST VAR cyberpower\n".to_string();
-                        for (k, v) in nut_cst135("OL CHRG") {
-                            r += &format!("VAR cyberpower {k} \"{v}\"\n");
+            for cyberpower_stale in rounds {
+                let (s, _) = l.accept().unwrap();
+                let mut w = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines() {
+                    let line = line.unwrap();
+                    asked.push(line.clone());
+                    let reply = match line.as_str() {
+                        "LIST UPS" => "BEGIN LIST UPS\nUPS cyberpower \"CyberPower \\\"by the server\\\"\"\n\
+                                       UPS stale \"driver away\"\nUPS unplugged \"\"\nEND LIST UPS\n"
+                            .to_string(),
+                        "LIST VAR cyberpower" if cyberpower_stale => "ERR DATA-STALE\n".into(),
+                        "LIST VAR cyberpower" => {
+                            let mut r = "BEGIN LIST VAR cyberpower\n".to_string();
+                            for (k, v) in nut_cst135("OL CHRG") {
+                                r += &format!("VAR cyberpower {k} \"{v}\"\n");
+                            }
+                            r + "END LIST VAR cyberpower\n"
                         }
-                        r + "END LIST VAR cyberpower\n"
-                    }
-                    "LIST VAR stale" => "ERR DATA-STALE\n".into(),
-                    "LOGOUT" => {
-                        let _ = w.write_all(b"OK Goodbye\n");
-                        break;
-                    }
-                    _ => "ERR UNKNOWN-COMMAND\n".into(),
-                };
-                w.write_all(reply.as_bytes()).unwrap();
+                        "LIST VAR stale" => "ERR DATA-STALE\n".into(),
+                        "LIST VAR unplugged" => "ERR DRIVER-NOT-CONNECTED\n".into(),
+                        "LOGOUT" => {
+                            let _ = w.write_all(b"OK Goodbye\n");
+                            break;
+                        }
+                        _ => "ERR UNKNOWN-COMMAND\n".into(),
+                    };
+                    w.write_all(reply.as_bytes()).unwrap();
+                }
             }
             asked
         });
@@ -2456,23 +2555,43 @@ mod tests {
 
     #[test]
     fn asks_upsd_over_the_network() {
-        let (addr, upsd) = fake_upsd();
-        let units = nut::read_from(addr, false).unwrap();
-        assert_eq!(units.len(), 1, "the UPS whose driver is away is left out");
+        let (addr, upsd) = fake_upsd(vec![false]);
+        let mut last = BTreeMap::new();
+        let units = nut::read_from(addr, false, &mut last).unwrap();
+        assert_eq!(units.len(), 3);
         let u = &units[0];
         assert_eq!(u.name(), "CyberPower CST135UC2");
         assert_eq!(
             (u.charge, u.runtime, u.watts),
             (Some(100), Some(25600), Some(810))
         );
-        assert!(u.charging && !u.on_battery);
+        assert!(u.charging && !u.on_battery && !u.no_answer);
         assert_eq!(u.shutdown_at, None);
+        // Never read: named after NUT's description, else its NUT name.
+        assert_eq!(
+            units[1],
+            Ups {
+                model: "driver away".into(),
+                no_answer: true,
+                ..Ups::default()
+            }
+        );
+        assert_eq!(
+            units[2],
+            Ups {
+                model: "unplugged".into(),
+                no_answer: true,
+                ..Ups::default()
+            }
+        );
+        assert_eq!(last.keys().collect::<Vec<_>>(), ["cyberpower"]);
         assert_eq!(
             upsd.join().unwrap(),
             [
                 "LIST UPS",
                 "LIST VAR cyberpower",
                 "LIST VAR stale",
+                "LIST VAR unplugged",
                 "LOGOUT"
             ]
         );
@@ -2481,7 +2600,101 @@ mod tests {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let gone = free.local_addr().unwrap();
         drop(free);
-        assert!(nut::read_from(gone, false).is_err());
+        assert!(nut::read_from(gone, false, &mut last).is_err());
+    }
+
+    /// The server of 2026-12-12: NUT's driver lost its USB link to the UPS,
+    /// upsd said DATA-STALE and the UPS vanished from Farlink. Now it stays,
+    /// as itself, marked "not answering", and comes back whole.
+    #[test]
+    fn a_ups_that_stops_answering_stays_as_itself() {
+        let (addr, upsd) = fake_upsd(vec![false, true, false]);
+        let mut last = BTreeMap::new();
+        let good = nut::read_from(addr, true, &mut last).unwrap()[0].clone();
+        assert!(!good.no_answer);
+
+        let stale = nut::read_from(addr, true, &mut last).unwrap()[0].clone();
+        assert_eq!(
+            stale,
+            Ups {
+                model: good.model.clone(),
+                maker: good.maker.clone(),
+                serial: good.serial.clone(),
+                watts: good.watts,
+                test: good.test,
+                shutdown_at: good.shutdown_at,
+                no_answer: true,
+                ..Ups::default()
+            },
+            "who it is and its last self-test, nothing live"
+        );
+        assert_eq!(stale.key(), good.key(), "the same UPS to the relay");
+        assert!(changed_enough(
+            std::slice::from_ref(&good),
+            std::slice::from_ref(&stale),
+            Duration::ZERO
+        ));
+
+        let back = nut::read_from(addr, true, &mut last).unwrap()[0].clone();
+        assert_eq!(back, good);
+        assert!(changed_enough(
+            std::slice::from_ref(&stale),
+            std::slice::from_ref(&back),
+            Duration::ZERO
+        ));
+        upsd.join().unwrap();
+
+        // A UPS upsd no longer lists is forgotten.
+        last.insert("gone".into(), good);
+        let (addr, upsd) = fake_upsd(vec![false]);
+        nut::read_from(addr, true, &mut last).unwrap();
+        assert!(!last.contains_key("gone"));
+        upsd.join().unwrap();
+    }
+
+    #[test]
+    fn a_ups_not_answering_is_shown_with_a_warning() {
+        let now = 1_000 * DAY;
+        let good = nut::from_vars(&nut_cst135("OL"), true).unwrap();
+        let mut stale = nut::not_answering(Some(&good), "cyberpower", "");
+        let mut store = UpsStore::default();
+        assert!(store.record("m", vec![good.clone()], now));
+        assert!(
+            store.record("m", vec![stale.clone()], now + 60),
+            "starting not to answer is saved"
+        );
+        let r = store.report("m", now + 60).unwrap();
+        let v = &r.units[0];
+        assert_eq!((v.level, v.reasons.is_empty()), (Level::Unknown, true));
+        assert_eq!(v.warning.as_deref(), Some(NO_ANSWER_WARNING));
+        assert_eq!(v.shown_level(), Level::Watch, "amber in the list");
+        assert!(r.needs_look(), "under the Warnings chip");
+        assert_eq!(v.verdict(), "not answering");
+        assert_eq!(v.first_seen, now, "the same UPS as before");
+        assert!(r.summary()[0].starts_with("CyberPower CST135UC2: not answering — the UPS is not answering"));
+        let days = store.machines["m"].history[&good.key()].days.len();
+
+        // A power cut that started before stays open while nothing is known,
+        // and no runtime point is taken.
+        let mut cut = good.clone();
+        cut.on_battery = true;
+        cut.charge = Some(90);
+        store.record("m", vec![cut], now + 2 * DAY);
+        store.record("m", vec![stale.clone()], now + 2 * DAY + 60);
+        let h = &store.machines["m"].history[&good.key()];
+        assert_eq!(h.on_battery_since, Some(now + 2 * DAY));
+        assert!(h.outages.is_empty());
+        assert_eq!(h.days.len(), days);
+        store.record("m", vec![good.clone()], now + 2 * DAY + 120);
+        let h = &store.machines["m"].history[&good.key()];
+        assert_eq!((h.on_battery_since, h.outages.len()), (None, 1));
+
+        // On the wire: left out while false, so older relays and hosts agree.
+        let json = serde_json::to_string(&good).unwrap();
+        assert!(!json.contains("no_answer"));
+        assert!(!serde_json::from_str::<Ups>(&json).unwrap().no_answer);
+        stale.model = "x".into();
+        assert!(serde_json::to_string(&stale).unwrap().contains("\"no_answer\":true"));
     }
 
     /// The real `upsd` of this computer (NUT running): `cargo test -- --ignored real_nut --nocapture`.
@@ -2511,7 +2724,7 @@ mod tests {
             BufReader::new(s).read_line(&mut line).unwrap();
             w.write_all(b"ERR ACCESS-DENIED\n").unwrap();
         });
-        let e = nut::read_from(addr, false).unwrap_err();
+        let e = nut::read_from(addr, false, &mut BTreeMap::new()).unwrap_err();
         assert!(e.to_string().contains("ACCESS-DENIED"), "{e}");
         t.join().unwrap();
     }

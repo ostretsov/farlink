@@ -1982,9 +1982,12 @@ pub fn list_computers(ov: &Overview, search: Option<&str>) -> String {
     out
 }
 
+/// `ups_status` for one computer that reports no UPS.
+const NO_UPS_HERE: &str = "No UPS is connected to it over USB, or its Farlink host can't read one (Windows: Farlink host 0.1.59 or newer; Linux: NUT must run, `apt install nut`, and the Farlink host must be 0.1.80 or newer).";
+
 /// The UPSes of one computer (`only`) or of all, worst first.
 pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
-    use crate::ups::{level_label, minutes_text};
+    use crate::ups::minutes_text;
     let mut list: Vec<&MachineView> = ov
         .machines
         .iter()
@@ -1999,7 +2002,7 @@ pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
     });
     if list.is_empty() {
         return match only {
-            Some(_) => "No UPS is connected to it over USB (or its Farlink host is older than 0.1.59, or not on Windows).".into(),
+            Some(_) => NO_UPS_HERE.into(),
             None => "No computer reports a UPS connected over USB.".into(),
         };
     }
@@ -2046,7 +2049,7 @@ pub fn ups_status(ov: &Overview, only: Option<&str>) -> String {
             out.push_str(&format!(
                 "  * {} — {}\n    {}\n",
                 x.name(),
-                level_label(u.level),
+                u.verdict(),
                 facts.join(" · ")
             ));
             if let Some((cur, then, share)) = u.runtime_trend {
@@ -2903,6 +2906,35 @@ mod tests {
             "{st}"
         );
         assert!(list_computers(&ov, None).contains("only at 10%"));
+
+        // A UPS that stopped answering (NUT: data stale) is still listed.
+        let quiet = crate::ups::Ups {
+            model: "CST135UC2".into(),
+            no_answer: true,
+            ..Default::default()
+        };
+        ups.record("m2", vec![quiet], 7300 - 15);
+        ov.machines[0].ups = ups.report("m2", 7300);
+        let st = ups_status(&ov, Some("m2"));
+        assert!(
+            st.contains("* CST135UC2 — not answering\n    self-test not reported"),
+            "{st}"
+        );
+        assert!(
+            st.contains("WARNING: the UPS is not answering over USB"),
+            "{st}"
+        );
+        assert!(
+            list_computers(&ov, None).contains("UPS: CST135UC2: not answering — the UPS is not answering"),
+            "{}",
+            list_computers(&ov, None)
+        );
+
+        // None at all: why there may be one that isn't seen, Linux included.
+        ov.machines[0].ups = None;
+        let none = ups_status(&ov, Some("m2"));
+        assert_eq!(none, NO_UPS_HERE);
+        assert!(none.contains("NUT") && !none.contains("not on Windows"), "{none}");
     }
 
     #[test]
