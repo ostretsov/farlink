@@ -81,6 +81,17 @@ git diff Cargo.lock                  # exactly one line: farlink's version
 If `--offline` fails, run `cargo update --workspace` without it. If Cargo.lock changes anything besides
 the `farlink` package version, undo with `git checkout Cargo.lock` and use `cargo check --offline` instead.
 
+**Never commit until Cargo.lock says `$new`.** `cargo update` can print "Updating farlink … -> v$new"
+and still leave the file unchanged (v0.1.82: the lock kept 0.1.81, CI's `--locked` build refused the
+tag, and it had to be cancelled and released again as 0.1.83). Check it, and if it is stale, change
+that one line yourself and prove it with `--locked`:
+
+```sh
+grep -A1 '^name = "farlink"$' Cargo.lock    # must show version = "$new"
+# stale: edit just that version line (the entry right after name = "farlink"), then
+cargo check --locked                        # must pass: this is what CI runs
+```
+
 Release notes: if `README.md` or other docs show a specific version number, update it too
 (`grep -rn "$cur" --include='*.md' .`).
 
