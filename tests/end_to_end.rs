@@ -3674,7 +3674,7 @@ async fn the_relay_tells_the_helper_who_connects() {
     );
     assert_eq!(
         farlink::notice::Notice::connected(&bob_by, false).title,
-        "Your administrator Bob Jones connected"
+        "Bob Jones connected"
     );
     let _bob_mcp = tokio::spawn(connect_async(
         s.ws(&format!("/ws/view/{id}?token={bob}&client=mcp")),

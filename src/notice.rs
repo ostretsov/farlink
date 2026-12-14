@@ -56,9 +56,7 @@ impl Notice {
             ConnectedBy::Admin {
                 assistant: false,
                 name,
-            } => {
-                format!("Your administrator {} connected", name.trim())
-            }
+            } => format!("{} connected", name.trim()),
             ConnectedBy::Admin {
                 assistant: true,
                 name,
@@ -68,12 +66,7 @@ impl Notice {
             ConnectedBy::Admin {
                 assistant: true,
                 name,
-            } => {
-                format!(
-                    "The AI assistant of your administrator {} connected",
-                    name.trim()
-                )
-            }
+            } => format!("{}'s AI assistant connected", name.trim()),
             ConnectedBy::Person { name } if name.trim().is_empty() => {
                 "Someone connected".to_string()
             }
@@ -533,14 +526,17 @@ mod tests {
             assistant,
             name: name.into(),
         };
-        assert_eq!(
-            title(named(false, " Bob Jones ")),
-            "Your administrator Bob Jones connected"
-        );
+        // Just "[NAME] connected": the popup cuts a longer title off.
+        assert_eq!(title(named(false, " Bob Jones ")), "Bob Jones connected");
         assert_eq!(title(named(false, "  ")), "Your administrator connected");
         assert_eq!(
             title(named(true, "Bob Jones")),
-            "The AI assistant of your administrator Bob Jones connected"
+            "Bob Jones's AI assistant connected"
+        );
+        // The same short title whether they control or only watch.
+        assert_eq!(
+            Notice::connected(&named(false, "Artem Ostretsov"), true).title,
+            "Artem Ostretsov connected"
         );
     }
 
