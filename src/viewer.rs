@@ -4884,14 +4884,29 @@ impl ViewerApp {
             // Rows as tall as the buttons, so wrapped rows are evenly spaced.
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.spacing_mut().interact_size.y = 34.0;
-            // An open connection to this computer: "Disconnect" + "Files" instead of
-            // the two connect buttons (mode is switched in the bottom bar).
+            // An open connection to this computer: "Disconnect" + "To view only" /
+            // "To control" + "Files" instead of the two connect buttons (the
+            // screen windows' bar switches the mode too).
             if let Some(idx) = self.sessions.iter().position(|s| s.machine_id.as_deref() == Some(m.id.as_str()) && s.shell.is_none()) {
                 let b = egui::Button::new(RichText::new("Disconnect").size(15.0).strong().color(Color32::from_rgb(40, 8, 8)))
                     .fill(DANGER)
                     .min_size(Vec2::new(130.0, 34.0));
                 let disconnect = ui.add(b);
-                let view_only = self.sessions[idx].handle.shared.lock().unwrap().view_only;
+                let (view_only, locked) = {
+                    let sh = self.sessions[idx].handle.shared.lock().unwrap();
+                    (sh.view_only, sh.view_locked)
+                };
+                // Switch mode here too, without moving the mouse over the
+                // remote screen (which would disturb it while controlling).
+                let switch = (!locked).then(|| {
+                    let (text, hint) = if view_only {
+                        ("To control", "Take control of the mouse and keyboard on this computer")
+                    } else {
+                        ("To view only", "Only watch this computer (stops sending mouse and keyboard)")
+                    };
+                    ui.add(egui::Button::new(RichText::new(text).size(15.0)).min_size(Vec2::new(130.0, 34.0)))
+                        .on_hover_text(hint)
+                });
                 let files = ui
                     .add(egui::Button::new(RichText::new("Files").size(15.0)).min_size(Vec2::new(100.0, 34.0)))
                     .on_hover_text(if view_only {
@@ -4901,6 +4916,9 @@ impl ViewerApp {
                     });
                 if disconnect.clicked() {
                     self.sessions.remove(idx);
+                    ctx.request_repaint();
+                } else if switch.is_some_and(|r| r.clicked()) {
+                    self.sessions[idx].handle.set_view_only(!view_only);
                     ctx.request_repaint();
                 } else if files.clicked() {
                     let s = &mut self.sessions[idx];
@@ -10841,6 +10859,98 @@ mod tests {
         let back: ViewerConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(back.sort_by_activity);
+    }
+
+    /// Draws the details card of `mv` headless; `events` go into that frame.
+    fn details_frame(
+        app: &mut ViewerApp,
+        ctx: &egui::Context,
+        mv: &MachineView,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.machine_details(ctx, ui, mv));
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    /// Where a button's text is drawn in the details card, if it is.
+    fn details_button(
+        app: &mut ViewerApp,
+        ctx: &egui::Context,
+        mv: &MachineView,
+        label: &str,
+    ) -> Option<Pos2> {
+        details_frame(app, ctx, mv, vec![])
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+    }
+
+    fn click_details(app: &mut ViewerApp, ctx: &egui::Context, mv: &MachineView, label: &str) {
+        let at = details_button(app, ctx, mv, label).unwrap_or_else(|| panic!("{label} shown"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        details_frame(app, ctx, mv, vec![egui::Event::PointerMoved(at)]);
+        details_frame(app, ctx, mv, vec![button(true)]);
+        details_frame(app, ctx, mv, vec![button(false)]);
+    }
+
+    #[test]
+    fn the_details_card_switches_an_open_connection_between_view_only_and_control() {
+        let ctx = egui::Context::default();
+        let opts = ViewerOptions {
+            screenshot: Some(PathBuf::from("unused.png")),
+            demo: true,
+            ..Default::default()
+        };
+        let mut app = ViewerApp::new(&ctx, opts);
+        app.sessions.clear();
+        let mut mv = sample_overview().machines[0].clone();
+        mv.online = true;
+        let view_only = |app: &ViewerApp| app.sessions[0].handle.shared.lock().unwrap().view_only;
+
+        // Not connected: the connect buttons, no switch.
+        assert!(details_button(&mut app, &ctx, &mv, "To view only").is_none());
+        assert!(details_button(&mut app, &ctx, &mv, "To control").is_none());
+
+        // Controlling: "To view only" only watches, on the same connection.
+        app.connect_machine(&ctx, &mv.machine, false);
+        let id = app.sessions[0].id;
+        assert!(details_button(&mut app, &ctx, &mv, "To control").is_none());
+        click_details(&mut app, &ctx, &mv, "To view only");
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].id, id, "no reconnecting");
+        assert!(view_only(&app));
+
+        // Watching: "To control" takes control back.
+        assert!(details_button(&mut app, &ctx, &mv, "To view only").is_none());
+        click_details(&mut app, &ctx, &mv, "To control");
+        assert_eq!(app.sessions[0].id, id);
+        assert!(!view_only(&app));
+        assert!(details_button(&mut app, &ctx, &mv, "To view only").is_some());
+
+        // A locked view-only link can't switch: no button at all.
+        {
+            let mut sh = app.sessions[0].handle.shared.lock().unwrap();
+            sh.view_only = true;
+            sh.view_locked = true;
+        }
+        assert!(details_button(&mut app, &ctx, &mv, "To control").is_none());
+        assert!(details_button(&mut app, &ctx, &mv, "To view only").is_none());
+        assert!(details_button(&mut app, &ctx, &mv, "Disconnect").is_some());
     }
 
     #[test]
