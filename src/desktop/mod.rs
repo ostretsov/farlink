@@ -6,6 +6,7 @@ use anyhow::Result;
 
 #[cfg(windows)]
 pub mod dxgi;
+pub mod shared;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(target_os = "linux")]

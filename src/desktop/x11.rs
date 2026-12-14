@@ -1,5 +1,6 @@
-//! Ubuntu / Linux X11: RandR for monitors, GetImage for pictures, XFixes for
-//! the mouse pointer, XTest for mouse and keyboard. Pure Rust (no C headers).
+//! Ubuntu / Linux X11: RandR for monitors, MIT-SHM (else GetImage) for
+//! pictures, XFixes for the mouse pointer, XTest for mouse and keyboard. Pure
+//! Rust (no C headers).
 
 use super::{Desktop, PointerImage, PointerPos, draw_cursor, to_absolute};
 use crate::codec::Frame;
@@ -11,6 +12,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, ImageFormat, KEY_PRESS_EVENT,
@@ -40,11 +42,92 @@ pub struct X11Desktop {
     pointer_in_picture: bool,
     /// Last pointer shape read: X cursor serial, content key, picture.
     cursor: Option<(u32, u64, PointerImage)>,
+    /// Shared memory the X server writes pictures into ([`Shm`]).
+    shm: Shm,
+}
+
+/// MIT-SHM capture: the X server copies the screen straight into memory we
+/// share with it, instead of sending every picture through the X socket
+/// (GetImage: ~8 MB per 1920×1080 picture, measured 25–40 ms on an office
+/// PC against a few ms this way). Falls back to GetImage for good the first
+/// time anything about it fails (no MIT-SHM 1.2, a remote display...).
+enum Shm {
+    /// Not tried yet (the buffer is made on the first capture).
+    Untried,
+    Ready(ShmBuf),
+    Off,
+}
+
+/// One shared memory segment (a `memfd`, mapped here and attached to the X
+/// server by file descriptor, so no SysV permissions get in the way when the
+/// helper runs as root on a person's display).
+struct ShmBuf {
+    seg: u32,
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+// The mapping is only touched by the thread owning the desktop.
+unsafe impl Send for ShmBuf {}
+
+impl ShmBuf {
+    fn new(conn: &RustConnection, len: usize) -> Result<ShmBuf> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let len = len.max(1);
+        let fd = unsafe { libc::memfd_create(c"farlink-capture".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("memfd_create");
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("ftruncate");
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error()).context("mmap");
+        }
+        // Unmapped again (Drop) if attaching fails.
+        let mut buf = ShmBuf {
+            seg: 0,
+            ptr: std::ptr::NonNull::new(ptr.cast()).context("mmap")?,
+            len,
+        };
+        buf.seg = conn.generate_id()?;
+        // The X server takes its own mapping; our fd is closed once sent.
+        conn.shm_attach_fd(buf.seg, fd, false)?
+            .check()
+            .context("MIT-SHM attach")?;
+        Ok(buf)
+    }
+
+    fn bytes(&self, len: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len.min(self.len)) }
+    }
+}
+
+impl Drop for ShmBuf {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
 }
 
 impl X11Desktop {
     pub fn open() -> Result<X11Desktop> {
-        let (conn, screen_num) = x11rb::connect(None).context(
+        Self::open_on(None)
+    }
+
+    /// `display`: e.g. ":99"; `None` = `$DISPLAY`.
+    pub fn open_on(display: Option<&str>) -> Result<X11Desktop> {
+        let (conn, screen_num) = x11rb::connect(display).context(
             "cannot open the X11 display (is DISPLAY set and is the session X11, not Wayland?)",
         )?;
         let screen = &conn.setup().roots[screen_num];
@@ -71,6 +154,11 @@ impl X11Desktop {
             }
             None => None,
         };
+        // SHM 1.2 = attaching memory by file descriptor.
+        let shm = match conn.shm_query_version().ok().and_then(|c| c.reply().ok()) {
+            Some(v) if (v.major_version, v.minor_version) >= (1, 2) => Shm::Untried,
+            _ => Shm::Off,
+        };
         let mut d = X11Desktop {
             conn,
             root,
@@ -84,6 +172,7 @@ impl X11Desktop {
             last_pointer: (i16::MIN, i16::MIN),
             pointer_in_picture: true,
             cursor: None,
+            shm,
         };
         d.load_keymap()?;
         Ok(d)
@@ -187,6 +276,101 @@ impl X11Desktop {
     }
 }
 
+impl X11Desktop {
+    /// The picture through shared memory; `None` = use [`Self::capture_socket`]
+    /// (MIT-SHM missing or just failed: then it stays off).
+    fn capture_shm(&mut self, m: &MonitorInfo) -> Option<Frame> {
+        let need = m.width as usize * m.height as usize * 4;
+        if matches!(self.shm, Shm::Off) {
+            return None;
+        }
+        if !matches!(&self.shm, Shm::Ready(b) if b.len >= need) {
+            if let Shm::Ready(old) = std::mem::replace(&mut self.shm, Shm::Off) {
+                let _ = self.conn.shm_detach(old.seg);
+            }
+            match ShmBuf::new(&self.conn, need) {
+                Ok(b) => {
+                    log::debug!("screen capture: MIT-SHM ({} KB)", need / 1024);
+                    self.shm = Shm::Ready(b);
+                }
+                Err(e) => {
+                    log::info!("screen capture: GetImage (MIT-SHM not usable: {e:#})");
+                    return None;
+                }
+            }
+        }
+        let Shm::Ready(buf) = &self.shm else {
+            return None;
+        };
+        let reply = self
+            .conn
+            .shm_get_image(
+                self.root,
+                m.x as i16,
+                m.y as i16,
+                m.width as u16,
+                m.height as u16,
+                !0,
+                ImageFormat::Z_PIXMAP.into(),
+                buf.seg,
+                0,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok());
+        match reply {
+            Some(r) if r.size as usize >= need => Some(Frame::from_bgra(
+                m.width,
+                m.height,
+                buf.bytes(need),
+                m.width as usize * 4,
+            )),
+            other => {
+                log::info!(
+                    "screen capture: GetImage (MIT-SHM read failed{})",
+                    other.map_or(String::new(), |r| format!(": depth {}", r.depth))
+                );
+                if let Shm::Ready(old) = std::mem::replace(&mut self.shm, Shm::Off) {
+                    let _ = self.conn.shm_detach(old.seg);
+                }
+                None
+            }
+        }
+    }
+
+    /// The picture sent through the X socket (GetImage).
+    fn capture_socket(&mut self, m: &MonitorInfo) -> Result<Frame> {
+        let reply = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                m.x as i16,
+                m.y as i16,
+                m.width as u16,
+                m.height as u16,
+                !0,
+            )?
+            .reply()
+            .context("reading the screen")?;
+        let need = (m.width * m.height * 4) as usize;
+        if reply.data.len() < need {
+            bail!("unsupported screen colour format (depth {})", reply.depth);
+        }
+        Ok(Frame::from_bgra(
+            m.width,
+            m.height,
+            &reply.data,
+            m.width as usize * 4,
+        ))
+    }
+
+    /// MIT-SHM in use right now (tests).
+    #[cfg(test)]
+    fn uses_shm(&self) -> bool {
+        matches!(self.shm, Shm::Ready(_))
+    }
+}
+
 impl Desktop for X11Desktop {
     fn changed(&mut self) -> bool {
         let Some(damage) = self.damage else {
@@ -264,24 +448,10 @@ impl Desktop for X11Desktop {
     }
 
     fn capture(&mut self, m: &MonitorInfo) -> Result<Frame> {
-        let reply = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.root,
-                m.x as i16,
-                m.y as i16,
-                m.width as u16,
-                m.height as u16,
-                !0,
-            )?
-            .reply()
-            .context("reading the screen")?;
-        let need = (m.width * m.height * 4) as usize;
-        if reply.data.len() < need {
-            bail!("unsupported screen colour format (depth {})", reply.depth);
-        }
-        let mut frame = Frame::from_bgra(m.width, m.height, &reply.data, m.width as usize * 4);
+        let mut frame = match self.capture_shm(m) {
+            Some(f) => f,
+            None => self.capture_socket(m)?,
+        };
         if self.has_xfixes
             && self.pointer_in_picture
             && let Ok(cur) = self
@@ -413,6 +583,204 @@ impl Desktop for X11Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+
+    /// A throwaway X server (Xvfb) for one test; `None` when Xvfb isn't
+    /// installed (the test then says so and passes).
+    struct Xvfb {
+        child: std::process::Child,
+        display: String,
+    }
+
+    impl Xvfb {
+        fn start(size: &str) -> Option<Xvfb> {
+            use std::io::BufRead;
+            use std::os::fd::AsRawFd;
+            // -displayfd: Xvfb picks a free display and writes its number.
+            let (read, write) = std::io::pipe().ok()?;
+            let fd = write.as_raw_fd();
+            // Xvfb must inherit the pipe's writing end.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+            let child = std::process::Command::new("Xvfb")
+                .args(["-displayfd", &fd.to_string(), "-nolisten", "tcp"])
+                .args(["-screen", "0", size])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            drop(write);
+            let Ok(child) = child else {
+                eprintln!("Xvfb not installed: X11 capture test skipped");
+                return None;
+            };
+            let mut number = String::new();
+            let _ = std::io::BufReader::new(read).read_line(&mut number);
+            let number = number.trim();
+            assert!(!number.is_empty(), "Xvfb gave no display number");
+            Some(Xvfb {
+                child,
+                display: format!(":{number}"),
+            })
+        }
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Paints a few coloured rectangles on the root window.
+    fn paint(d: &X11Desktop, rects: &[(u32, i16, i16, u16, u16)]) {
+        let gc = d.conn.generate_id().unwrap();
+        d.conn
+            .create_gc(gc, d.root, &CreateGCAux::new())
+            .unwrap()
+            .check()
+            .unwrap();
+        for &(color, x, y, width, height) in rects {
+            d.conn
+                .change_gc(gc, &x11rb::protocol::xproto::ChangeGCAux::new().foreground(color))
+                .unwrap();
+            d.conn
+                .poly_fill_rectangle(d.root, gc, &[Rectangle { x, y, width, height }])
+                .unwrap();
+        }
+        d.conn.free_gc(gc).unwrap();
+        d.conn.get_input_focus().unwrap().reply().unwrap(); // all drawn
+    }
+
+    fn part(x: i32, y: i32, width: u32, height: u32) -> MonitorInfo {
+        MonitorInfo {
+            index: 0,
+            name: "part".into(),
+            x,
+            y,
+            width,
+            height,
+            primary: true,
+        }
+    }
+
+    /// The shared-memory picture is the same as the one through the socket,
+    /// pixel for pixel, for parts of different sizes (the buffer grows) and
+    /// places; then, with MIT-SHM switched off, capture still works.
+    #[test]
+    fn shared_memory_capture_matches_getimage() {
+        let Some(x) = Xvfb::start("640x480x24") else {
+            return;
+        };
+        let mut d = X11Desktop::open_on(Some(&x.display)).expect("Xvfb display");
+        d.set_pointer_in_picture(false);
+        paint(
+            &d,
+            &[
+                (0x000000, 0, 0, 640, 480),
+                (0xff0000, 10, 20, 100, 50),
+                (0x00ff00, 300, 200, 40, 200),
+                (0x1234ab, 600, 470, 40, 10),
+            ],
+        );
+        for m in [
+            part(0, 0, 320, 240),
+            part(0, 0, 640, 480), // bigger: a new segment
+            part(290, 190, 100, 100),
+            part(600, 460, 40, 20),
+        ] {
+            let shm = d.capture(&m).unwrap();
+            assert!(d.uses_shm(), "MIT-SHM is used on a local X server");
+            let socket = d.capture_socket(&m).unwrap();
+            assert_eq!((shm.width, shm.height), (m.width, m.height));
+            assert!(shm.rgba == socket.rgba, "same pixels at {},{}", m.x, m.y);
+        }
+        let whole = d.capture(&part(0, 0, 640, 480)).unwrap();
+        assert_eq!(whole.pixel(10, 20), [255, 0, 0, 255]);
+        assert_eq!(whole.pixel(109, 69), [255, 0, 0, 255]);
+        assert_eq!(whole.pixel(110, 70), [0, 0, 0, 255]);
+        assert_eq!(whole.pixel(320, 300), [0, 255, 0, 255]);
+        assert_eq!(whole.pixel(639, 479), [0x12, 0x34, 0xab, 255]);
+
+        // A change on screen is in the next picture (no stale buffer).
+        paint(&d, &[(0x0000ff, 10, 20, 100, 50)]);
+        assert_eq!(
+            d.capture(&part(0, 0, 640, 480)).unwrap().pixel(50, 40),
+            [0, 0, 255, 255]
+        );
+
+        d.shm = Shm::Off;
+        let socket = d.capture(&part(0, 0, 640, 480)).unwrap();
+        assert!(!d.uses_shm());
+        assert_eq!(socket.pixel(50, 40), [0, 0, 255, 255]);
+    }
+
+    /// Old (GetImage through the X socket, still the fallback) against new
+    /// (MIT-SHM) on a 1920×1080 screen: the new one must be faster. Medians,
+    /// taking turns, so a busy machine slows both alike (`--nocapture`
+    /// prints both).
+    #[test]
+    fn shared_memory_capture_is_faster_than_getimage() {
+        let Some(x) = Xvfb::start("1920x1080x24") else {
+            return;
+        };
+        let mut d = X11Desktop::open_on(Some(&x.display)).expect("Xvfb display");
+        d.set_pointer_in_picture(false);
+        let m = part(0, 0, 1920, 1080);
+        d.capture(&m).unwrap(); // makes the segment
+        let (mut shm, mut socket) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            d.capture(&m).unwrap();
+            shm.push(t.elapsed());
+            let t = std::time::Instant::now();
+            d.capture_socket(&m).unwrap();
+            socket.push(t.elapsed());
+        }
+        shm.sort();
+        socket.sort();
+        let (shm, socket) = (shm[7], socket[7]);
+        println!("1920x1080: MIT-SHM {shm:?}, GetImage {socket:?} per picture");
+        assert!(d.uses_shm());
+        assert!(shm < socket, "MIT-SHM {shm:?} vs GetImage {socket:?}");
+    }
+
+    /// Shared memory vs socket on this machine's real screen, medians of
+    /// alternating reads: `cargo test --release -- --ignored x11_capture_speed --nocapture`.
+    #[test]
+    #[ignore]
+    fn x11_capture_speed() {
+        let mut d = X11Desktop::open().expect("X11 display");
+        d.set_pointer_in_picture(false);
+        for m in d.monitors().unwrap() {
+            d.capture(&m).unwrap();
+            let (mut shm, mut socket, mut convert) = (vec![], vec![], vec![]);
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                d.capture(&m).unwrap();
+                shm.push(t.elapsed());
+                let t = std::time::Instant::now();
+                let f = d.capture_socket(&m).unwrap();
+                socket.push(t.elapsed());
+                let t = std::time::Instant::now();
+                std::hint::black_box(Frame::from_bgra(f.width, f.height, &f.rgba, f.width as usize * 4));
+                convert.push(t.elapsed());
+            }
+            let med = |v: &mut Vec<std::time::Duration>| {
+                v.sort();
+                v[v.len() / 2]
+            };
+            println!(
+                "{} {}x{}: MIT-SHM {:?}, GetImage {:?} (colour conversion alone {:?})",
+                m.name,
+                m.width,
+                m.height,
+                med(&mut shm),
+                med(&mut socket),
+                med(&mut convert)
+            );
+            assert!(d.uses_shm());
+        }
+    }
 
     /// Needs a real X11 desktop: `cargo test -- --ignored x11_capture`.
     /// Only reads the screen into memory; does not move the mouse.
@@ -431,9 +799,27 @@ mod tests {
                     .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
                 "picture is not all black"
             );
+            let time = |d: &mut X11Desktop, shm: bool| {
+                let t = std::time::Instant::now();
+                for _ in 0..5 {
+                    if shm {
+                        d.capture(m).unwrap();
+                    } else {
+                        d.capture_socket(m).unwrap();
+                    }
+                }
+                t.elapsed() / 5
+            };
+            let (shm, socket) = (time(&mut d, true), time(&mut d, false));
             println!(
-                "{} {}x{} at {},{} primary={}",
-                m.name, m.width, m.height, m.x, m.y, m.primary
+                "{} {}x{} at {},{} primary={}: MIT-SHM {} {shm:?}, GetImage {socket:?}",
+                m.name,
+                m.width,
+                m.height,
+                m.x,
+                m.y,
+                m.primary,
+                d.uses_shm()
             );
         }
         assert!(

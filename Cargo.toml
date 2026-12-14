@@ -59,7 +59,7 @@ raw-window-handle = "0.6"
 rusqlite = { version = "0.38", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.14.0", features = ["randr", "xtest", "xfixes", "damage"] }
+x11rb = { version = "0.14.0", features = ["randr", "xtest", "xfixes", "damage", "shm"] }
 # Xlib calls on winit's own X connection (keygrab::KeyboardHold); winit loads the same library.
 x11-dl = "2.21"
 

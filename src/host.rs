@@ -1533,7 +1533,11 @@ pub fn run_screen_for(
                 .iter()
                 .zip(&encoders)
                 .any(|(m, e)| e.is_reset() && watch.as_ref().is_none_or(|w| w.contains(&m.index)));
+            // On Windows `changed()` is where DXGI copies the new picture off
+            // the graphics card: part of the capture time.
+            let t_look = Instant::now();
             let changed = desk.changed() || reset;
+            let look_time = t_look.elapsed();
             if !changed && !idle.recheck_due(now) {
                 pace.step(now, &quality, &mut flow);
                 let regular = idle.interval(pace.regular(&quality), now);
@@ -1554,7 +1558,7 @@ pub fn run_screen_for(
 
             seq = seq.wrapping_add(1).max(1);
             let mut sent_any = false;
-            let (mut capture_time, mut encode_time) = (Duration::ZERO, Duration::ZERO);
+            let (mut capture_time, mut encode_time) = (look_time, Duration::ZERO);
             for (i, m) in monitors.iter().enumerate() {
                 if watch.as_ref().is_some_and(|w| !w.contains(&m.index)) {
                     continue; // nobody is looking at this screen
@@ -1998,6 +2002,9 @@ pub struct AutoPace {
     /// Capture + compress time of the pictures since the last step (sum, count).
     cost: (Duration, u32),
     next: Instant,
+    /// Pictures are at least this many times their capture + compress time
+    /// apart ([`Self::COST_SHARE`]; tests compare older rules).
+    cost_share: (u32, u32),
 }
 
 impl AutoPace {
@@ -2005,6 +2012,13 @@ impl AutoPace {
     pub const SLOWEST: Duration = Duration::from_millis(250);
     /// The pace is reconsidered this often.
     pub const EVERY: Duration = Duration::from_millis(500);
+    /// Pictures at least 1.5× their capture + compress time apart: the screen
+    /// thread works at most two thirds of the time, the rest stays for input
+    /// and the computer's own work. It used to be 2× (half the time), which
+    /// held a computer reading its screen in 40 ms + compressing in 20 ms to
+    /// ~8 pictures a second (relay audit logs: the Linux server at 9.6/s,
+    /// a PC on GDI capture at 6.5/s) while the link could carry more.
+    pub const COST_SHARE: (u32, u32) = (3, 2);
 
     /// Pictures start at [`Self::START`] apart and go faster while they
     /// arrive without queueing. Video frames of a changing screen are small,
@@ -2015,6 +2029,7 @@ impl AutoPace {
             gap: Self::START,
             cost: (Duration::ZERO, 0),
             next: now + Self::EVERY,
+            cost_share: Self::COST_SHARE,
         };
         if q.codec == Codec::Video {
             pace.go_fast(q);
@@ -2046,9 +2061,10 @@ impl AutoPace {
         } else if n > 0 {
             self.gap = self.gap * 4 / 5;
         }
-        // Leave the computer at least half of the time for its own work.
+        // Leave the computer time for input and its own work.
         if n > 0 {
-            self.gap = self.gap.max(sum / n * 2);
+            let (times, per) = self.cost_share;
+            self.gap = self.gap.max(sum / n * times / per);
         }
         self.gap = self
             .gap
@@ -2128,11 +2144,23 @@ mod pace_tests {
     /// screen that changes all the time: `size(n)` = bytes of picture `n`,
     /// each costing 10 ms to read and compress. 1 ms steps, 20 s.
     fn simulate(link: &Link, size: impl Fn(u32) -> u64) -> Run {
+        simulate_with(link, size, 10, AutoPace::COST_SHARE)
+    }
+
+    /// [`simulate`] with `cost_ms` to read and compress each picture and the
+    /// pace rule `cost_share` ([`AutoPace::COST_SHARE`] or an older one).
+    fn simulate_with(
+        link: &Link,
+        size: impl Fn(u32) -> u64,
+        cost_ms: u64,
+        cost_share: (u32, u32),
+    ) -> Run {
         let q = Quality::preset(Preset::Balanced);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut flow = FlowControl::new(t0);
         let mut pace = AutoPace::new(t0, &q);
+        pace.cost_share = cost_share;
         let mut acks = std::collections::VecDeque::<(u64, u32, u64)>::new();
         let (mut free_at, mut last_ack, mut next_picture) = (0u64, 0u64, 0u64);
         let mut seq = 0u32;
@@ -2165,7 +2193,7 @@ mod pace_tests {
                 last_ack = last_ack.max(free_at + link.rtt + jitter);
                 acks.push_back((last_ack, seq, t));
                 flow.sent(seq, at(t));
-                pace.picture(Duration::from_millis(10));
+                pace.picture(Duration::from_millis(cost_ms));
                 if t >= END / 2 {
                     sent += 1;
                 }
@@ -2177,6 +2205,40 @@ mod pace_tests {
             fps: sent as f64 / (END / 2 / 1000) as f64,
             rtt: rtt_sum as f64 / rtt_n.max(1) as f64,
         }
+    }
+
+    /// The pace rule before [`AutoPace::COST_SHARE`]: pictures at least twice
+    /// their capture + compress time apart.
+    const OLD_COST_SHARE: (u32, u32) = (2, 1);
+
+    /// A computer that reads and compresses slowly (the Linux server of the
+    /// audit logs: 40 + 20 ms) on a link with room to spare gets more
+    /// pictures a second than under the old rule, without them piling up,
+    /// and still leaves a third of the time free.
+    #[test]
+    fn slow_capture_gets_more_pictures_than_the_old_rule() {
+        let link = Link {
+            rtt: 180,
+            jitter: 20,
+            kb_per_sec: 2_500,
+        };
+        let small = |_| 8_000;
+        let old = simulate_with(&link, small, 60, OLD_COST_SHARE);
+        let new = simulate_with(&link, small, 60, AutoPace::COST_SHARE);
+        assert!(
+            new.fps > old.fps * 1.2,
+            "new {:.1}/s vs old {:.1}/s",
+            new.fps,
+            old.fps
+        );
+        assert!(old.fps <= 1000.0 / 120.0 + 0.5, "old rule: ≤ 1 per 120 ms");
+        assert!(new.fps <= 1000.0 / 90.0 + 0.5, "never closer than 1.5 × 60 ms");
+        assert!(new.rtt < link.rtt as f64 + 60.0, "no pile-up: {:.0} ms", new.rtt);
+        // A fast computer is held by its link and settings, not by this rule:
+        // both rules give the same.
+        let fast_old = simulate_with(&link, small, 5, OLD_COST_SHARE);
+        let fast_new = simulate_with(&link, small, 5, AutoPace::COST_SHARE);
+        assert!((fast_old.fps - fast_new.fps).abs() < 1.0);
     }
 
     /// Mostly small video frames, now and then a big one (a keyframe, a

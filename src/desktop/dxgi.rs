@@ -212,7 +212,27 @@ impl Output {
         };
 
         unsafe {
-            self.ctx.CopyResource(&staging, &tex);
+            // Only the changed parts come off the graphics card (the rest of
+            // the staging copy keeps the parts read before, which `frame`
+            // already holds): a typing cursor or a small window moves a few
+            // KB instead of the whole screen across the bus, then `Map` waits
+            // for less. A whole-screen change is one plain copy.
+            if regions.len() == 1 && regions[0].w == w && regions[0].h == h {
+                self.ctx.CopyResource(&staging, &tex);
+            } else {
+                for r in &regions {
+                    let b = D3D11_BOX {
+                        left: r.x,
+                        top: r.y,
+                        front: 0,
+                        right: r.x + r.w,
+                        bottom: r.y + r.h,
+                        back: 1,
+                    };
+                    self.ctx
+                        .CopySubresourceRegion(&staging, 0, r.x, r.y, 0, &tex, 0, Some(&b));
+                }
+            }
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -227,12 +247,7 @@ impl Output {
                     let s = &src[y * pitch + r.x as usize * 4..][..r.w as usize * 4];
                     let d =
                         &mut frame.rgba[(y * w as usize + r.x as usize) * 4..][..r.w as usize * 4];
-                    for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = 255;
-                    }
+                    crate::codec::bgra_to_rgba(s, d);
                 }
             }
             self.ctx.Unmap(&staging, 0);

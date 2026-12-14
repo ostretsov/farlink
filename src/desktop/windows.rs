@@ -4,10 +4,13 @@
 //! lock screen, the sign-in screen and UAC prompts.
 //!
 //! Pictures come from DXGI Desktop Duplication (`dxgi.rs`: cheap, knows what
-//! changed). Where that is not available (older systems, turned screens,
-//! briefly after a desktop switch) GDI `BitBlt` is used instead.
+//! changed), one duplication for all sessions of the process ([`SHARED`]:
+//! Windows allows only one per screen per process). Where that is not
+//! available (older systems, turned screens, briefly after a desktop switch)
+//! GDI `BitBlt` is used instead.
 
 use super::dxgi::Duplicator;
+use super::shared::{Member, SharedSlot};
 use super::{Desktop, PointerImage, PointerPos, to_absolute};
 use crate::codec::Frame;
 use crate::keys;
@@ -16,6 +19,7 @@ use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -34,11 +38,30 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The screen duplication every session thread of this process shares, and
+/// the desktop it was made on.
+struct SharedDup {
+    dup: Duplicator,
+    desk: String,
+}
+
+// COM objects of the duplication are only used under the lock of [`SHARED`],
+// by one thread at a time (D3D11 device contexts are not thread-safe, which
+// the lock covers).
+unsafe impl Send for SharedDup {}
+
+static SHARED: Mutex<SharedSlot<SharedDup>> = Mutex::new(SharedSlot::new());
+
+fn shared() -> MutexGuard<'static, SharedSlot<SharedDup>> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct WinDesktop {
     desk: HDESK,
     /// Name of the desktop we are on ("Default", "Winlogon", ...).
     desk_name: String,
-    dxgi: Option<Duplicator>,
+    /// This thread's share of the process's duplication ([`SHARED`]).
+    dxgi: Option<Member>,
     /// When to try DXGI again after it failed.
     dxgi_retry: Instant,
     /// `false` = GDI only ([`Desktop::live_capture`]).
@@ -99,7 +122,7 @@ impl WinDesktop {
                 if name != self.desk_name {
                     log::info!("desktop switched to {name:?}");
                     self.desk_name = name;
-                    self.dxgi = None;
+                    self.leave_dxgi();
                     self.gdi.clear();
                     self.dxgi_retry = Instant::now();
                 }
@@ -109,18 +132,34 @@ impl WinDesktop {
         }
     }
 
-    /// Start DXGI duplication when it is missing and a retry is due.
+    /// Start using DXGI duplication when this thread has none and a retry is
+    /// due: the one another session of this process made on the same desktop,
+    /// else a new one.
     fn ensure_dxgi(&mut self) {
         if !self.dxgi_allowed || self.dxgi.is_some() || Instant::now() < self.dxgi_retry {
             return;
         }
-        match Duplicator::new() {
-            Ok(d) => {
-                log::info!(
-                    "screen capture: DXGI desktop duplication ({} screens)",
-                    d.outputs.len()
-                );
-                self.dxgi = Some(d);
+        let desk = self.desk_name.clone();
+        let mut made = None;
+        let joined = shared().join(
+            |s| s.desk == desk,
+            || {
+                let dup = Duplicator::new()?;
+                let n = dup.outputs.len();
+                made = Some(n);
+                let desk = desk.clone();
+                anyhow::Ok((SharedDup { dup, desk }, n))
+            },
+        );
+        match joined {
+            Ok(m) => {
+                match made {
+                    Some(n) => log::info!("screen capture: DXGI desktop duplication ({n} screens)"),
+                    None => log::info!(
+                        "screen capture: DXGI desktop duplication (shared with another session)"
+                    ),
+                }
+                self.dxgi = Some(m);
             }
             Err(e) => {
                 log::info!("screen capture: GDI (DXGI not available: {e:#})");
@@ -129,11 +168,17 @@ impl WinDesktop {
         }
     }
 
-    /// The DXGI output showing monitor `m`, if any.
-    fn output_index(&self, m: &MonitorInfo) -> Option<usize> {
-        self.dxgi
-            .as_ref()?
-            .outputs
+    /// Stop using the shared duplication (the last session out drops it).
+    fn leave_dxgi(&mut self) {
+        if let Some(m) = self.dxgi.take() {
+            shared().leave(&m);
+        }
+        self.dxgi_retry = Instant::now();
+    }
+
+    /// The DXGI output showing monitor `m` in `dup`, if any.
+    fn output_index(dup: &Duplicator, m: &MonitorInfo) -> Option<usize> {
+        dup.outputs
             .iter()
             .position(|o| o.x == m.x && o.y == m.y && o.width == m.width && o.height == m.height)
     }
@@ -657,8 +702,10 @@ impl Desktop for WinDesktop {
         }
         if list != self.monitors {
             // Screens were added, removed or changed size: duplicate them anew.
-            self.dxgi = None;
-            self.dxgi_retry = Instant::now();
+            if self.dxgi.is_some() {
+                shared().drop_reader();
+            }
+            self.leave_dxgi();
             self.gdi.clear();
             self.monitors = list.clone();
         }
@@ -674,35 +721,66 @@ impl Desktop for WinDesktop {
             changed = pointer != self.pointer;
             self.pointer = pointer;
         }
-        let Some(d) = self.dxgi.as_mut() else {
+        let Some(member) = self.dxgi.as_mut() else {
+            return true; // GDI can't tell
+        };
+        let mut slot = shared();
+        let Some(d) = slot.get(member) else {
+            // Another session found it broken or replaced it: join again.
+            self.dxgi = None;
+            self.dxgi_retry = Instant::now();
             return true;
-        }; // GDI can't tell
-        for o in &mut d.outputs {
+        };
+        let mut new_pictures = Vec::new();
+        let mut failed = None;
+        for (i, o) in d.dup.outputs.iter_mut().enumerate() {
             match o.poll() {
-                Ok(c) => changed |= c,
+                Ok(true) => new_pictures.push(i),
+                Ok(false) => {}
                 Err(e) => {
-                    log::info!("screen duplication stopped ({e}); using GDI for now");
-                    self.dxgi = None;
-                    self.dxgi_retry = Instant::now() + Duration::from_millis(500);
-                    return true;
+                    failed = Some(e);
+                    break;
                 }
             }
         }
+        // Covered screens per this thread's monitor list.
+        let uncovered = self
+            .monitors
+            .iter()
+            .any(|m| Self::output_index(&d.dup, m).is_none());
+        if let Some(e) = failed {
+            log::info!("screen duplication stopped ({e}); using GDI for now");
+            slot.drop_reader();
+            self.dxgi = None;
+            self.dxgi_retry = Instant::now() + Duration::from_millis(500);
+            return true;
+        }
+        new_pictures.into_iter().for_each(|i| slot.bump(i));
+        // A picture another session's poll took counts here too.
+        changed |= slot.take_changed(member);
         // Monitors DXGI doesn't cover are read with GDI every time.
-        changed || self.monitors.iter().any(|m| self.output_index(m).is_none())
+        changed || uncovered
     }
 
     fn capture(&mut self, m: &MonitorInfo) -> Result<Frame> {
-        if let Some(i) = self.output_index(m)
-            && let Some(f) = &self.dxgi.as_ref().unwrap().outputs[i].frame
-            && f.width == m.width
-            && f.height == m.height
-        {
-            let mut frame = f.clone();
-            if self.pointer_in_picture {
-                draw_pointer(&mut frame, m);
+        if let Some(member) = &self.dxgi {
+            let picture = {
+                let mut slot = shared();
+                slot.get(member).and_then(|d| {
+                    let i = Self::output_index(&d.dup, m)?;
+                    d.dup.outputs[i]
+                        .frame
+                        .as_ref()
+                        .filter(|f| f.width == m.width && f.height == m.height)
+                        .cloned()
+                })
+            };
+            if let Some(mut frame) = picture {
+                if self.pointer_in_picture {
+                    draw_pointer(&mut frame, m);
+                }
+                return Ok(frame);
             }
-            return Ok(frame);
         }
         self.capture_gdi(m)
     }
@@ -716,8 +794,7 @@ impl Desktop for WinDesktop {
             return;
         }
         self.dxgi_allowed = on;
-        self.dxgi = None;
-        self.dxgi_retry = Instant::now();
+        self.leave_dxgi();
     }
 
     fn pointer(&mut self) -> Option<PointerPos> {
@@ -805,6 +882,7 @@ impl Desktop for WinDesktop {
 
 impl Drop for WinDesktop {
     fn drop(&mut self) {
+        self.leave_dxgi();
         if !self.desk.is_null() {
             unsafe {
                 CloseDesktop(self.desk);
@@ -831,5 +909,35 @@ mod tests {
         // is another matter).
         d.live_capture(true);
         assert!(d.dxgi_allowed);
+    }
+
+    /// Two sessions in one helper both capture with DXGI: before the shared
+    /// duplication the second one's `DuplicateOutput` failed and it stayed on
+    /// GDI (35–90 ms a picture) while the first was open. Where DXGI doesn't
+    /// work at all (no desktop, e.g. a CI service) there is nothing to share.
+    #[test]
+    fn two_sessions_share_the_screen_duplication() {
+        let mut a = WinDesktop::open().unwrap();
+        let mut b = WinDesktop::open().unwrap();
+        let mons = a.monitors().unwrap();
+        let _ = b.monitors();
+        let _ = a.changed();
+        if a.dxgi.is_none() {
+            eprintln!("DXGI not available here: nothing to share");
+            return;
+        }
+        let _ = b.changed();
+        assert!(b.dxgi.is_some(), "the second session uses DXGI too");
+        assert_eq!(shared().users(), 2);
+        // Both get pictures of every screen DXGI covers.
+        for m in &mons {
+            let (fa, fb) = (a.capture(m).unwrap(), b.capture(m).unwrap());
+            assert_eq!((fa.width, fa.height), (fb.width, fb.height));
+        }
+        // The last one out drops it.
+        drop(a);
+        assert_eq!(shared().users(), 1);
+        drop(b);
+        assert_eq!(shared().users(), 0);
     }
 }
