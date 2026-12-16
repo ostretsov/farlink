@@ -96,11 +96,10 @@ function activityColor(a) {
   const s = activityScore(a);
   return levelColor(s <= 0 ? 0 : Math.min(1, Math.log(1 + s) / Math.log(1 + FULL_SCORE)));
 }
-// Near black (0) to bright sky blue (1): src/activity.rs activity_rgb. Not red:
-// red means "something is wrong" everywhere else on the page.
+// Black (0) to red (1), red = hot: src/activity.rs activity_rgb.
 function levelColor(l) {
   const lerp = (x, y) => Math.round(x + (y - x) * l);
-  return `rgb(${lerp(14, 56)}, ${lerp(14, 189)}, ${lerp(16, 248)})`;
+  return `rgb(${lerp(14, 240)}, ${lerp(14, 40)}, ${lerp(16, 36)})`;
 }
 function activityText(a) {
   if (activityScore(a) <= 0) return 'No mouse or keyboard use in the last 5 min';

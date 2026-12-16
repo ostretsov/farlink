@@ -68,10 +68,8 @@ impl Activity {
         ((1.0 + s).ln() / (1.0 + FULL_SCORE).ln()).clamp(0.0, 1.0)
     }
 
-    /// Colour behind the OS icon: near black when inactive, through deep blue to
-    /// bright sky blue when very busy (`web/admin.js` `activityColor` does the
-    /// same). Not red: red means "something is wrong" everywhere else, and a busy
-    /// computer is not a problem.
+    /// Colour behind the OS icon: black when inactive, through dark red to
+    /// bright red when very busy, red = hot (`web/admin.js` `activityColor` does the same).
     pub fn rgb(&self) -> [u8; 3] {
         activity_rgb(self.level())
     }
@@ -97,7 +95,7 @@ impl Activity {
 pub fn activity_rgb(level: f32) -> [u8; 3] {
     let l = level.clamp(0.0, 1.0);
     let lerp = |a: f32, b: f32| (a + (b - a) * l).round() as u8;
-    [lerp(14.0, 56.0), lerp(14.0, 189.0), lerp(16.0, 248.0)]
+    [lerp(14.0, 240.0), lerp(14.0, 40.0), lerp(16.0, 36.0)]
 }
 
 /// Which keys are down: one bit per key code (X11 keycode / Windows VK).
@@ -888,9 +886,9 @@ mod tests {
             typing.level()
         );
         assert_eq!(busy.level(), 1.0);
-        assert_eq!(busy.rgb(), [56, 189, 248], "very busy = sky blue");
+        assert_eq!(busy.rgb(), [240, 40, 36], "very busy = red");
         let mid = wiggling.rgb();
-        assert!(mid[2] > 100 && mid[2] > mid[0], "{mid:?}");
+        assert!(mid[0] > 100 && mid[1] < 40, "{mid:?}");
         assert!(none.describe().starts_with("No mouse"));
         assert_eq!(
             Activity {

@@ -116,9 +116,9 @@ textarea { width: 100%; resize: vertical; box-sizing: border-box; }
 .locate-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 16px; font-weight: 400; color: var(--muted); cursor: pointer; white-space: nowrap; }
 .locate-switch.on { color: #a068ff; }
 .locate-switch input { accent-color: #a068ff; margin: 0; }
-.activity-switch.on { color: #38bdf8; }
-.activity-switch input { accent-color: #38bdf8; }
-/* Activity square: dark = nobody, bright sky blue = very busy (activity.rs activity_rgb) */
+.activity-switch.on { color: #f05040; }
+.activity-switch input { accent-color: #f05040; }
+/* Activity square: black = nobody, red = very busy (activity.rs activity_rgb); outlined so an idle one shows */
 .act { display: inline-block; width: 14px; height: 14px; padding: 0; border: 1px solid rgba(255, 255, 255, .38); border-radius: 4px; margin-right: 7px; vertical-align: -2px; cursor: pointer; }
 .act:hover { border-color: var(--text); }
 .tag.newpc { color: #8cc2ff; border-color: #2f5f9e; background: rgba(92, 168, 255, .14); }
