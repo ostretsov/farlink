@@ -26,7 +26,9 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -43,6 +45,11 @@ pub const SLOTS_PER_DAY: usize = (86_400 / SLOT_SECS) as usize;
 pub const QUIET_SLOTS: usize = 12;
 /// How long the relay waits for a read.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a read may wait in all while the database is still being opened
+/// (made, checked): on a busy Windows machine the first open of a new file took
+/// longer than [`QUERY_TIMEOUT`], and the first look at a computer's history
+/// answered "not readable".
+pub const OPEN_WAIT: Duration = Duration::from_secs(30);
 /// After the database could not be opened at all, the next try.
 pub const RETRY_OPEN: Duration = Duration::from_secs(300);
 /// Old rows are deleted this often.
@@ -107,6 +114,10 @@ pub struct History {
     path: PathBuf,
     retry: Duration,
     tx: Mutex<SyncSender<Cmd>>,
+    /// The database thread is opening the database right now.
+    opening: Arc<AtomicBool>,
+    /// Tests: how long each open takes extra.
+    slow_open: Duration,
 }
 
 impl History {
@@ -117,11 +128,33 @@ impl History {
 
     /// [`History::open`] with another wait before a failed database is tried again.
     pub fn open_with(path: PathBuf, retry: Duration) -> History {
-        let tx = spawn(path.clone(), retry);
+        History::open_slow(path, retry, Duration::ZERO)
+    }
+
+    /// [`History::open_with`] where opening the database takes `slow_open`
+    /// longer (tests: a slow disk).
+    fn open_slow(path: PathBuf, retry: Duration, slow_open: Duration) -> History {
+        let opening = Arc::new(AtomicBool::new(true));
+        let tx = spawn(path.clone(), retry, opening.clone(), slow_open);
         History {
             path,
             retry,
             tx: Mutex::new(tx),
+            opening,
+            slow_open,
+        }
+    }
+
+    /// Waits for a database answer: [`QUERY_TIMEOUT`], or up to [`OPEN_WAIT`]
+    /// while the database is still being opened.
+    async fn answer<T>(&self, mut rx: oneshot::Receiver<T>) -> Option<T> {
+        let start = Instant::now();
+        loop {
+            match tokio::time::timeout(QUERY_TIMEOUT, &mut rx).await {
+                Ok(got) => return got.ok(),
+                Err(_) if self.opening.load(Ordering::SeqCst) && start.elapsed() < OPEN_WAIT => {}
+                Err(_) => return None,
+            }
         }
     }
 
@@ -137,7 +170,12 @@ impl History {
             }
             Err(TrySendError::Disconnected(cmd)) => {
                 log::warn!("activity history: the database thread stopped; starting it again");
-                *tx = spawn(self.path.clone(), self.retry);
+                *tx = spawn(
+                    self.path.clone(),
+                    self.retry,
+                    self.opening.clone(),
+                    self.slow_open,
+                );
                 tx.try_send(cmd).is_ok()
             }
         }
@@ -166,7 +204,7 @@ impl History {
         if !self.send(cmd) {
             return None;
         }
-        tokio::time::timeout(QUERY_TIMEOUT, rx).await.ok()?.ok()?
+        self.answer(rx).await?
     }
 
     /// Adds the foreground time a helper sent (`crate::app_usage`; checked
@@ -194,7 +232,7 @@ impl History {
         if !self.send(cmd) {
             return None;
         }
-        tokio::time::timeout(QUERY_TIMEOUT, rx).await.ok()?.ok()?
+        self.answer(rx).await?
     }
 
     /// A removed computer's history goes.
@@ -215,7 +253,7 @@ impl History {
         if !self.send(Cmd::Sync(tx)) {
             return false;
         }
-        matches!(tokio::time::timeout(QUERY_TIMEOUT, rx).await, Ok(Ok(true)))
+        self.answer(rx).await == Some(true)
     }
 }
 
@@ -243,11 +281,21 @@ pub fn clean(mut slots: Vec<Slot>, now: u64) -> Vec<Slot> {
         .collect()
 }
 
-fn spawn(path: PathBuf, retry: Duration) -> SyncSender<Cmd> {
+fn spawn(
+    path: PathBuf,
+    retry: Duration,
+    opening: Arc<AtomicBool>,
+    slow_open: Duration,
+) -> SyncSender<Cmd> {
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
     let started = std::thread::Builder::new()
         .name("activity-db".into())
-        .spawn(move || run(Db::new(path, retry), rx));
+        .spawn(move || {
+            let mut db = Db::new(path, retry);
+            db.opening = opening;
+            db.slow_open = slow_open;
+            run(db, rx)
+        });
     if let Err(e) = started {
         log::warn!("activity history off: {e}");
     }
@@ -299,6 +347,9 @@ struct Db {
     conn: Option<Connection>,
     retry: Duration,
     retry_at: Option<Instant>,
+    /// Shared with [`History`]: on while the database is being opened.
+    opening: Arc<AtomicBool>,
+    slow_open: Duration,
 }
 
 impl Db {
@@ -308,6 +359,8 @@ impl Db {
             conn: None,
             retry,
             retry_at: None,
+            opening: Arc::new(AtomicBool::new(false)),
+            slow_open: Duration::ZERO,
         }
     }
 
@@ -316,9 +369,14 @@ impl Db {
     fn conn(&mut self) -> Option<&mut Connection> {
         if self.conn.is_none() {
             if self.retry_at.is_some_and(|t| Instant::now() < t) {
+                self.opening.store(false, Ordering::SeqCst);
                 return None;
             }
-            match open(&self.path) {
+            self.opening.store(true, Ordering::SeqCst);
+            std::thread::sleep(self.slow_open);
+            let opened = open(&self.path);
+            self.opening.store(false, Ordering::SeqCst);
+            match opened {
                 Ok(c) => {
                     self.conn = Some(c);
                     self.retry_at = None;
@@ -1220,6 +1278,24 @@ mod tests {
         assert!(h.sync().await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// CI (Windows, v0.1.86): `programs_used_are_added_up_and_shown_to_administrators_only`
+    /// (and before it `activity_history_is_kept_and_shown_to_administrators_only`)
+    /// got 503 for the first look at a computer: making the new database file took
+    /// longer than one [`QUERY_TIMEOUT`] there, and the read gave up.
+    #[tokio::test]
+    async fn the_first_read_waits_for_a_slow_database_to_open() {
+        let t0 = recent();
+        let dir = temp();
+        let h = History::open_slow(
+            dir.join(FILE),
+            RETRY_OPEN,
+            QUERY_TIMEOUT + Duration::from_secs(1),
+        );
+        assert_eq!(h.read("pc1", t0 + 600).await, Some(vec![]));
+        assert_eq!(h.read_apps("pc1", t0 + 600).await, Some(vec![]));
+        assert!(h.sync().await);
     }
 
     #[tokio::test]
