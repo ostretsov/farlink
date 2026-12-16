@@ -15,13 +15,49 @@ const TAG_COLORS = { grey: '#8b8d98', red: '#e5484d', orange: '#f76b15', amber: 
 // Tags picked above the list (this page only): id → 'with' (click: only computers
 // with it) or 'without' (right-click: computers with it are hidden).
 const tagFilter = new Map();
-// The "In use" chip before the tags: null, 'with' (only computers someone is
-// connected to) or 'without' (only those nobody is connected to).
-let inUseFilter = null;
-function matchesInUse(m) {
-  return inUseFilter === null || (m.sessions > 0) === (inUseFilter === 'with');
+// The chips before the tags (administrators): computers someone is connected
+// to, computers that need a look (the app's `has_warning`: host out of date or
+// its update failed, a disk or UPS to watch or replace) and computers with a
+// UPS (shown while any has one). Picked like tags: key → 'with' / 'without'.
+const stateFilter = new Map();
+const STATES = [
+  { key: 'inuse', label: 'In use', color: '#30a46c', test: (m) => m.sessions > 0,
+    with: 'someone is connected to (controls or watches, MCP included)', without: 'nobody is connected to' },
+  { key: 'warn', label: 'Warnings', color: '#f2b84b', test: (m) => hasWarning(m),
+    with: 'that need a look: Farlink host out of date or its update failed, a disk or UPS battery to watch or replace', without: 'with nothing to look at' },
+  { key: 'ups', label: 'UPS', color: '#8b8d98', test: (m) => hasUps(m), onlyIfAny: true,
+    with: 'with a UPS', without: 'without a UPS' },
+];
+function matchesStates(m) {
+  return STATES.every((st) => !stateFilter.has(st.key) || st.test(m) === (stateFilter.get(st.key) === 'with'));
 }
-function toggleInUse(pick) { inUseFilter = inUseFilter === pick ? null : pick; render(); }
+function hasWarning(m) {
+  const disk = m.disk_health && (m.disk_health.level === 'watch' || m.disk_health.level === 'replace');
+  return !m.up_to_date || !!m.update_error || !!disk || upsNeedsLook(m);
+}
+function hasUps(m) { return !!(m.ups && m.ups.units.length); }
+function upsNeedsLook(m) { return hasUps(m) && m.ups.units.some((u) => UPS_ORDER.indexOf(upsShown(u)) >= 2); }
+// A click on a chip: with → without → off; right-click: without, or off again.
+function nextPick(pick) { return pick === 'with' ? 'without' : pick === 'without' ? null : 'with'; }
+function clickChip(filter, id) {
+  const next = nextPick(filter.get(id));
+  if (next) filter.set(id, next); else filter.delete(id);
+  render();
+}
+function rightClickChip(filter, id) { pickTag(filter, id, 'without'); render(); return false; }
+// One filter chip: ✓ = only computers with it, ⊘ = computers with it hidden.
+function chipHtml(filter, id, name, color, n, what, whatNot) {
+  const pick = filter.get(id);
+  const fname = filter === stateFilter ? 'stateFilter' : 'tagFilter';
+  const state = pick === 'with' ? `showing only computers ${what}` : pick === 'without' ? `hiding computers ${what}` : 'not used as a filter';
+  const next = pick === 'with' ? 'click: hide them instead' : pick === 'without' ? 'click: stop' : `click: only computers ${what}`;
+  const mark = pick === 'with' ? '<span class="tagmark" aria-hidden="true">✓</span>'
+    : pick === 'without' ? '<span class="tagmark" aria-hidden="true">⊘</span>' : '';
+  return `<button class="pctag ${pick === 'with' ? 'on' : pick === 'without' ? 'off' : ''}" style="--c:${color}"
+    onclick="clickChip(${fname}, '${id}')" oncontextmenu="return rightClickChip(${fname}, '${id}')"
+    aria-pressed="${pick ? 'true' : 'false'}" aria-label="${esc(name)}, ${n}: ${esc(state)}"
+    title="${n} computer${n === 1 ? '' : 's'} · ${esc(state)} · ${esc(next)} · right-click: ${esc(whatNot)}">${mark}${esc(name)} <span class="n">${n}</span></button>`;
+}
 // Who is connected to a computer right now (administrators get the list).
 function sessionsOn(m) { return (data.sessions || []).filter((s) => s.machine_id === m.id); }
 // "Anna controls it through MCP (AI assistant) · 12 min ago".
@@ -60,17 +96,21 @@ function activityColor(a) {
   const s = activityScore(a);
   return levelColor(s <= 0 ? 0 : Math.min(1, Math.log(1 + s) / Math.log(1 + FULL_SCORE)));
 }
-// Black (0) to red (1): src/activity.rs activity_rgb.
+// Near black (0) to bright sky blue (1): src/activity.rs activity_rgb. Not red:
+// red means "something is wrong" everywhere else on the page.
 function levelColor(l) {
   const lerp = (x, y) => Math.round(x + (y - x) * l);
-  return `rgb(${lerp(14, 240)}, ${lerp(14, 40)}, ${lerp(16, 36)})`;
+  return `rgb(${lerp(14, 56)}, ${lerp(14, 189)}, ${lerp(16, 248)})`;
 }
 function activityText(a) {
   if (activityScore(a) <= 0) return 'No mouse or keyboard use in the last 5 min';
   return `Mouse moved ${a.mouse.toFixed(1)} screens · ${a.keys} key${a.keys === 1 ? '' : 's'} in the last 5 min`;
 }
 function activityIcon(m) {
-  return m.online && m.activity ? `<span class="act click" style="background:${activityColor(m.activity)}" title="${activityText(m.activity)} · click for when it is used" onclick="openHistory('${m.id}')"></span>` : '';
+  if (!m.online || !m.activity) return '';
+  const text = activityText(m.activity);
+  return `<button class="act" style="background:${activityColor(m.activity)}" title="${text} · click for when it is used"
+    aria-label="${esc(text)}. When it is used" onclick="openHistory('${m.id}')"></button>`;
 }
 function setSortActivity(on) {
   sortActivity = on;
@@ -95,12 +135,29 @@ async function api(method, path, body) {
   return j;
 }
 
-function toast(text) {
+// A short message at the bottom. Errors stay longer, look different and are
+// read out by screen readers at once; a click closes it.
+function toast(text, kind) {
+  let box = $('toasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toasts'; box.className = 'toasts';
+    document.body.appendChild(box);
+  }
   const t = document.createElement('div');
-  t.className = 'toast'; t.textContent = text;
-  document.body.appendChild(t); setTimeout(() => t.remove(), 2200);
+  const error = kind === 'error';
+  t.className = 'toast' + (error ? ' error' : '');
+  t.setAttribute('role', error ? 'alert' : 'status');
+  t.textContent = text;
+  t.title = 'Click to close';
+  t.onclick = () => t.remove();
+  box.appendChild(t);
+  setTimeout(() => t.remove(), Math.max(error ? 6000 : 3000, 60 * String(text).length));
 }
-function copyText(s) { navigator.clipboard.writeText(s); toast('Copied'); }
+function copyText(s) {
+  if (!navigator.clipboard) { toast('Copying needs HTTPS here: select the text and press Ctrl+C', 'error'); return; }
+  navigator.clipboard.writeText(s).then(() => toast('Copied'), () => toast('Could not copy: select the text and press Ctrl+C', 'error'));
+}
 
 function showLogin() {
   $('login').classList.remove('hidden'); $('dash').classList.add('hidden'); $('logout').classList.add('hidden');
@@ -117,7 +174,7 @@ async function login(e) {
     token = j.token; localStorage.setItem('farlink_token', token);
     $('pw').value = '';
     $('login').classList.add('hidden'); refresh();
-  } catch (err) { $('loginErr').textContent = String(err); }
+  } catch (err) { $('loginErr').textContent = "Can't reach the Farlink relay. Check the address and your connection, then try again."; }
 }
 async function logout() {
   await api('POST', '/api/logout').catch(() => {});
@@ -137,27 +194,82 @@ function left(secs) {
   return 'in ' + Math.round(secs / 86400) + ' d';
 }
 
-// Who besides administrators may use a computer, and a button to change it.
+// Who besides administrators may use a computer ("Who may use it…" in the
+// row menu changes it).
 function usersCell(m) {
   const names = (m.user_names || []).map(esc).join(', ');
-  return `${names || '<span class="muted">Administrators only</span>'}
-    <button class="small" onclick="openAccess('machine', '${m.id}')" title="Choose the users who may use this computer">Choose…</button>`;
+  return names || '<span class="muted" title="Only administrators can use it · change it with “Who may use it…” in its ⋯ menu">—</span>';
 }
 
 // A user's view: their computers, online or not, and how to reach them. No
 // technical details (users are not technical people).
 function renderSimple(ms) {
-  $('mhead').innerHTML = '';
-  $('machines').innerHTML = ms.map((m) => {
+  setHTML($('mhead'), '');
+  $('mtable').classList.add('simple');
+  setRows($('machines'), ms.map((m) => {
     const state = m.online ? (m.sessions ? 'In use right now' : 'Ready')
       : m.waking ? 'Waking up…' : m.asleep ? 'Asleep' : 'Switched off';
-    return `<tr id="pc-${m.id}"><td><span class="dot ${m.online ? 'on' : ''}"></span><b>${esc(m.name)}</b>
-      <div class="muted">${state}</div></td>
+    const help = !m.online && !m.can_wake && !m.waking ? ' · ask your administrator to switch it on' : '';
+    return [m.id, `<tr id="pc-${m.id}" data-key="${m.id}"><td>${dotHtml(m)}<b>${esc(m.name)}</b>
+      <div class="muted">${state}${help}</div></td>
       <td><div class="actions">
-        ${!m.online && m.can_wake ? `<button class="small" onclick="wake('${m.id}')" title="Switch it on from here">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
-        ${m.online ? `<a class="btn small primary" href="/view/${m.id}" target="_blank">Connect</a>
-        <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank">Only watch</a>` : ''}</div></td></tr>`;
-  }).join('') || `<tr><td colspan="2" class="muted">${data.machines.length ? 'No computer matches the search.' : 'No computers for you yet. Ask your administrator.'}</td></tr>`;
+        ${!m.online && m.can_wake ? `<button class="small primary" onclick="wake('${m.id}')" title="Switch it on from here">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
+        ${m.online ? `<a class="btn small primary" href="/view/${m.id}" target="_blank" title="See its screen and use its mouse and keyboard">Control</a>
+        <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank" title="See its screen without touching anything">Only watch</a>` : ''}</div></td></tr>`];
+  }), `<tr><td colspan="2" class="muted">${data.machines.length ? 'No computer matches the search.' : 'No computers for you yet. Ask your administrator.'}</td></tr>`);
+}
+function dotHtml(m) {
+  return `<span class="dot ${m.online ? 'on' : ''}" role="img" aria-label="${m.online ? 'online' : 'offline'}" title="${m.online ? 'Online' : 'Offline'}"></span>`;
+}
+
+// New HTML in a part of the page without losing what the person is doing
+// there: unchanged parts are left alone (hover and focus stay), and focus
+// comes back to the same control of a changed part. The list is refreshed
+// every 5 seconds, which used to throw keyboard focus back to the top.
+const FOCUSABLE = 'button, a[href], input, select, textarea, [tabindex]';
+function focusSpot(root) {
+  const el = document.activeElement;
+  if (!el || el === document.body || !root.contains(el)) return null;
+  const holder = el.closest('[data-key]');
+  const scope = holder && root.contains(holder) ? holder : root;
+  return { key: scope === root ? null : scope.dataset.key, i: [...scope.querySelectorAll(FOCUSABLE)].indexOf(el) };
+}
+function restoreFocus(root, spot) {
+  if (!spot) return;
+  const scope = spot.key == null ? root : root.querySelector(`[data-key="${CSS.escape(spot.key)}"]`);
+  const all = scope ? [...scope.querySelectorAll(FOCUSABLE)] : [];
+  const el = all[spot.i] || all[0];
+  if (el) el.focus({ preventScroll: true });
+}
+function setHTML(el, html) {
+  if (el._html === html) return;
+  const spot = focusSpot(el);
+  el.innerHTML = html; el._html = html; el._keys = null;
+  restoreFocus(el, spot);
+}
+// Table rows as [key, html]: when the same rows are shown, only changed ones are replaced.
+function setRows(tbody, rows, empty) {
+  if (!rows.length) { setHTML(tbody, empty); return; }
+  const keys = rows.map((r) => r[0]).join('\n');
+  const old = [...tbody.children];
+  if (tbody._keys === keys && old.length === rows.length) {
+    rows.forEach(([key, html], i) => {
+      if (old[i]._html === html) return;
+      const spot = focusSpot(old[i]);
+      const t = document.createElement('tbody');
+      t.innerHTML = html;
+      const row = t.firstElementChild;
+      row._html = html;
+      old[i].replaceWith(row);
+      restoreFocus(tbody, spot && { key, i: spot.i });
+    });
+    return;
+  }
+  const spot = focusSpot(tbody);
+  tbody.innerHTML = rows.map((r) => r[1]).join('');
+  [...tbody.children].forEach((row, i) => { row._html = rows[i][1]; });
+  tbody._keys = keys; tbody._html = null;
+  restoreFocus(tbody, spot);
 }
 
 function render() {
@@ -182,62 +294,37 @@ function render() {
   for (const id of [...tagFilter.keys()]) if (!tags.some((t) => t.id === id)) tagFilter.delete(id);
   const tagNames = (m) => tagsOf(m).map((t) => t.name).join(' ');
   let ms = data.machines.filter((m) => (!q || (m.name + m.hostname + m.os + (m.user_names || []).join(' ') + (m.notes || '') + tagNames(m) + whoLines(m).join(' ')).toLowerCase().includes(q))
-    && matchesTags(m, tagFilter) && (!admin || matchesInUse(m)));
+    && matchesTags(m, tagFilter) && (!admin || matchesStates(m)));
   if (admin && sortActivity) ms = byActivity(ms);
   $('sortAct').checked = sortActivity;
   $('sortActBox').classList.toggle('on', sortActivity);
   $('tagbar').classList.toggle('hidden', !admin);
-  const busy = data.machines.filter((m) => m.sessions > 0).length;
-  const busyHint = inUseFilter === 'with' ? 'showing only computers someone is connected to · click: stop · right-click: only those nobody is connected to'
-    : inUseFilter === 'without' ? 'showing only computers nobody is connected to · right-click: stop · click: only those someone is connected to'
-    : 'click: only computers someone is connected to (controls or watches, MCP included) · right-click: only those nobody is connected to';
-  const inUseChip = `<button class="pctag ${inUseFilter === 'with' ? 'on' : inUseFilter === 'without' ? 'off' : ''}" style="--c:#30a46c"
-      onclick="toggleInUse('with')" oncontextmenu="toggleInUse('without'); return false"
-      title="${busy} computer${busy === 1 ? '' : 's'} · ${busyHint}">${inUseFilter === 'with' ? '<span class="tagmark" aria-label="only with">✓</span>'
-      : inUseFilter === 'without' ? '<span class="tagmark" aria-label="without">⊘</span>' : ''}In use</button>`
-    + (tags.length ? '<span class="muted" style="opacity:.6">|</span>' : '');
-  $('tagbar').innerHTML = inUseChip + tags.map((t) => {
-    const n = data.machines.filter((m) => (m.tags || []).includes(t.id)).length;
-    const pick = tagFilter.get(t.id);
-    const hint = pick === 'with' ? 'showing only computers with this tag · click: stop · right-click: hide them instead'
-      : pick === 'without' ? 'hiding computers with this tag · right-click: stop · click: show only them instead'
-      : 'click: only computers with this tag · right-click: hide computers with it';
-    const mark = pick === 'with' ? '<span class="tagmark" aria-label="only with">✓</span>'
-      : pick === 'without' ? '<span class="tagmark" aria-label="without">⊘</span>' : '';
-    return `<button class="pctag ${pick === 'with' ? 'on' : pick === 'without' ? 'off' : ''}" style="--c:${tagColor(t)}"
-      onclick="toggleTagFilter('${t.id}', 'with')" oncontextmenu="toggleTagFilter('${t.id}', 'without'); return false"
-      title="${n} computer${n === 1 ? '' : 's'} · ${hint}">${mark}${esc(t.name)}</button>`;
-  }).join('') + (tagFilter.size || inUseFilter ? '<button class="linkish" onclick="tagFilter.clear(); inUseFilter = null; render()">Clear</button>' : '')
-    + `<button class="linkish" onclick="openTags(null)" title="Make tags with your own names and colours, then put them on computers from their ⋯ menu">${tags.length ? 'Edit tags' : '+ Tags'}</button>`;
-  const outdated = data.machines.filter((m) => m.online && !m.up_to_date && !m.updating).length;
-  $('updAll').classList.toggle('hidden', !admin || !outdated);
+  const all = data.machines;
+  const online = all.filter((m) => m.online).length;
+  const showing = ms.length < all.length ? ms.length + ' shown · ' : '';
+  const offline = all.length - online;
+  const warnings = all.filter(hasWarning).length;
+  $('mcount').textContent = admin ? showing + online + ' online of ' + all.length
+    + (offline ? ' · ' + offline + ' offline' : '') + (warnings ? ' · ' + warnings + (warnings === 1 ? ' needs' : ' need') + ' a look' : '') : '';
+  if (!admin) { renderSimple(ms); return; }
+  $('mtable').classList.remove('simple');
+  const states = STATES.filter((st) => !st.onlyIfAny || all.some(st.test) || stateFilter.has(st.key));
+  setHTML($('tagbar'), states.map((st) => chipHtml(stateFilter, st.key, st.label,
+      st.key === 'warn' && !warnings ? '#8b8d98' : st.color, all.filter(st.test).length, st.with, `only computers ${st.without}`)).join('')
+    + (tags.length ? '<span class="chipsep" aria-hidden="true"></span>' : '')
+    + tags.map((t) => chipHtml(tagFilter, t.id, t.name, tagColor(t), all.filter((m) => (m.tags || []).includes(t.id)).length,
+      'with this tag', 'hide computers with it')).join('')
+    + (tagFilter.size || stateFilter.size ? '<button class="linkish" onclick="tagFilter.clear(); stateFilter.clear(); render()">Clear</button>' : '')
+    + `<button class="linkish" onclick="openTags(null)" title="Make tags with your own names and colours, then put them on computers from their ⋯ menu">${tags.length ? 'Edit tags' : '+ Tags'}</button>`);
+  const outdated = all.filter((m) => m.online && !m.up_to_date && !m.updating).length;
+  $('updAll').classList.toggle('hidden', !outdated);
   $('updAll').textContent = 'Update ' + outdated + ' out of date';
   $('updAll').title = 'Install ' + (data.release_version || '') + ' on every connected computer with an older Farlink host';
-  $('mcount').textContent = (ms.length < data.machines.length ? ms.length + ' shown · ' : '') + data.machines.filter((m) => m.online).length + ' online of ' + data.machines.length;
-  if (!admin) { $('mcount').textContent = ''; renderSimple(ms); return; }
-  $('mhead').innerHTML = '<tr><th>Name</th><th>System</th><th>Load and disks</th><th>Users</th><th>Version</th><th></th></tr>';
+  setHTML($('mhead'), '<tr><th>Name</th><th class="c-sys">System</th><th class="c-load">Load and disks</th><th class="c-users">Users</th><th class="c-ver">Version</th><th class="c-act"><span class="sr">Actions</span></th></tr>');
   if (document.activeElement !== $('locate')) $('locate').checked = !!data.locate;
   $('locateBox').classList.toggle('on', !!data.locate);
-  $('machines').innerHTML = ms.map((m) => `<tr id="pc-${m.id}" class="${isLocated(m.id) ? 'located' : ''} ${m.added != null ? 'newpc' : ''}" ${admin ? `oncontextmenu="rowMenu(event, '${m.id}')" title="Right-click for more"` : ''}>
-    <td><span class="dot ${m.online ? 'on' : ''}"></span><button class="pcname" onclick="openHistory('${m.id}')" title="When it is used">${esc(m.name)}</button>
-      ${inUseTag(m)}
-      ${m.added != null ? `<span class="tag newpc" title="Added ${esc(new Date((data.now - m.added) * 1000).toLocaleString())}">new · ${hhmm(m.added)} ago</span>` : ''}
-      ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
-      ${!m.online && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
-      <div class="muted">${m.online ? '' : (m.asleep ? 'asleep · seen ' : 'seen ') + ago(data.now - m.last_seen) + ' · '}${esc(m.hostname)}</div>
-      ${tagsOf(m).length ? `<div class="pctags">${tagsOf(m).map((t) => `<span class="pctag" style="--c:${tagColor(t)}">${esc(t.name)}</span>`).join('')}</div>` : ''}
-      ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
-      ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
-    <td>${activityIcon(m)}${esc(m.os)}</td><td>${loadCell(m)}</td>
-    <td>${usersCell(m)}</td>
-    <td>${versionCell(m, admin)}</td>
-    <td><div class="actions">
-      ${!m.online && m.can_wake ? `<button class="small" onclick="wake('${m.id}')" title="${WAKE_HINT}">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
-      <a class="btn small primary" href="/view/${m.id}" target="_blank" ${m.online ? '' : 'style="opacity:.5"'}>Control</a>
-      <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank">View</a>
-      ${admin ? `<button class="small more" title="More" onclick="rowMenu(event, '${m.id}')">⋯</button>` : ''}</div></td></tr>`).join('')
-    || `<tr><td colspan="6" class="muted">${data.machines.length ? 'No computer matches the search and the picked filters.' : admin ? 'No computers yet. Open the install link above on a computer to add it.' : 'No computers yet. Ask the administrator for your personal install link.'}</td></tr>`;
-
+  setRows($('machines'), ms.map((m) => [m.id, machineRow(m)]),
+    `<tr><td colspan="6" class="muted">${all.length ? 'No computer matches the search and the picked filters.' : 'No computers yet. Open the install link above on a computer to add it.'}</td></tr>`);
   const byId = (id) => data.machines.find((m) => m.id === id);
   const otherAdmins = data.users.some((u) => u.role === 'admin');
   const builtIn = data.admin_off
@@ -267,7 +354,7 @@ function render() {
   const gs = shown.filter((g) => g.status === 'active').concat(shown.filter((g) => g.status !== 'active').slice(0, 5));
   $('grants').innerHTML = gs.map((g) => `<tr>
     <td>${esc(g.label || '—')}</td><td>${esc(g.machine_name)}</td>
-    <td>${g.view_only ? '<span class="tag view">view only</span>' : '<span class="tag ctrl">control</span>'}</td>
+    <td>${g.view_only ? '<span class="tag view">watch only</span>' : '<span class="tag ctrl">control</span>'}</td>
     <td>${g.status === 'active' ? left(g.expires - data.now) : '<span class="tag bad">' + g.status + '</span>'}</td>
     <td style="text-align:right;white-space:nowrap">${g.status === 'active'
       ? `<button class="small" onclick="copyText('${g.url}')">Copy</button> <button class="small danger" onclick="revoke('${g.token}')">Withdraw</button>` : ''}</td></tr>`).join('')
@@ -275,12 +362,38 @@ function render() {
 
   const name = (id) => (byId(id) || {}).name || id;
   $('sessions').innerHTML = data.sessions.map((s) => `<tr><td>${esc(s.who)}</td><td>${esc(name(s.machine_id))}</td>
-    <td>${s.view_only ? '<span class="tag view">view</span>' : '<span class="tag ctrl">control</span>'}${s.mcp
+    <td>${s.view_only ? '<span class="tag view">watch</span>' : '<span class="tag ctrl">control</span>'}${s.mcp
       ? ' <span class="tag ai" title="An AI assistant connected through farlink mcp">MCP</span>' : ''}</td>
     <td class="muted" title="${s.direct ? 'Straight between the computers (peer-to-peer); this server only watches over the session' : 'All traffic goes through this server'}">${s.direct ? 'direct' : 'relay'}</td>
     <td class="muted" title="Round trip between the computer and the viewer: a picture sent until the viewer's answer arrives">${s.rtt_ms == null ? '—' : Math.round(s.rtt_ms) + ' ms'}</td>
     <td style="text-align:right"><button class="small danger" onclick="endSession('${s.id}')">End</button></td></tr>`).join('')
     || '<tr><td colspan="6" class="muted">Nobody is connected.</td></tr>';
+}
+
+// One computer's row in the administrator's list.
+function machineRow(m) {
+  const name = esc(m.name);
+  const offline = !m.online;
+  const actions = offline
+    ? `${m.can_wake ? `<button class="small primary" onclick="wake('${m.id}')" title="${WAKE_HINT}">${m.waking ? 'Wake again' : 'Wake up'}</button>` : ''}
+      <button class="small" disabled title="Offline: it can be reached again once it is on">Control</button>`
+    : `<a class="btn small primary" href="/view/${m.id}" target="_blank" title="Use its screen, mouse and keyboard">Control</a>
+      <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank" title="See its screen without touching it">Watch</a>`;
+  return `<tr id="pc-${m.id}" data-key="${m.id}" class="${isLocated(m.id) ? 'located' : ''} ${m.added != null ? 'newpc' : ''}" oncontextmenu="rowMenu(event, '${m.id}')">
+    <td class="c-name">${dotHtml(m)}<b class="pcname">${name}</b>
+      ${inUseTag(m)}
+      ${m.added != null ? `<span class="tag newpc" title="Added ${esc(new Date((data.now - m.added) * 1000).toLocaleString())}">new · ${ago(m.added)}</span>` : ''}
+      ${isLocated(m.id) ? '<span class="tag locate" title="The person at this computer just clicked its Locate icon">located</span>' : ''}
+      ${offline && m.waking ? '<span class="tag ctrl" title="The wake signal was sent; waiting for it to come online">waking up…</span>' : ''}
+      <div class="muted">${offline ? (m.asleep ? 'asleep · seen ' : 'seen ') + ago(data.now - m.last_seen) + ' · ' : ''}${esc(m.hostname)}</div>
+      ${tagsOf(m).length ? `<div class="pctags">${tagsOf(m).map((t) => `<span class="pctag" style="--c:${tagColor(t)}">${esc(t.name)}</span>`).join('')}</div>` : ''}
+      ${whoLines(m).map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
+      ${m.notes ? `<div class="notes">${esc(m.notes)}</div>` : ''}</td>
+    <td class="c-sys">${activityIcon(m)}${esc(m.os)}</td><td class="c-load">${loadCell(m)}</td>
+    <td class="c-users">${usersCell(m)}</td>
+    <td class="c-ver">${versionCell(m, true)}</td>
+    <td class="c-act"><div class="actions">${actions}
+      <button class="small more" aria-haspopup="menu" aria-expanded="${menuFor === m.id}" aria-label="More for ${name}" title="More" onclick="rowMenu(event, '${m.id}')">⋯</button></div></td></tr>`;
 }
 
 // CPU, memory and disks of an online computer (helpers that report them).
@@ -320,7 +433,19 @@ function diskHealth(m) {
     return `${d.model} (${facts}) — ${label}${nums ? '\n  ' + nums : ''}${(d.reasons || []).map((w) => '\n  ' + w).join('')}`;
   });
   const title = `Checked ${ago(data.now - r.checked)}\n\n` + lines.join('\n\n');
-  return `<span class="${cls}" title="${esc(title)}">${text}</span>`;
+  return detailButton(cls, text, 'Disk health of ' + m.name, title, text);
+}
+
+// A mark whose details used to show only on hover (disk health, UPS): a
+// button, so a click, a tap or the keyboard opens them too.
+function detailButton(cls, inner, heading, details, label, html) {
+  return `<button class="detail ${cls}" title="${esc(details)}" aria-label="${esc(label)}: details"
+    onclick="showDetails(this)" data-heading="${esc(heading)}">${html ? inner : esc(inner)}</button>`;
+}
+function showDetails(btn) {
+  $('dTitle').textContent = btn.dataset.heading;
+  $('dBody').textContent = btn.title;
+  $('detailDlg').showModal();
 }
 
 // The UPS battery in front of the CPU: colour = its health, filled = its
@@ -354,17 +479,20 @@ function upsIcon(m) {
   const fill = u.no_answer ? 0 : Math.max(12, u.charge == null ? 100 : u.charge);
   const title = 'UPS\n' + r.units.map(upsLines).join('\n\n');
   const warn = r.units.find((x) => x.warning);
-  const mark = warn ? `<span class="battwarn" title="${esc(warn.warning)}">⚠</span>` : '';
-  return `<span class="batt ${upsShown(u)}${u.on_battery ? ' onbatt' : ''}" title="${esc(title)}"><i style="width:${fill}%"></i></span>${mark}`;
+  const mark = warn ? '<span class="battwarn" aria-hidden="true">⚠</span>' : '';
+  const label = 'UPS: ' + (u.no_answer ? 'not answering' : UPS_LEVEL[upsShown(u)] || UPS_LEVEL.unknown)
+    + (u.on_battery ? ', on battery' : '') + (u.charge != null && !u.no_answer ? ', ' + u.charge + '% charged' : '');
+  return detailButton('battbtn', `<span class="batt ${upsShown(u)}${u.on_battery ? ' onbatt' : ''}" aria-hidden="true"><i style="width:${fill}%"></i></span>${mark}`,
+    'UPS of ' + m.name, title, label, true);
 }
 
-// ["olga", "Domain corp.example.com"]: who is signed in, and the Windows
+// ["Signed in: olga", "Domain corp.example.com"]: who is signed in, and the Windows
 // workgroup or AD domain (online computers whose helper tells), one per line.
 function whoLines(m) {
   const s = m.online && m.stats;
   if (!s || (!s.user && !s.joined)) return [];
   const j = s.joined ? (s.joined.kind === 'domain' ? 'Domain ' : 'Workgroup ') + s.joined.name : '';
-  return [s.user || (j ? 'Nobody signed in' : ''), j].filter(Boolean);
+  return [s.user ? 'Signed in: ' + s.user : j ? 'Nobody signed in' : '', j].filter(Boolean);
 }
 
 // Helper version on a computer, how its update goes, and "Update" (administrator).
@@ -387,7 +515,7 @@ async function updateMachine(id) {
   try {
     const r = await api('POST', '/api/machines/' + id + '/update');
     toast('Updating to ' + r.version + '…');
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'error'); }
   refresh();
 }
 // Wake-on-LAN through another computer that is on in the same network.
@@ -395,22 +523,20 @@ async function wake(id) {
   try {
     const r = await api('POST', '/api/machines/' + id + '/wake');
     toast('Wake signal sent via ' + r.via.join(', ') + ': it should come online within a minute');
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'error'); }
   refresh();
 }
 async function updateAll() {
   try {
     const r = await api('POST', '/api/machines/update-all');
     toast(r.updating ? 'Updating ' + r.updating + (r.updating === 1 ? ' computer…' : ' computers…') : 'Everything is up to date');
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'error'); }
   refresh();
 }
 
 // "Locate": computers whose tray icon was clicked stay highlighted until then
 // (ms, this browser's clock; the server says how many seconds ago).
 const LOCATE_SECS = 30;
-// "03:12" = added 3 hours 12 minutes ago (computers of the last day).
-function hhmm(secs) { const p = (n) => String(n).padStart(2, '0'); return p(Math.floor(secs / 3600)) + ':' + p(Math.floor(secs / 60) % 60); }
 
 const locatedUntil = {};
 let locateTimer = null;
@@ -433,9 +559,9 @@ function noteLocated() {
 async function setLocate(on) {
   try {
     await api('POST', '/api/locate', { on });
-    toast(on ? 'Locate is on: Windows computers show the icon in their tray' : 'Locate is off: the icon is gone from every computer');
-  } catch (e) { toast(e.message); }
-  $('locate').blur();
+    const n = data.machines.filter((pc) => /windows/i.test(pc.os || '')).length;
+    toast(on ? `Locate is on: ${n} Windows computer${n === 1 ? '' : 's'} show the icon in the tray` : 'Locate is off: the icon is gone from every computer');
+  } catch (e) { toast(e.message, 'error'); }
   refresh();
 }
 
@@ -474,7 +600,7 @@ async function checkServerUpdate() {
   try {
     await api('POST', '/api/server/check-update');
     toast('Checking for a new release…');
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'error'); }
   // The server restarts if it updates itself; the page picks it up again.
   setTimeout(() => { pendingCheck = false; refresh(); }, 3000);
 }
@@ -482,6 +608,9 @@ async function checkServerUpdate() {
 async function refresh() {
   if (!token) { showLogin(); return; }
   if (document.activeElement && document.activeElement.tagName === 'SELECT') return; // don't close an open menu
+  // Don't take away text being selected (to copy a host name, say).
+  const sel = getSelection();
+  if (data && sel && !sel.isCollapsed && $('dash').contains(sel.anchorNode)) return;
   try {
     data = await api('GET', '/api/overview');
     $('dash').classList.remove('hidden'); $('logout').classList.remove('hidden'); $('login').classList.add('hidden');
@@ -507,7 +636,7 @@ async function createGrant(e) {
   try {
     const g = await api('POST', '/api/grants', { machine_id: grantMachine, minutes: +$('gMinutes').value, view_only: $('gMode').value === 'view', label: $('gLabel').value });
     $('gUrl').textContent = g.url; $('gResult').classList.remove('hidden'); refresh();
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message, 'error'); }
 }
 function openUser() {
   ['uName', 'uLogin', 'uPw'].forEach((id) => { $(id).value = ''; });
@@ -524,34 +653,34 @@ async function createUser(e) {
     ['uUserHint', 'uUrlBox'].forEach((id) => $(id).classList.toggle('hidden', admin));
     $('uAdminHint').classList.toggle('hidden', !admin);
     $('uResult').classList.remove('hidden'); refresh();
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message, 'error'); }
 }
 // The built-in "admin" sign-in: new password, off (another administrator
 // does its work), on again with a new password. On the server,
 // `farlink-server set-password` always turns it on again.
 async function adminPw() {
   const pw = prompt('New password for the built-in admin (at least 8 characters)');
-  if (pw) { try { await api('POST', '/api/admin/password', { password: pw }); toast('Password changed'); } catch (e) { toast(e.message); } }
+  if (pw) { try { await api('POST', '/api/admin/password', { password: pw }); toast('Password changed'); } catch (e) { toast(e.message, 'error'); } }
 }
 async function adminOff() {
   const me = data.user_id ? '' : '\n\nYou are signed in as admin: you will be signed out. Sign in with your own account then.';
   if (!confirm('Turn off the built-in admin? Nobody can sign in as "admin" until an administrator turns it on again (or "farlink-server set-password" is run on the server).' + me)) return;
-  try { await api('POST', '/api/admin/off', { off: true }); toast('The built-in admin is turned off'); } catch (e) { toast(e.message); return; }
+  try { await api('POST', '/api/admin/off', { off: true }); toast('The built-in admin is turned off'); } catch (e) { toast(e.message, 'error'); return; }
   if (!data.user_id) location.reload(); else refresh();
 }
 async function adminOn() {
   const pw = prompt('Turn the built-in admin on again. Its new password (at least 8 characters):');
-  if (pw) { try { await api('POST', '/api/admin/off', { off: false, password: pw }); toast('The built-in admin is on again'); refresh(); } catch (e) { toast(e.message); } }
+  if (pw) { try { await api('POST', '/api/admin/off', { off: false, password: pw }); toast('The built-in admin is on again'); refresh(); } catch (e) { toast(e.message, 'error'); } }
 }
 async function resetPw(id) {
   const u = data.users.find((x) => x.id === id);
   const pw = prompt('New password for ' + u.name + ' (at least 8 characters)');
-  if (pw) { try { await api('POST', '/api/users/' + id + '/password', { password: pw }); toast('Password changed'); } catch (e) { toast(e.message); } }
+  if (pw) { try { await api('POST', '/api/users/' + id + '/password', { password: pw }); toast('Password changed'); } catch (e) { toast(e.message, 'error'); } }
 }
 async function removeUser(id) {
   const u = data.users.find((x) => x.id === id);
   if (confirm('Remove ' + u.name + '? They can no longer sign in. Computers stay.')) {
-    try { await api('DELETE', '/api/users/' + id); } catch (e) { toast(e.message); }
+    try { await api('DELETE', '/api/users/' + id); toast(u.name + ' removed'); } catch (e) { toast(e.message, 'error'); }
     refresh();
   }
 }
@@ -559,7 +688,7 @@ async function setRole(id, role) {
   const u = data.users.find((x) => x.id === id);
   const what = role === 'admin' ? 'an administrator: every computer, settings and users' : 'a user: only the computers given to them';
   if (confirm('Make ' + u.name + ' ' + what + '?')) {
-    try { await api('POST', '/api/users/' + id + '/role', { role }); toast('Saved'); } catch (e) { toast(e.message); }
+    try { await api('POST', '/api/users/' + id + '/role', { role }); toast('Saved'); } catch (e) { toast(e.message, 'error'); }
   }
   document.activeElement.blur(); refresh();
 }
@@ -594,16 +723,22 @@ async function saveAccess(e) {
     if (access.kind === 'user') await api('POST', '/api/users/' + access.id + '/machines', { machines: ids });
     else await api('POST', '/api/machines/' + access.id + '/users', { users: ids });
     $('accessDlg').close(); toast('Saved'); refresh();
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message, 'error'); }
 }
-async function revoke(t) { await api('DELETE', '/api/grants/' + t); toast('Access withdrawn'); refresh(); }
-async function endSession(id) { await api('POST', '/api/sessions/' + id + '/end'); refresh(); }
+async function revoke(t) {
+  try { await api('DELETE', '/api/grants/' + t); toast('Access withdrawn'); } catch (e) { toast(e.message, 'error'); }
+  refresh();
+}
+async function endSession(id) {
+  try { await api('POST', '/api/sessions/' + id + '/end'); toast('Connection ended'); } catch (e) { toast(e.message, 'error'); }
+  refresh();
+}
 async function rename(id) {
   closeMenu();
   const m = data.machines.find((x) => x.id === id);
   const n = prompt('New name for this computer', m.name);
   if (n && n.trim() && n.trim() !== m.name) {
-    try { await api('POST', '/api/machines/' + id + '/rename', { name: n.trim() }); toast('Renamed'); refresh(); } catch (e) { toast(e.message); }
+    try { await api('POST', '/api/machines/' + id + '/rename', { name: n.trim() }); toast('Renamed'); refresh(); } catch (e) { toast(e.message, 'error'); }
   }
 }
 let notesMachine = null;
@@ -619,12 +754,11 @@ async function saveNotes(e) {
   try {
     await api('POST', '/api/machines/' + notesMachine + '/notes', { notes: $('nText').value });
     $('notesDlg').close(); toast('Notes saved'); refresh();
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message, 'error'); }
 }
 // Tags (administrator only): `data.tags` sorted by name, `m.tags` = ids.
 function tagColor(t) { return TAG_COLORS[t.color] || TAG_COLORS.grey; }
 function tagsOf(m) { return (data.tags || []).filter((t) => (m.tags || []).includes(t.id)); }
-function toggleTagFilter(id, pick) { pickTag(tagFilter, id, pick); render(); }
 // The Tags dialog: for one computer (`tagsMachine`, ticks put tags on it) or
 // just to manage them; the form below makes a new tag or changes `tagEditing`.
 let tagsMachine = null, tagEditing = null, tagColorPick = 'blue', tagConfirm = null;
@@ -678,7 +812,7 @@ async function saveTag(e) {
     }
     tagEditing = null; $('tName').value = '';
     await refresh(); renderTags();
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message, 'error'); }
 }
 async function deleteTag(id) {
   if (tagConfirm !== id) { tagConfirm = id; renderTags(); return; }
@@ -687,7 +821,7 @@ async function deleteTag(id) {
     if (tagEditing === id) cancelTagEdit();
     tagConfirm = null; toast('Tag removed');
     await refresh(); renderTags();
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message, 'error'); }
 }
 async function toggleMachineTag(id, on) {
   const m = data.machines.find((x) => x.id === tagsMachine);
@@ -696,7 +830,7 @@ async function toggleMachineTag(id, on) {
   try {
     await api('POST', '/api/machines/' + m.id + '/tags', { tags });
     m.tags = tags; render(); renderTags();
-  } catch (err) { toast(err.message); refresh(); }
+  } catch (err) { toast(err.message, 'error'); refresh(); }
 }
 // "⋯" / right-click menu on a computer row (administrator only).
 // ---- Activity history (src/activity_history.rs): when a computer is used,
@@ -809,39 +943,74 @@ async function loadApps() {
 }
 $('appsDlg').addEventListener('close', () => { appsFor = null; });
 
-function closeMenu() { document.querySelectorAll('.ctxmenu').forEach((el) => el.remove()); }
+// "⋯" / right-click menu on a computer row (administrator only): grouped,
+// works with the keyboard (arrows, Home/End, Esc back to the ⋯ button).
+let menuFor = null; // the computer whose menu is open
+// The row's "⋯" button now: the row may have been redrawn since the menu opened.
+function moreButton(id) { const row = id && $('pc-' + id); return row && row.querySelector('button.more'); }
+function closeMenu(back) {
+  const had = document.querySelector('.ctxmenu');
+  document.querySelectorAll('.ctxmenu').forEach((el) => el.remove());
+  const btn = moreButton(menuFor);
+  if (btn) {
+    btn.setAttribute('aria-expanded', 'false');
+    if (back && had) btn.focus();
+  }
+  menuFor = null;
+}
 function rowMenu(ev, id) {
   ev.preventDefault();
   ev.stopPropagation();
   closeMenu();
+  const pc = data.machines.find((x) => x.id === id);
+  if (!pc) return;
   const menu = document.createElement('div');
   menu.className = 'ctxmenu';
-  const items = [
-    ['Temporary link…', () => openGrant(id)],
-    ['Rename…', () => rename(id)],
-    ['Notes…', () => openNotes(id)],
-    ['Tags…', () => openTags(id)],
-    ['When it is used…', () => openHistory(id)],
-    ['Programs used…', () => openApps(id)],
-    ['Audit log', () => { location.href = '/audit#machine=' + encodeURIComponent(id); }],
-    ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }],
-    ['Remove…', () => removeMachine(id), 'danger'],
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', pc.name);
+  const groups = [
+    [['Temporary link…', () => openGrant(id)], ['Who may use it…', () => openAccess('machine', id)]],
+    [['Rename…', () => rename(id)], ['Notes…', () => openNotes(id)], ['Tags…', () => openTags(id)]],
+    [['When it is used…', () => openHistory(id)], ['Programs used…', () => openApps(id)]],
+    [['Audit log', () => { location.href = '/audit#machine=' + encodeURIComponent(id); }],
+      ['Installation and update logs', () => { location.href = '/logs#machine=' + encodeURIComponent(id); }]],
   ];
+  if (pc.online) groups.push([['Restart…', () => openPower(id, 'restart')], ['Shut down…', () => openPower(id, 'shutdown')]]);
+  const danger = [['Remove from list…', () => removeMachine(id), 'danger']];
   // Removing the host itself: online Windows computers only for now.
-  const pc = data.machines.find((x) => x.id === id);
-  if (pc && pc.online && /windows/i.test(pc.os || '')) items.push(['Uninstall host…', () => openUninstall(id), 'danger']);
-  for (const [label, fn, cls] of items) {
-    const item = document.createElement('button');
-    item.textContent = label;
-    if (cls) item.className = cls;
-    item.onclick = () => { closeMenu(); fn(); };
-    menu.append(item);
-  }
+  if (pc.online && /windows/i.test(pc.os || '')) danger.push(['Uninstall host…', () => openUninstall(id), 'danger']);
+  groups.push(danger);
+  groups.forEach((items, g) => {
+    if (g) { const sep = document.createElement('div'); sep.className = 'sep'; sep.setAttribute('role', 'separator'); menu.append(sep); }
+    for (const [label, fn, cls] of items) {
+      const item = document.createElement('button');
+      item.textContent = label;
+      item.setAttribute('role', 'menuitem');
+      item.tabIndex = -1;
+      if (cls) item.className = cls;
+      item.onclick = () => { closeMenu(); fn(); };
+      menu.append(item);
+    }
+  });
+  menu.addEventListener('keydown', (e) => {
+    const items = [...menu.querySelectorAll('[role=menuitem]')];
+    const i = items.indexOf(document.activeElement);
+    const go = (n) => { e.preventDefault(); items[(n + items.length) % items.length].focus(); };
+    if (e.key === 'ArrowDown') go(i + 1);
+    else if (e.key === 'ArrowUp') go(i - 1);
+    else if (e.key === 'Home') go(0);
+    else if (e.key === 'End') go(items.length - 1);
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
+    else if (e.key === 'Tab') closeMenu(true);
+  });
   document.body.append(menu);
   // From the "⋯" button: below it, right edges aligned; from right-click: at the pointer.
   // Opens upwards when it doesn't fit below; scrolls when it fits neither way.
-  const btn = ev.currentTarget && ev.currentTarget.tagName === 'BUTTON' ? ev.currentTarget : null;
-  const r = btn ? btn.getBoundingClientRect() : null;
+  const fromButton = ev.currentTarget && ev.currentTarget.tagName === 'BUTTON';
+  const btn = fromButton ? ev.currentTarget : moreButton(id);
+  menuFor = id;
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+  const r = fromButton ? btn.getBoundingClientRect() : null;
   const below = r ? r.bottom + 4 : ev.clientY;
   const above = r ? r.top - 4 : ev.clientY;
   const roomBelow = innerHeight - below - 4, roomAbove = above - 4;
@@ -850,15 +1019,52 @@ function rowMenu(ev, id) {
   menu.style.top = (up ? Math.max(4, above - menu.offsetHeight) : below) + 'px';
   menu.style.left = (r ? Math.max(4, r.right - menu.offsetWidth)
     : Math.min(ev.clientX, innerWidth - menu.offsetWidth - 4)) + 'px';
+  menu.querySelector('[role=menuitem]').focus({ preventScroll: true });
 }
 document.addEventListener('click', (e) => { if (!e.target.closest('.ctxmenu')) closeMenu(); });
-window.addEventListener('scroll', closeMenu, true);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
+window.addEventListener('scroll', (e) => { if (!(e.target instanceof Element && e.target.closest('.ctxmenu'))) closeMenu(); }, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeMenu(true);
+  // "/" jumps to the search, as on many sites (not while typing or in a dialog).
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !document.querySelector('dialog[open]')
+    && !/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '') && !$('filter').classList.contains('hidden')
+    && !$('dash').classList.contains('hidden')) {
+    e.preventDefault(); $('filter').focus(); $('filter').select();
+  }
+});
+// Restart / shut down (`crate::power`), after asking: as in the app.
+let powerAsk = null;
+function openPower(id, action) {
+  const m = data.machines.find((x) => x.id === id);
+  powerAsk = { id, action, name: m.name };
+  const restart = action === 'restart';
+  $('pTitle').textContent = (restart ? 'Restart ' : 'Shut down ') + m.name + '?';
+  $('pText').textContent = restart ? 'It restarts at once and comes back online by itself in a few minutes.'
+    : 'It stays off until someone switches it on (or “Wake up” works for it).';
+  const user = m.stats && m.stats.user;
+  $('pUser').textContent = user ? 'Signed in there: ' + user : '';
+  $('pGo').textContent = restart ? 'Restart now' : 'Shut down now';
+  $('pGo').disabled = false;
+  $('powerDlg').showModal();
+}
+async function doPower(e) {
+  e.preventDefault();
+  const ask = powerAsk;
+  if (!ask) return;
+  $('pGo').disabled = true;
+  try {
+    await api('POST', '/api/machines/' + ask.id + '/' + ask.action);
+    $('powerDlg').close();
+    toast(ask.action === 'restart' ? ask.name + ' is restarting' : ask.name + ' is shutting down');
+  } catch (err) { toast(err.message, 'error'); $('pGo').disabled = false; }
+  refresh();
+}
 async function removeMachine(id) {
   const m = data.machines.find((x) => x.id === id);
-  if (confirm('Remove ' + m.name + '? Its links stop working. The computer must be installed again to come back.')) {
-    await api('DELETE', '/api/machines/' + id); refresh();
-  }
+  if (!confirm('Remove ' + m.name + ' from the list? Its temporary links stop working, and it must be installed again to come back.'
+    + '\n\nIts Farlink host stays on that computer. To take Farlink off the computer itself, use “Uninstall host…” instead.')) return;
+  try { await api('DELETE', '/api/machines/' + id); toast(m.name + ' removed from the list'); } catch (e) { toast(e.message, 'error'); }
+  refresh();
 }
 // Uninstall the Farlink host (`crate::uninstall`): the computer's name must
 // be typed (same rule as `uninstall::confirmed`; the relay checks it again).
@@ -886,12 +1092,13 @@ async function uninstallHost(e) {
     toast('The Farlink host is being removed from ' + m.name);
     refresh();
   } catch (err) {
-    toast(err.message); $('xGo').textContent = 'Uninstall'; uninstallTyped();
+    toast(err.message, 'error'); $('xGo').textContent = 'Uninstall'; uninstallTyped();
   }
 }
 async function rotate() {
   if (confirm('Create a new general install link? The old one will stop working (installed computers are not affected).')) {
-    await api('POST', '/api/enroll/rotate'); refresh();
+    try { await api('POST', '/api/enroll/rotate'); toast('New install link made: the old one no longer works'); } catch (e) { toast(e.message, 'error'); }
+    refresh();
   }
 }
 
@@ -927,6 +1134,12 @@ function openAnnounce(change) {
   $('annX').value = m ? m.text : '';
   $('annS').value = m ? m.read_secs : 5;
   $('annAgain').classList.toggle('hidden', !m);
+  const win = data.machines.filter((pc) => /windows/i.test(pc.os || ''));
+  const people = new Set(win.filter((pc) => pc.online && pc.stats && pc.stats.user).map((pc) => pc.stats.user.trim().toLowerCase())).size;
+  $('annGo').textContent = win.length ? `Show on ${win.length} Windows computer${win.length === 1 ? '' : 's'}` : 'Show on every Windows computer';
+  $('annReach').textContent = win.length
+    ? `${people ? people + (people === 1 ? ' person is' : ' people are') + ' signed in at them now' : 'Nobody is signed in at them now'}; others see it when they sign in. Computers with other systems don't show it.`
+    : 'There are no Windows computers yet: nobody will see it until one is added.';
   annDlg.showModal();
 }
 async function sendAnnounce(e) {
@@ -936,7 +1149,7 @@ async function sendAnnounce(e) {
     annDlg.close();
     toast('The message is on every computer');
     refresh();
-  } catch (err) { toast(String(err.message || err)); }
+  } catch (err) { toast(String(err.message || err), 'error'); }
 }
 async function stopAnnounce() {
   if (!confirm('Take the message away from every computer?')) return;
@@ -944,5 +1157,5 @@ async function stopAnnounce() {
     await api('DELETE', '/api/announcement');
     toast('The message is gone from every computer');
     refresh();
-  } catch (err) { toast(String(err.message || err)); }
+  } catch (err) { toast(String(err.message || err), 'error'); }
 }

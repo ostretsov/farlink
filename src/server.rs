@@ -33,6 +33,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 const ADMIN_HTML: &str = include_str!("web/admin.html");
 const VIEWER_HTML: &str = include_str!("web/viewer.html");
 const INSTALL_HTML: &str = include_str!("web/install.html");
+const INSTALL_PERSON_HTML: &str = include_str!("web/install-person.html");
+const INSTALL_JS: &str = include_str!("web/install.js");
 const LOGS_HTML: &str = include_str!("web/logs.html");
 const LOGS_JS: &str = include_str!("web/logs.js");
 const AUDIT_HTML: &str = include_str!("web/audit.html");
@@ -1264,6 +1266,15 @@ pub fn router(relay: Shared) -> Router {
             }),
         )
         .route(
+            "/assets/install.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    INSTALL_JS,
+                )
+            }),
+        )
+        .route(
             "/assets/viewer.js",
             get(|| async {
                 (
@@ -1756,22 +1767,45 @@ fn valid_enroll(r: &Relay, token: &str) -> bool {
     r.read_store(|s| s.enroll_owner(token).is_some())
 }
 
+/// The install page: a person's own link gets a page written for them (who
+/// it is for, what it means for them); the general link the technical one.
 async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Response {
-    if !valid_enroll(&r, &token) {
-        return message_page(
-            "Install link not valid",
-            "Ask the administrator for a fresh install link.",
+    let person = r.read_store(|s| match s.enroll_owner(&token) {
+        None => None,
+        Some(owner) => Some(
+            owner
+                .and_then(|id| s.users.get(&id))
+                .filter(|u| u.role == Role::User)
+                .map(|u| u.name.clone()),
+        ),
+    });
+    let Some(person) = person else {
+        return (
+            StatusCode::NOT_FOUND,
+            message_page(
+                "Install link not valid",
+                "It may have been replaced by a newer one. Ask your administrator for a fresh install link.",
+            ),
         )
-        .into_response();
-    }
+            .into_response();
+    };
     let base = r.cfg.public_url.trim_end_matches('/').to_string();
-    let page = INSTALL_HTML
-        .replace("{{SERVER}}", &html_escape(&base))
-        .replace("{{TOKEN}}", &html_escape(&token))
-        .replace(
-            "{{VERSION}}",
-            &html_escape(&r.release_version().unwrap_or_else(|| crate::VERSION.into())),
-        );
+    let page = if person.is_some() {
+        INSTALL_PERSON_HTML
+    } else {
+        INSTALL_HTML
+    }
+    .replace("{{SERVER}}", &html_escape(&base))
+    .replace("{{TOKEN}}", &html_escape(&token))
+    .replace(
+        "{{VERSION}}",
+        &html_escape(&r.release_version().unwrap_or_else(|| crate::VERSION.into())),
+    );
+    // Last, so a name can't bring in the other placeholders.
+    let page = match person {
+        Some(name) => page.replace("{{NAME}}", &html_escape(&name)),
+        None => page,
+    };
     Html(page).into_response()
 }
 
@@ -5119,11 +5153,37 @@ console.log('ok');
                 String::from_utf8_lossy(&out.stderr)
             ),
         }
-        // The chips call them: click = with, right-click = without.
-        assert!(js.contains("onclick=\"toggleTagFilter('${t.id}', 'with')\""));
+        // The chips: a click cycles with → without → off (`nextPick`), a
+        // right-click picks without (or takes it off again, `pickTag`).
+        assert!(js.contains("onclick=\"clickChip(${fname}, '${id}')\""));
+        assert!(js.contains("oncontextmenu=\"return rightClickChip(${fname}, '${id}')\""));
         assert!(
-            js.contains("oncontextmenu=\"toggleTagFilter('${t.id}', 'without'); return false\"")
+            js.contains("function rightClickChip(filter, id) { pickTag(filter, id, 'without');")
         );
+        let js = js.replace("\r\n", "\n");
+        let start = js.find("function nextPick").expect("nextPick in admin.js");
+        let next_pick = &js[start..start + js[start..].find('\n').unwrap()];
+        let script = format!(
+            r#"{next_pick}
+const assert = require('assert');
+assert.strictEqual(nextPick(undefined), 'with');
+assert.strictEqual(nextPick('with'), 'without');
+assert.strictEqual(nextPick('without'), null);
+console.log('ok');
+"#
+        );
+        let file = std::env::temp_dir().join(format!("farlink-nextpick-{}.js", std::process::id()));
+        std::fs::write(&file, script).unwrap();
+        let out = std::process::Command::new("node").arg(&file).output();
+        let _ = std::fs::remove_file(&file);
+        if let Ok(out) = out {
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

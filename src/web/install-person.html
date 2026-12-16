@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up Farlink on your computer</title>
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="top"><div class="logo"><i aria-hidden="true"></i>Farlink</div></header>
+<main class="install">
+  <div class="card intro">
+    <h1>Set up Farlink on your computer</h1>
+    <p>Your IT administrator uses Farlink to help you on your computer without coming over. This link was made for
+      <b>{{NAME}}</b>: the computer you install it on becomes yours in Farlink.</p>
+    <p class="muted">Not {{NAME}}? Don't use it; ask your administrator for your own link.</p>
+  </div>
+  <div class="card notice" id="phoneNote" hidden>
+    <b>Open this link on the computer you want to set up.</b> Nothing can be installed from a phone: send the link to
+    yourself by email, for example, and open it there.
+  </div>
+  <div class="grid2 oses">
+    <div class="card" data-os="windows">
+      <h2>Windows</h2>
+      <ol class="steps">
+        <li><a class="btn primary" href="/install/{{TOKEN}}/install-windows.cmd">Download the installer</a></li>
+        <li>Open the downloaded file. Windows may ask once or twice before it starts:
+          <ul>
+            <li>“Do you want to run this file?”: click <b>Run</b> (or <b>More info</b>, then <b>Run anyway</b>).</li>
+            <li>A permission window naming “Windows Command Processor”: click <b>Yes</b>.</li>
+          </ul></li>
+        <li>A window shows the install and closes by itself. When it is gone, you're done and can close this page.</li>
+      </ol>
+      <p class="muted">Windows 10 or 11 (or Windows Server 2016 and newer). You need to be allowed to install programs on
+        this computer; if Windows asks for an administrator's password, ask your administrator.</p>
+      <details>
+        <summary>Install with a command instead</summary>
+        <p class="muted">Paste this into PowerShell opened as administrator:</p>
+        <div class="copybox wrap"><code class="mono" id="win">iex (irm '{{SERVER}}/install/{{TOKEN}}/windows.ps1')</code><button type="button" class="small" data-copy="win">Copy</button></div>
+      </details>
+    </div>
+    <div class="card" data-os="linux">
+      <h2>Ubuntu</h2>
+      <ol class="steps">
+        <li>Open a Terminal on the computer.</li>
+        <li>Paste the line below and press Enter. Type your password when it asks (you need administrator rights on
+          this computer).</li>
+        <li>When it prints “Done.”, you're done and can close this page.</li>
+      </ol>
+      <div class="copybox wrap"><code class="mono" id="lin">curl -fsSL {{SERVER}}/install/{{TOKEN}}/linux.sh | sh</code><button type="button" class="small" data-copy="lin">Copy</button></div>
+      <p class="muted">Ubuntu with the standard (X11) desktop.</p>
+    </div>
+  </div>
+  <div class="card">
+    <h2>What this means for you</h2>
+    <ul class="facts">
+      <li>Your administrator can see this computer's screen and use it to help you, and look after it: updates,
+        disk and battery health.</li>
+      <li>On Windows, a notice in the corner of your screen tells you when someone connects to it.</li>
+      <li>Farlink keeps a record of who connected and when. What you type and what is on your screen are never
+        recorded.</li>
+      <li>It runs on your company's own Farlink server, {{SERVER}}, not on someone else's service.</li>
+    </ul>
+    <p class="muted">Questions? Ask your IT administrator.</p>
+  </div>
+</main>
+<script src="/assets/install.js"></script>
+</body>
+</html>

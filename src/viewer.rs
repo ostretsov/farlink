@@ -46,8 +46,8 @@ Works when Wake-on-LAN is switched on in the BIOS and the network card settings,
 /// Computers added in the last day ([`crate::server::NEW_COMPUTER_SECS`]).
 const NEW_PC: Color32 = Color32::from_rgb(92, 168, 255);
 const LOCATE: Color32 = Color32::from_rgb(160, 104, 255);
-/// "Sort by activity" while on (the red end of `activity::activity_rgb`).
-const ACTIVITY: Color32 = Color32::from_rgb(240, 80, 64);
+/// "Sort by activity" while on (the bright end of `activity::activity_rgb`).
+const ACTIVITY: Color32 = Color32::from_rgb(56, 189, 248);
 
 // ------------------------------------------------------------------ options
 
@@ -4051,7 +4051,7 @@ impl ViewerApp {
                             ui.checkbox(&mut sort_activity, text).on_hover_text(
                                 "Busiest computers first: how far the mouse moved and how many keys were pressed \
                                  in the last 5 minutes by the person at the computer (not through Farlink). \
-                                 The square behind each system icon shows it too: black = nobody, red = very busy.",
+                                 The square behind each system icon shows it too: dark = nobody, bright blue = very busy.",
                             );
                         });
                     }
@@ -7631,8 +7631,8 @@ fn use_text(score: f32) -> String {
     }
 }
 
-/// One day as a bar: a slot per [`crate::activity::SLOT_SECS`], black (no
-/// use) to red (the busiest, `max`), like the OS icon tile. Hover names the slot.
+/// One day as a bar: a slot per [`crate::activity::SLOT_SECS`], dark (no
+/// use) to bright blue (the busiest, `max`), like the OS icon tile. Hover names the slot.
 fn activity_strip(
     ui: &mut egui::Ui,
     height: f32,
@@ -7897,7 +7897,7 @@ fn sort_machines(listed: &mut [&MachineView], by_activity: bool) {
 }
 
 /// The colour behind a computer's system icon: its activity while online
-/// (black = nobody at it, red = very busy), else none.
+/// (dark = nobody at it, bright blue = very busy), else none.
 fn activity_fill(m: &MachineView) -> Option<Color32> {
     let [r, g, b] = m.activity.filter(|_| m.online)?.rgb();
     Some(Color32::from_rgb(r, g, b))
@@ -10837,7 +10837,10 @@ mod tests {
             .find(|m| m.machine.id == "demo-ubuntu")
             .unwrap();
         let fill = activity_fill(anna).unwrap();
-        assert!(fill.r() > 200 && fill.g() < 60, "busy = red: {fill:?}");
+        assert!(
+            fill.b() > 200 && fill.r() < 100,
+            "busy = bright blue: {fill:?}"
+        );
         assert_eq!(
             activity_fill(ubuntu),
             Some(Color32::from_rgb(14, 14, 16)),

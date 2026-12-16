@@ -1,5 +1,5 @@
 // Live numbers in the top bar of every admin page: how many sessions are open
-// right now, beside "Users" (Server-Sent Events from /api/events). Runs while
+// right now ("2 connected"), beside "Users" (Server-Sent Events from /api/events). Runs while
 // the menu is shown, i.e. an administrator is signed in; the page's own script
 // shows or hides the menu as people sign in and out.
 (() => {
@@ -18,9 +18,9 @@
     source = new EventSource('/api/events?token=' + encodeURIComponent(token));
     source.addEventListener('connected', (e) => {
       const n = parseInt(e.data, 10) || 0;
-      badge.textContent = n;
+      badge.textContent = n + ' connected';
       badge.classList.toggle('on', n > 0);
-      badge.title = n === 1 ? '1 connected now' : n + ' connected now';
+      badge.title = n === 1 ? '1 connection open now (see Connected now)' : n + ' connections open now (see Connected now)';
       badge.classList.remove('hidden');
     });
     // A refused stream (signed out, no longer an administrator) is closed for
