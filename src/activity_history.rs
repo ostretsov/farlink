@@ -1043,11 +1043,25 @@ mod tests {
     /// disks (and Windows, where a removed file may linger a moment): a
     /// failed open keeps the database off for its retry time, so tries
     /// right after each other would all land inside it.
+    /// Waits until the database thread has done everything queued so far and
+    /// works. A slow disk only makes it wait longer: what's tested is the
+    /// outcome, not the disk's speed.
+    ///
+    /// CI (Windows, v0.1.88): `old_slots_are_deleted_and_the_file_shrinks`,
+    /// `a_database_that_fails_while_running_starts_again` and
+    /// `a_database_that_cannot_be_made_never_holds_the_relay_up` failed together:
+    /// with three of these tests writing at once, GitHub's Windows disk took
+    /// longer than the 15 s this used to allow (3 s per look), and a working
+    /// database looked broken.
     async fn settled(h: &History) -> bool {
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + Duration::from_secs(180);
         loop {
-            if h.sync().await {
-                return true;
+            let (tx, rx) = oneshot::channel();
+            if h.send(Cmd::Sync(tx)) {
+                let left = until.saturating_duration_since(Instant::now());
+                if matches!(tokio::time::timeout(left, rx).await, Ok(Ok(true))) {
+                    return true;
+                }
             }
             if Instant::now() >= until {
                 return false;
@@ -1275,7 +1289,7 @@ mod tests {
             t.elapsed()
         );
         h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
-        assert!(h.sync().await);
+        assert!(settled(&h).await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1295,7 +1309,7 @@ mod tests {
         );
         assert_eq!(h.read("pc1", t0 + 600).await, Some(vec![]));
         assert_eq!(h.read_apps("pc1", t0 + 600).await, Some(vec![]));
-        assert!(h.sync().await);
+        assert!(settled(&h).await);
     }
 
     #[tokio::test]
@@ -1318,7 +1332,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(settled(&h).await);
         h.record("pc1", vec![slot(t0, 0, 4)], t0 + 600);
-        assert!(h.sync().await);
+        assert!(settled(&h).await);
         assert_eq!(h.read("pc1", t0 + 600).await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
