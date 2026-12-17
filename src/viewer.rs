@@ -7738,156 +7738,224 @@ fn paint_arc(p: &egui::Painter, c: Pos2, radius: f32, a0: f32, a1: f32, stroke: 
     p.add(egui::Shape::line(points, stroke));
 }
 
+/// Points around a rounded rectangle (clockwise from the top-left corner).
+fn rounded_rect_points(r: Rect, radius: f32) -> Vec<Pos2> {
+    let rad = radius.min(r.width() / 2.0).min(r.height() / 2.0);
+    let corners = [
+        (
+            Pos2::new(r.left() + rad, r.top() + rad),
+            std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(r.right() - rad, r.top() + rad),
+            -std::f32::consts::FRAC_PI_2,
+        ),
+        (Pos2::new(r.right() - rad, r.bottom() - rad), 0.0),
+        (
+            Pos2::new(r.left() + rad, r.bottom() - rad),
+            std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    let steps = 8;
+    let mut points = Vec::with_capacity(4 * (steps + 1));
+    for (c, a0) in corners {
+        for i in 0..=steps {
+            let a = a0 + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+            points.push(c + Vec2::angled(a) * rad);
+        }
+    }
+    points
+}
+
+/// A rounded rectangle filled top to bottom from `top` to `bottom`.
+fn paint_gradient_rect(p: &egui::Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let at = |y: f32| top.lerp_to_gamma(bottom, ((y - r.top()) / r.height()).clamp(0.0, 1.0));
+    mesh.colored_vertex(r.center(), at(r.center().y));
+    let points = rounded_rect_points(r, radius);
+    for q in &points {
+        mesh.colored_vertex(*q, at(q.y));
+    }
+    let n = points.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// The system icon: a glossy tile in the computer's activity colour (black =
+/// nobody at it, red = busy; neutral when offline) that glows red as it gets
+/// busier, with a white mark for the system on it. Marks are one colour on
+/// purpose: brand colours (blue panes, an orange disc) fought the black → red
+/// tiles.
 fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str, fill: Option<Color32>) {
     let size = r.width();
     let o = os.to_lowercase();
-    let round = CornerRadius::same((size / 4.0) as u8);
-    p.rect_filled(r, round, fill.unwrap_or(PANEL2));
-    // A faint light top edge and border, so even a black tile stands out.
+    let radius = size * 0.26;
+    let round = CornerRadius::same(radius as u8);
+    let base = fill.unwrap_or(PANEL2);
+    // 0 = black (idle) … 1 = red (busy), from the activity colour's red.
+    let heat = fill.map_or(0.0, |c| ((c.r() as f32 - 14.0) / 226.0).clamp(0.0, 1.0));
+
+    // A soft red halo around busy computers.
+    if heat > 0.05 {
+        for k in 1..=4 {
+            let spread = k as f32 * size * 0.035;
+            p.rect_filled(
+                r.expand(spread),
+                CornerRadius::same((radius + spread) as u8),
+                Color32::from_rgba_unmultiplied(255, 40, 30, (heat * 34.0 / k as f32) as u8),
+            );
+        }
+    }
+    // Lighter at the top, darker at the bottom: a glossy tile.
+    p.rect_filled(r, round, base);
+    paint_gradient_rect(
+        p,
+        r.shrink(0.5),
+        radius,
+        base.lerp_to_gamma(Color32::WHITE, 0.16 + 0.06 * heat),
+        base.lerp_to_gamma(Color32::BLACK, 0.35),
+    );
+    // A shine across the upper half.
+    let shine = Rect::from_min_max(
+        r.min + Vec2::splat(size * 0.06),
+        Pos2::new(r.right() - size * 0.06, r.center().y),
+    );
+    paint_gradient_rect(
+        p,
+        shine,
+        radius * 0.8,
+        Color32::from_white_alpha(if fill.is_some() { 22 } else { 10 }),
+        Color32::TRANSPARENT,
+    );
+    // Hairline border, brighter along the top edge.
     p.rect_stroke(
         r,
         round,
         Stroke::new(
             1.0,
-            Color32::from_white_alpha(if fill.is_some() { 30 } else { 14 }),
+            if heat > 0.05 {
+                Color32::from_rgba_unmultiplied(255, 140, 120, (40.0 + 60.0 * heat) as u8)
+            } else {
+                Color32::from_white_alpha(if fill.is_some() { 34 } else { 16 })
+            },
         ),
         StrokeKind::Inside,
     );
-    let inner = r.shrink(size * 0.22);
-    let c = inner.center();
-    let w = inner.width();
-    if o.contains("windows") {
-        // Four panes, the top ones lighter (light from above).
-        let (top, bottom) = if o.contains("server") {
-            (
-                Color32::from_rgb(160, 190, 240),
-                Color32::from_rgb(120, 155, 215),
-            )
-        } else {
-            (
-                Color32::from_rgb(80, 175, 255),
-                Color32::from_rgb(30, 130, 230),
-            )
-        };
-        let gap = (size * 0.05).max(1.5);
-        let h = (w - gap) / 2.0;
-        for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let min = inner.min + Vec2::new(dx * (h + gap), dy * (h + gap));
-            let pane = Rect::from_min_size(min, Vec2::splat(h));
-            p.rect_filled(
-                pane.translate(Vec2::new(0.0, 1.0)),
-                CornerRadius::same(1),
-                Color32::from_black_alpha(70),
-            );
-            p.rect_filled(
-                pane,
-                CornerRadius::same(1),
-                if dy == 0.0 { top } else { bottom },
-            );
-            // A light outline: the panes stay recognisable on any activity
-            // colour behind them (blue on red was hard to make out).
-            p.rect_stroke(
-                pane,
-                CornerRadius::same(1),
-                Stroke::new((size * 0.03).max(1.0), Color32::from_white_alpha(215)),
-                StrokeKind::Outside,
-            );
-        }
-    } else if o.contains("ubuntu") {
-        // Orange disc, white ring in three parts with a "friend" at each gap.
-        let orange = Color32::from_rgb(233, 84, 32);
-        p.circle_filled(
-            c + Vec2::new(0.0, 1.0),
-            w * 0.52,
-            Color32::from_black_alpha(70),
-        );
-        p.circle_filled(c, w * 0.52, orange);
-        let ring = w * 0.27;
-        let stroke = Stroke::new(size * 0.065, Color32::WHITE);
-        for k in 0..3 {
-            let a = k as f32 * std::f32::consts::TAU / 3.0 - std::f32::consts::FRAC_PI_2 + 0.35;
-            paint_arc(
-                p,
-                c,
-                ring,
-                a + 0.55,
-                a + std::f32::consts::TAU / 3.0 - 0.55,
-                stroke,
-            );
-            p.circle_filled(
-                c + Vec2::angled(a) * (ring + size * 0.075),
-                size * 0.07,
-                Color32::WHITE,
-            );
-        }
-    } else if o.contains("linux")
-        || o.contains("debian")
-        || o.contains("fedora")
-        || o.contains("mint")
-    {
-        // A little penguin: dark body with a light rim, white belly, yellow beak and feet.
-        let yellow = Color32::from_rgb(250, 190, 40);
-        let body = Rect::from_center_size(c, Vec2::new(w * 0.72, w * 0.98));
-        p.rect_filled(
-            body.expand(1.0),
-            CornerRadius::same((w * 0.36) as u8),
-            Color32::from_gray(200),
-        );
-        p.rect_filled(
-            body,
-            CornerRadius::same((w * 0.36) as u8),
-            Color32::from_gray(22),
-        );
-        let belly =
-            Rect::from_center_size(c + Vec2::new(0.0, w * 0.16), Vec2::new(w * 0.46, w * 0.56));
-        p.rect_filled(
-            belly,
-            CornerRadius::same((w * 0.23) as u8),
-            Color32::from_gray(235),
-        );
-        for dx in [-0.11, 0.11] {
-            p.circle_filled(c + Vec2::new(w * dx, -w * 0.26), w * 0.06, Color32::WHITE);
-        }
-        let beak = c + Vec2::new(0.0, -w * 0.14);
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                beak + Vec2::new(-w * 0.09, -w * 0.03),
-                beak + Vec2::new(w * 0.09, -w * 0.03),
-                beak + Vec2::new(0.0, w * 0.07),
-            ],
-            yellow,
-            Stroke::NONE,
-        ));
-        for dx in [-0.18, 0.18] {
-            p.circle_filled(c + Vec2::new(w * dx, w * 0.47), w * 0.1, yellow);
-        }
+
+    let ink = if fill.is_some() {
+        Color32::from_gray(248)
     } else {
-        // Any other system: a small monitor on its stand.
-        let screen = Rect::from_min_max(
-            inner.min + Vec2::new(0.0, w * 0.06),
-            inner.max - Vec2::new(0.0, w * 0.3),
-        );
-        p.rect_stroke(
-            screen,
-            CornerRadius::same(2),
-            Stroke::new(size * 0.06, Color32::from_gray(200)),
-            StrokeKind::Inside,
-        );
-        p.line_segment(
-            [
-                Pos2::new(c.x, screen.bottom()),
-                Pos2::new(c.x, inner.bottom() - w * 0.08),
-            ],
-            Stroke::new(size * 0.06, Color32::from_gray(200)),
-        );
-        p.line_segment(
-            [
-                Pos2::new(c.x - w * 0.22, inner.bottom() - w * 0.06),
-                Pos2::new(c.x + w * 0.22, inner.bottom() - w * 0.06),
-            ],
-            Stroke::new(size * 0.06, Color32::from_gray(200)),
-        );
-    }
+        Color32::from_gray(150)
+    };
+    let shadow = Color32::from_black_alpha(if fill.is_some() { 110 } else { 60 });
+    let drop = Vec2::new(0.0, (size * 0.03).max(1.0));
+    let inner = r.shrink(size * 0.24);
+    let w = inner.width();
+    let c = inner.center();
+    // Draws the mark once as its shadow, then in white.
+    let mark = |off: Vec2, color: Color32, cut: Color32| {
+        let c = c + off;
+        if o.contains("windows") {
+            // Four panes in perspective-free flat style; Server = outlined panes.
+            let server = o.contains("server");
+            let gap = (size * 0.06).max(1.5);
+            let h = (w - gap) / 2.0;
+            for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let min = inner.min + off + Vec2::new(dx * (h + gap), dy * (h + gap));
+                let pane = Rect::from_min_size(min, Vec2::splat(h));
+                let pr = CornerRadius::same((size * 0.04) as u8);
+                if server {
+                    p.rect_stroke(
+                        pane,
+                        pr,
+                        Stroke::new((size * 0.04).max(1.0), color),
+                        StrokeKind::Inside,
+                    );
+                } else {
+                    p.rect_filled(pane, pr, color);
+                }
+            }
+        } else if o.contains("ubuntu") {
+            // Circle of friends: a ring in three parts, a head at each gap.
+            let ring = w * 0.36;
+            let stroke = Stroke::new(size * 0.055, color);
+            for k in 0..3 {
+                let a = k as f32 * std::f32::consts::TAU / 3.0 - std::f32::consts::FRAC_PI_2 + 0.35;
+                paint_arc(
+                    p,
+                    c,
+                    ring,
+                    a + 0.55,
+                    a + std::f32::consts::TAU / 3.0 - 0.55,
+                    stroke,
+                );
+                p.circle_filled(
+                    c + Vec2::angled(a) * (ring + size * 0.06),
+                    size * 0.065,
+                    color,
+                );
+            }
+        } else if o.contains("linux")
+            || o.contains("debian")
+            || o.contains("fedora")
+            || o.contains("mint")
+        {
+            // A penguin: white body, the tile showing through as belly and eyes.
+            let body = Rect::from_center_size(c, Vec2::new(w * 0.74, w * 1.0));
+            p.rect_filled(body, CornerRadius::same((w * 0.37) as u8), color);
+            for dx in [-0.2, 0.2] {
+                p.circle_filled(c + Vec2::new(w * dx, w * 0.46), w * 0.1, color);
+            }
+            if cut != Color32::TRANSPARENT {
+                let belly = Rect::from_center_size(
+                    c + Vec2::new(0.0, w * 0.17),
+                    Vec2::new(w * 0.44, w * 0.54),
+                );
+                p.rect_filled(belly, CornerRadius::same((w * 0.22) as u8), cut);
+                for dx in [-0.11, 0.11] {
+                    p.circle_filled(c + Vec2::new(w * dx, -w * 0.25), w * 0.055, cut);
+                }
+                let beak = c + Vec2::new(0.0, -w * 0.13);
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        beak + Vec2::new(-w * 0.08, -w * 0.03),
+                        beak + Vec2::new(w * 0.08, -w * 0.03),
+                        beak + Vec2::new(0.0, w * 0.06),
+                    ],
+                    cut,
+                    Stroke::NONE,
+                ));
+            }
+        } else {
+            // Any other system: a small monitor on its stand.
+            let inner = inner.translate(off);
+            let s = Stroke::new(size * 0.065, color);
+            let screen = Rect::from_min_max(
+                inner.min + Vec2::new(0.0, w * 0.06),
+                inner.max - Vec2::new(0.0, w * 0.3),
+            );
+            p.rect_stroke(screen, CornerRadius::same(2), s, StrokeKind::Inside);
+            p.line_segment(
+                [
+                    Pos2::new(c.x, screen.bottom()),
+                    Pos2::new(c.x, inner.bottom() - w * 0.08),
+                ],
+                s,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x - w * 0.22, inner.bottom() - w * 0.06),
+                    Pos2::new(c.x + w * 0.22, inner.bottom() - w * 0.06),
+                ],
+                s,
+            );
+        }
+    };
+    mark(drop, shadow, Color32::TRANSPARENT);
+    // Cut-outs take the tile's own colour at the middle of the gradient.
+    mark(Vec2::ZERO, ink, base.lerp_to_gamma(Color32::BLACK, 0.12));
 }
 
 /// The computer list's order: by name, or (`by_activity`) the busiest
