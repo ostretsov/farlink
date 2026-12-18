@@ -2,56 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Install Farlink</title>
+<title>{{TITLE}}</title>
 <link rel="stylesheet" href="/assets/app.css">
 <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="top"><div class="logo"><i aria-hidden="true"></i>Farlink</div></header>
-<main class="install">
-  <div class="card intro">
-    <h1>Install the Farlink host</h1>
-    <p>This is the general install link. A computer installed with it appears in the administrators' list on
-      <b>{{SERVER}}</b>; people see it only once you give it to them. For a person's own computer, send them their
-      personal link from the Users page instead.</p>
-  </div>
-  <div class="card notice" id="phoneNote" hidden>
-    <b>Open this page on the computer you want to add.</b> Nothing can be installed from a phone.
-  </div>
-  <div class="grid2 oses">
-    <div class="card" data-os="windows">
-      <h2>Windows 10 / 11 / Server 2016+</h2>
-      <ol class="steps">
-        <li><a class="btn primary" href="/install/{{TOKEN}}/install-windows.cmd">Download installer</a></li>
-        <li>Open the downloaded file. Windows may first ask whether to run it: click <b>Run</b> (or <b>More info</b>, then
-          <b>Run anyway</b>). Then it asks for permission, naming “Windows Command Processor”: click <b>Yes</b>.</li>
-        <li>The window closes by itself when the install is done. The computer then shows up in your list.</li>
-      </ol>
-      <details>
-        <summary>Install with a command instead</summary>
-        <p class="muted">Paste this into PowerShell opened as administrator:</p>
-        <div class="copybox wrap"><code class="mono" id="win">iex (irm '{{SERVER}}/install/{{TOKEN}}/windows.ps1')</code><button type="button" class="small" data-copy="win">Copy</button></div>
-      </details>
+<main class="{{MAIN_CLASS}}">
+  <header class="hero">
+    <img src="/assets/icon.svg" alt="" width="64" height="64">
+    <div>
+      <h1>Farlink <span class="ver">v{{VERSION}}</span></h1>
+      <p class="muted">Remote access through {{SERVER}}</p>
     </div>
-    <div class="card" data-os="linux">
-      <h2>Ubuntu (X11 desktop)</h2>
-      <ol class="steps">
-        <li>Open a Terminal on the computer.</li>
-        <li>Paste the line below and press Enter. Type the password of an account with administrator rights when it
-          asks (the Farlink host is installed as a system service).</li>
-        <li>When it prints “Done.”, the computer shows up in your list.</li>
-      </ol>
-      <div class="copybox wrap"><code class="mono" id="lin">curl -fsSL {{SERVER}}/install/{{TOKEN}}/linux.sh | sh</code><button type="button" class="small" data-copy="lin">Copy</button></div>
-    </div>
-  </div>
-  <div class="card">
-    <h2>Farlink app <small>to view and control computers · version {{VERSION}}</small></h2>
-    <div class="row">
-      <a class="btn" href="/download/x86_64-pc-windows-gnu/farlink.exe">Farlink for Windows</a>
-      <a class="btn" href="/download/x86_64-unknown-linux-gnu/farlink.deb">Farlink for Ubuntu (.deb)</a>
-      <span class="muted">Or use the web version: <a href="/">{{SERVER}}</a></span>
-    </div>
-  </div>
+  </header>
+{{BODY}}
 </main>
 <script src="/assets/install.js"></script>
 </body>

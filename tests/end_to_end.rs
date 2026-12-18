@@ -994,10 +994,107 @@ async fn install_link_serves_ready_made_scripts() {
     assert!(js.contains("new WebSocket"));
     assert!(css.contains("--accent"));
     assert!(expired.contains("expired or the access was withdrawn"));
-    assert!(page.contains("Windows 10 / 11 / Server 2016+"));
+    assert!(page.contains("10 / 11 / Server 2016+"));
     assert!(sh.contains(&format!("SERVER='{}'", s.url)));
     assert!(ps.contains("farlink-host.exe"));
     assert!(bad, "wrong install token gives an error");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_pages_have_host_and_client_sections_and_pages_of_their_own() {
+    let s = start_server().await;
+    let token = s.relay.enroll_token();
+    // A person's own link, for the pages below.
+    let (_, created) = post_json(
+        &s,
+        "/api/users",
+        &s.admin,
+        serde_json::json!({"name": "Bea", "login": "bea", "password": "bea-pass-1"}),
+    )
+    .await;
+    let bea_token = created["install_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let base = s.url.clone();
+    let pages = blocking(move || {
+        let get = |p: String| match ureq::get(&format!("{base}{p}")).call() {
+            Ok(mut r) => (200, r.body_mut().read_to_string().unwrap()),
+            Err(ureq::Error::StatusCode(code)) => (code, String::new()),
+            Err(e) => panic!("{p}: {e}"),
+        };
+        [
+            format!("/install/{token}"),
+            format!("/install/{token}/host"),
+            format!("/install/{token}/host/windows"),
+            format!("/install/{token}/host/linux"),
+            "/app".to_string(),
+            "/app/windows".to_string(),
+            "/app/linux".to_string(),
+            format!("/install/{token}/host/macos"),
+            "/app/macos".to_string(),
+            "/install/not-the-token/host".to_string(),
+            "/install/not-the-token/host/windows".to_string(),
+            format!("/install/{bea_token}/host/linux"),
+        ]
+        .map(get)
+    })
+    .await;
+    let [
+        all,
+        host,
+        host_win,
+        host_lin,
+        app,
+        app_win,
+        app_lin,
+        mac,
+        app_mac,
+        bad,
+        bad_os,
+        bea,
+    ] = pages;
+    let version = s
+        .relay
+        .release_version()
+        .unwrap_or_else(|| farlink::VERSION.into());
+    for (code, page) in [&all, &host, &host_win, &host_lin, &app, &app_win, &app_lin] {
+        assert_eq!(*code, 200);
+        assert!(page.contains(&format!("v{version}")), "version in the hero");
+        assert!(!page.contains("{{"));
+    }
+    assert!(
+        all.1.contains("I want to give access to my PC")
+            && all.1.contains("I want to connect to remote PCs")
+    );
+    assert!(
+        host.1.contains("I want to give access to my PC") && !host.1.contains("I want to connect")
+    );
+    assert!(app.1.contains("I want to connect to remote PCs") && !app.1.contains("give access"));
+    assert!(host_win.1.contains(&format!(
+        "/install/{}/install-windows.cmd",
+        s.relay.enroll_token()
+    )));
+    assert!(!host_win.1.contains("linux.sh"));
+    assert!(host_lin.1.contains(&format!(
+        "{}/install/{}/linux.sh",
+        s.url,
+        s.relay.enroll_token()
+    )));
+    assert!(app_win.1.contains("farlink.exe") && !app_win.1.contains("farlink.deb"));
+    assert!(app_lin.1.contains("farlink.deb") && !app_lin.1.contains("farlink.exe"));
+    assert_eq!(mac.0, 404, "no such system");
+    assert_eq!(app_mac.0, 404);
+    assert_eq!(bad.0, 404, "wrong install token");
+    assert_eq!(bad_os.0, 404);
+    assert_eq!(bea.0, 200);
+    assert!(
+        bea.1.contains("This link was made for") && bea.1.contains("<b>Bea</b>"),
+        "a person's link always gets their page"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

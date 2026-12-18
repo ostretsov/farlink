@@ -1,0 +1,28 @@
+  <section class="card side" data-side="host">
+    <div class="side-head">
+      <span class="kicker">Host · Windows</span>
+      <h2>Give access to this Windows PC</h2>
+      <p class="muted">Windows 10 or 11, or Windows Server 2016 and newer. You need to be allowed to install programs
+        on this computer.</p>
+    </div>
+    <div class="notice" id="phoneNote" hidden><b>Open this page on the computer you want to add.</b> Nothing can be
+      installed from a phone.</div>
+    <ol class="steps big">
+      <li><a class="btn primary" href="/install/{{TOKEN}}/install-windows.cmd">Download installer</a></li>
+      <li>Open the downloaded file. Windows may ask once or twice before it starts:
+        <ul>
+          <li>“Do you want to run this file?”: click <b>Run</b> (or <b>More info</b>, then <b>Run anyway</b>).</li>
+          <li>A permission window naming “Windows Command Processor”: click <b>Yes</b>. If it asks for an
+            administrator's password, ask your administrator.</li>
+        </ul></li>
+      <li>A window shows the install and closes by itself. When it is gone, the computer shows up in the
+        administrators' list and you can close this page.</li>
+    </ol>
+    <details>
+      <summary>Install with a command instead</summary>
+      <p class="muted">Open PowerShell as administrator (right-click Start → <b>Terminal (Admin)</b>), paste this line
+        and press Enter:</p>
+      <div class="copybox wrap"><code class="mono" id="win">iex (irm '{{SERVER}}/install/{{TOKEN}}/windows.ps1')</code><button type="button" class="small" data-copy="win">Copy</button></div>
+    </details>
+    <p class="muted other-os">Using Ubuntu? <a href="/install/{{TOKEN}}/host/linux">Ubuntu steps</a></p>
+  </section>

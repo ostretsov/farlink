@@ -1,0 +1,27 @@
+  <section class="card side" data-side="host">
+    <div class="side-head">
+      <span class="kicker">Host</span>{{OWN_PAGE}}
+      <h2>I want to give access to my PC</h2>
+      <p class="muted">Install the Farlink host on the computer that should be reached. It runs in the background;
+        the computer then shows up in the administrators' list.</p>
+    </div>
+    <div class="notice" id="phoneNote" hidden><b>Open this page on the computer you want to add.</b> Nothing can be
+      installed from a phone.</div>
+    <div class="os" data-os="windows">
+      <h3><a href="/install/{{TOKEN}}/host/windows">Windows</a> <small>10 / 11 / Server 2016+</small></h3>
+      <ol class="steps">
+        <li><a class="btn primary" href="/install/{{TOKEN}}/install-windows.cmd">Download installer</a></li>
+        <li>Open it and click <b>Yes</b> when Windows asks. The window closes by itself when it is done.</li>
+      </ol>
+      <a class="more" href="/install/{{TOKEN}}/host/windows">Step by step for Windows →</a>
+    </div>
+    <div class="os" data-os="linux">
+      <h3><a href="/install/{{TOKEN}}/host/linux">Ubuntu</a> <small>X11 desktop</small></h3>
+      <ol class="steps">
+        <li>Open a Terminal and paste this line:
+          <div class="copybox wrap"><code class="mono" id="lin">curl -fsSL {{SERVER}}/install/{{TOKEN}}/linux.sh | sh</code><button type="button" class="small" data-copy="lin">Copy</button></div></li>
+        <li>Type your password when it asks. “Done.” means it is ready.</li>
+      </ol>
+      <a class="more" href="/install/{{TOKEN}}/host/linux">Step by step for Ubuntu →</a>
+    </div>
+  </section>

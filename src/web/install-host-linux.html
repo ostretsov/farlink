@@ -1,0 +1,21 @@
+  <section class="card side" data-side="host">
+    <div class="side-head">
+      <span class="kicker">Host · Ubuntu</span>
+      <h2>Give access to this Ubuntu PC</h2>
+      <p class="muted">Ubuntu 22.04 or newer with the standard (X11) desktop. You need an account with administrator
+        rights on this computer.</p>
+    </div>
+    <div class="notice" id="phoneNote" hidden><b>Open this page on the computer you want to add.</b> Nothing can be
+      installed from a phone.</div>
+    <ol class="steps big">
+      <li>Open a Terminal: press <b>Ctrl+Alt+T</b>, or search “Terminal” in the app list.</li>
+      <li>Copy this line, paste it into the Terminal with <b>Ctrl+Shift+V</b> and press Enter:
+        <div class="copybox wrap"><code class="mono" id="lin">curl -fsSL {{SERVER}}/install/{{TOKEN}}/linux.sh | sh</code><button type="button" class="small" data-copy="lin">Copy</button></div></li>
+      <li>Type your password when it asks (nothing shows while you type) and press Enter. The Farlink host is
+        installed as a system service.</li>
+      <li>When it prints “Done.”, the computer shows up in the administrators' list and you can close the Terminal.</li>
+    </ol>
+    <p class="muted">If this computer used a Wayland desktop, the installer switches its sign-in screen to X11: restart
+      the computer once so the screen can be seen.</p>
+    <p class="muted other-os">Using Windows? <a href="/install/{{TOKEN}}/host/windows">Windows steps</a></p>
+  </section>

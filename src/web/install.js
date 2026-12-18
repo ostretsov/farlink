@@ -1,5 +1,5 @@
-// Install pages (`/install/{token}`): the card of this computer's system
-// first, a word for phones (nothing can be installed from there), and Copy
+// Install pages (`/install/{token}`, `/app`): this computer's system first
+// in each section, a word for phones (nothing can be installed from there), and Copy
 // buttons that say what happened.
 (() => {
   const ua = navigator.userAgent || '';
@@ -12,7 +12,9 @@
       const mine = card.dataset.os === os;
       card.classList.toggle('mine', mine);
       card.classList.toggle('other', !mine);
-      if (mine) card.style.order = '-1';
+      // Before the first system of its section, below the section's heading.
+      const first = card.parentElement.querySelector(':scope > [data-os]');
+      if (mine && first !== card) card.parentElement.insertBefore(card, first);
     });
   }
   document.querySelectorAll('button[data-copy]').forEach((btn) => {

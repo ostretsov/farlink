@@ -34,6 +34,12 @@ const ADMIN_HTML: &str = include_str!("web/admin.html");
 const VIEWER_HTML: &str = include_str!("web/viewer.html");
 const INSTALL_HTML: &str = include_str!("web/install.html");
 const INSTALL_PERSON_HTML: &str = include_str!("web/install-person.html");
+const INSTALL_HOST_HTML: &str = include_str!("web/install-host.html");
+const INSTALL_APP_HTML: &str = include_str!("web/install-app.html");
+const INSTALL_HOST_WINDOWS_HTML: &str = include_str!("web/install-host-windows.html");
+const INSTALL_HOST_LINUX_HTML: &str = include_str!("web/install-host-linux.html");
+const INSTALL_APP_WINDOWS_HTML: &str = include_str!("web/install-app-windows.html");
+const INSTALL_APP_LINUX_HTML: &str = include_str!("web/install-app-linux.html");
 const INSTALL_JS: &str = include_str!("web/install.js");
 const LOGS_HTML: &str = include_str!("web/logs.html");
 const LOGS_JS: &str = include_str!("web/logs.js");
@@ -1296,7 +1302,10 @@ pub fn router(relay: Shared) -> Router {
             }),
         )
         .route("/app", get(app_download_page))
+        .route("/app/{os}", get(app_os_page))
         .route("/install/{token}", get(install_page))
+        .route("/install/{token}/host", get(install_host_page))
+        .route("/install/{token}/host/{os}", get(install_host_os_page))
         .route("/install/{token}/linux.sh", get(install_linux))
         .route("/install/{token}/windows.ps1", get(install_windows))
         .route(
@@ -1712,18 +1721,28 @@ fn viewer_page(cfg: serde_json::Value) -> Html<String> {
 
 // ------------------------------------------------------------------ pages
 
-/// Download page for the desktop app (no install token needed).
-async fn app_download_page() -> Html<String> {
-    Html(
-        MESSAGE_HTML
-            .replace("{{TITLE}}", "Farlink desktop app")
-            .replace(
-                "{{TEXT}}",
-                "</p><p><a class=\"btn primary\" href=\"/download/x86_64-pc-windows-gnu/farlink.exe\">Farlink for Windows</a> \
-                 <a class=\"btn\" href=\"/download/x86_64-unknown-linux-gnu/farlink\">Farlink for Linux</a></p>\
-                 <p class=\"muted\">On Windows, open the downloaded file once: it installs itself (Start menu, Desktop, starts at login) and removes the download. Sign in with the server address and your sign-in name and password. You can also use this web page instead.",
-            ),
-    )
+/// Client page: the desktop app for every system (no install token needed).
+async fn app_download_page(State(r): State<Shared>) -> Html<String> {
+    Html(install_html(
+        InstallView::App,
+        &public_base(&r),
+        "",
+        &shown_version(&r),
+    ))
+}
+
+/// Client page for one system (`/app/windows`, `/app/linux`).
+async fn app_os_page(State(r): State<Shared>, Path(os): Path<String>) -> Response {
+    let Some(os) = InstallOs::from_path(&os) else {
+        return no_such_system();
+    };
+    Html(install_html(
+        InstallView::AppOn(os),
+        &public_base(&r),
+        "",
+        &shown_version(&r),
+    ))
+    .into_response()
 }
 
 /// The page itself is public (the sign-in token lives in the browser), so it
@@ -1767,10 +1786,142 @@ fn valid_enroll(r: &Relay, token: &str) -> bool {
     r.read_store(|s| s.enroll_owner(token).is_some())
 }
 
-/// The install page: a person's own link gets a page written for them (who
-/// it is for, what it means for them); the general link the technical one.
-async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Response {
-    let person = r.read_store(|s| match s.enroll_owner(&token) {
+/// What an install page shows. `All` = the general install link: a Host
+/// section (give access to this PC) and a Client section (the app); each
+/// has its own page, and each system in it a page of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InstallView {
+    All,
+    Host,
+    HostOn(InstallOs),
+    App,
+    AppOn(InstallOs),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InstallOs {
+    Windows,
+    Linux,
+}
+
+impl InstallOs {
+    /// The last part of `/install/{token}/host/{os}` and `/app/{os}`.
+    pub fn from_path(s: &str) -> Option<InstallOs> {
+        match s {
+            "windows" => Some(InstallOs::Windows),
+            "linux" | "ubuntu" => Some(InstallOs::Linux),
+            _ => None,
+        }
+    }
+}
+
+/// An install page (pure): the shared page with the hero (icon, name,
+/// version) and the view's sections. `token` = the install link's token
+/// (unused by the Client pages).
+pub fn install_html(view: InstallView, server: &str, token: &str, version: &str) -> String {
+    let own = |href: &str| format!(r#"<a class="own" href="{href}">Open as its own page ↗</a>"#);
+    let (title, narrow, body) = match view {
+        InstallView::All => (
+            "Install Farlink",
+            false,
+            format!(
+                "  <div class=\"grid2 sides\">\n{}{}  </div>\n  <p class=\"muted footnote\">This is the general install \
+                 link: computers installed with it appear in the administrators' list. For a person's own computer, \
+                 send them their personal link from the Users page instead.</p>\n",
+                INSTALL_HOST_HTML.replace("{{OWN_PAGE}}", &own("/install/{{TOKEN}}/host")),
+                INSTALL_APP_HTML.replace("{{OWN_PAGE}}", &own("/app")),
+            ),
+        ),
+        InstallView::Host => (
+            "Give access to this PC · Farlink",
+            true,
+            INSTALL_HOST_HTML.replace("{{OWN_PAGE}}", ""),
+        ),
+        InstallView::App => (
+            "Connect to remote PCs · Farlink",
+            true,
+            INSTALL_APP_HTML.replace("{{OWN_PAGE}}", ""),
+        ),
+        InstallView::HostOn(InstallOs::Windows) => (
+            "Give access to this Windows PC · Farlink",
+            true,
+            INSTALL_HOST_WINDOWS_HTML.into(),
+        ),
+        InstallView::HostOn(InstallOs::Linux) => (
+            "Give access to this Ubuntu PC · Farlink",
+            true,
+            INSTALL_HOST_LINUX_HTML.into(),
+        ),
+        InstallView::AppOn(InstallOs::Windows) => {
+            ("Farlink for Windows", true, INSTALL_APP_WINDOWS_HTML.into())
+        }
+        InstallView::AppOn(InstallOs::Linux) => {
+            ("Farlink for Ubuntu", true, INSTALL_APP_LINUX_HTML.into())
+        }
+    };
+    install_shell(title, narrow, &body, server, token, version)
+}
+
+/// The shared page around an install page's sections. Values go in after the
+/// sections, so the sections' own placeholders are filled too.
+fn install_shell(
+    title: &str,
+    narrow: bool,
+    body: &str,
+    server: &str,
+    token: &str,
+    version: &str,
+) -> String {
+    INSTALL_HTML
+        .replace("{{TITLE}}", title)
+        .replace(
+            "{{MAIN_CLASS}}",
+            if narrow { "install narrow" } else { "install" },
+        )
+        .replace("{{BODY}}", body)
+        .replace("{{SERVER}}", &html_escape(server))
+        .replace("{{TOKEN}}", &html_escape(token))
+        .replace("{{VERSION}}", &html_escape(version))
+}
+
+/// A person's own install link: one page written for them (who it is for,
+/// what it means for them), whichever part of the link they open.
+pub fn install_person_html(name: &str, server: &str, token: &str, version: &str) -> String {
+    install_shell(
+        "Set up Farlink on your computer",
+        false,
+        INSTALL_PERSON_HTML,
+        server,
+        token,
+        version,
+    )
+    // Last, so a name can't bring in the other placeholders.
+    .replace("{{NAME}}", &html_escape(name))
+}
+
+fn public_base(r: &Relay) -> String {
+    r.cfg.public_url.trim_end_matches('/').to_string()
+}
+
+fn shown_version(r: &Relay) -> String {
+    r.release_version().unwrap_or_else(|| crate::VERSION.into())
+}
+
+fn no_such_system() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        message_page(
+            "Not found",
+            "There are instructions for Windows and Ubuntu only.",
+        ),
+    )
+        .into_response()
+}
+
+/// An install link's page: `None` = not a valid link (404); a person's own
+/// link always gets their page.
+fn install_link_page(r: &Relay, token: &str, view: InstallView) -> Response {
+    let person = r.read_store(|s| match s.enroll_owner(token) {
         None => None,
         Some(owner) => Some(
             owner
@@ -1789,24 +1940,33 @@ async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Res
         )
             .into_response();
     };
-    let base = r.cfg.public_url.trim_end_matches('/').to_string();
-    let page = if person.is_some() {
-        INSTALL_PERSON_HTML
-    } else {
-        INSTALL_HTML
-    }
-    .replace("{{SERVER}}", &html_escape(&base))
-    .replace("{{TOKEN}}", &html_escape(&token))
-    .replace(
-        "{{VERSION}}",
-        &html_escape(&r.release_version().unwrap_or_else(|| crate::VERSION.into())),
-    );
-    // Last, so a name can't bring in the other placeholders.
-    let page = match person {
-        Some(name) => page.replace("{{NAME}}", &html_escape(&name)),
-        None => page,
+    let (base, version) = (public_base(r), shown_version(r));
+    Html(match person {
+        Some(name) => install_person_html(&name, &base, token, &version),
+        None => install_html(view, &base, token, &version),
+    })
+    .into_response()
+}
+
+/// The general install link: Host and Client sections.
+async fn install_page(State(r): State<Shared>, Path(token): Path<String>) -> Response {
+    install_link_page(&r, &token, InstallView::All)
+}
+
+/// Host section only, for someone who just has to install the host.
+async fn install_host_page(State(r): State<Shared>, Path(token): Path<String>) -> Response {
+    install_link_page(&r, &token, InstallView::Host)
+}
+
+/// Host instructions for one system.
+async fn install_host_os_page(
+    State(r): State<Shared>,
+    Path((token, os)): Path<(String, String)>,
+) -> Response {
+    let Some(os) = InstallOs::from_path(&os) else {
+        return no_such_system();
     };
-    Html(page).into_response()
+    install_link_page(&r, &token, InstallView::HostOn(os))
 }
 
 pub fn linux_script(server: &str, token: &str) -> String {
@@ -4862,6 +5022,127 @@ async fn viewer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const S: &str = "https://relay.example";
+    const T: &str = "tok123";
+
+    fn all_views() -> Vec<InstallView> {
+        let mut v = vec![InstallView::All, InstallView::Host, InstallView::App];
+        for os in [InstallOs::Windows, InstallOs::Linux] {
+            v.push(InstallView::HostOn(os));
+            v.push(InstallView::AppOn(os));
+        }
+        v
+    }
+
+    #[test]
+    fn every_install_page_has_the_hero_and_no_placeholders_left() {
+        for view in all_views() {
+            let page = install_html(view, S, T, "1.2.3");
+            assert!(!page.contains("{{"), "{view:?} left a placeholder");
+            assert!(page.contains(r#"<header class="hero">"#), "{view:?}");
+            assert!(
+                page.contains(r#"Farlink <span class="ver">v1.2.3</span>"#),
+                "{view:?}"
+            );
+            assert!(page.contains("/assets/install.js"), "{view:?}");
+            // The hero is inside the page's column, not a top bar.
+            assert!(!page.contains(r#"class="top""#), "{view:?}");
+        }
+        let page = install_person_html("Anna", S, T, "1.2.3");
+        assert!(!page.contains("{{") && page.contains(r#"<header class="hero">"#));
+    }
+
+    #[test]
+    fn the_general_link_shows_host_and_client_with_their_own_pages() {
+        let page = install_html(InstallView::All, S, T, "1");
+        assert!(page.contains("I want to give access to my PC"));
+        assert!(page.contains("I want to connect to remote PCs"));
+        assert!(page.contains(r#"class="own" href="/install/tok123/host""#));
+        assert!(page.contains(r#"class="own" href="/app""#));
+        for href in [
+            "/install/tok123/host/windows",
+            "/install/tok123/host/linux",
+            "/app/windows",
+            "/app/linux",
+        ] {
+            assert!(page.contains(&format!(r#"href="{href}""#)), "{href}");
+        }
+        assert!(page.contains("/install/tok123/install-windows.cmd"));
+        assert!(page.contains("curl -fsSL https://relay.example/install/tok123/linux.sh | sh"));
+        assert!(page.contains("/download/x86_64-pc-windows-gnu/farlink.exe"));
+        assert!(page.contains("/download/x86_64-unknown-linux-gnu/farlink.deb"));
+        assert!(page.contains("general install link"));
+        assert!(!page.contains("narrow"));
+    }
+
+    #[test]
+    fn a_section_page_shows_only_that_section() {
+        let host = install_html(InstallView::Host, S, T, "1");
+        assert!(host.contains("I want to give access to my PC"));
+        assert!(!host.contains("I want to connect to remote PCs"));
+        assert!(
+            !host.contains(r#"class="own""#),
+            "no link to the page itself"
+        );
+        assert!(!host.contains("general install link"));
+        assert!(host.contains(r#"class="install narrow""#));
+        assert!(host.contains("/install/tok123/host/windows"));
+
+        let app = install_html(InstallView::App, S, T, "1");
+        assert!(app.contains("I want to connect to remote PCs"));
+        assert!(!app.contains("I want to give access to my PC"));
+        assert!(
+            !app.contains("tok123"),
+            "the app pages need no install link"
+        );
+        assert!(!app.contains(r#"class="own""#));
+    }
+
+    #[test]
+    fn a_system_page_shows_only_that_system() {
+        let win = install_html(InstallView::HostOn(InstallOs::Windows), S, T, "1");
+        assert!(win.contains("/install/tok123/install-windows.cmd"));
+        assert!(win.contains("iex (irm 'https://relay.example/install/tok123/windows.ps1')"));
+        assert!(!win.contains("linux.sh"));
+        assert!(
+            win.contains(r#"href="/install/tok123/host/linux""#),
+            "link to the other system"
+        );
+
+        let lin = install_html(InstallView::HostOn(InstallOs::Linux), S, T, "1");
+        assert!(lin.contains("curl -fsSL https://relay.example/install/tok123/linux.sh | sh"));
+        assert!(!lin.contains("install-windows.cmd") && !lin.contains("windows.ps1"));
+
+        let app_win = install_html(InstallView::AppOn(InstallOs::Windows), S, T, "1");
+        assert!(app_win.contains("/download/x86_64-pc-windows-gnu/farlink.exe"));
+        assert!(!app_win.contains("farlink.deb") && !app_win.contains("tok123"));
+
+        let app_lin = install_html(InstallView::AppOn(InstallOs::Linux), S, T, "1");
+        assert!(app_lin.contains("/download/x86_64-unknown-linux-gnu/farlink.deb"));
+        assert!(!app_lin.contains("farlink.exe") && !app_lin.contains("tok123"));
+    }
+
+    #[test]
+    fn system_names_in_addresses() {
+        assert_eq!(InstallOs::from_path("windows"), Some(InstallOs::Windows));
+        assert_eq!(InstallOs::from_path("linux"), Some(InstallOs::Linux));
+        assert_eq!(InstallOs::from_path("ubuntu"), Some(InstallOs::Linux));
+        assert_eq!(InstallOs::from_path("macos"), None);
+        assert_eq!(InstallOs::from_path("Windows"), None);
+    }
+
+    #[test]
+    fn install_pages_escape_what_they_are_given() {
+        let page = install_html(InstallView::All, "https://a<b>", "t\"x", "<1>");
+        assert!(!page.contains("a<b>") && !page.contains("t\"x") && !page.contains("v<1>"));
+        let person = install_person_html("{{TOKEN}} <i>Eve</i>", S, T, "1");
+        assert!(
+            person.contains("{{TOKEN}} &lt;i&gt;Eve&lt;/i&gt;"),
+            "a name is not filled in again"
+        );
+        assert!(person.contains("/install/tok123/install-windows.cmd"));
+    }
 
     #[test]
     fn an_unused_control_session_expires_after_the_limit() {

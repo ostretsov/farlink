@@ -1,0 +1,25 @@
+  <section class="card side" data-side="client">
+    <div class="side-head">
+      <span class="kicker">Client</span>{{OWN_PAGE}}
+      <h2>I want to connect to remote PCs</h2>
+      <p class="muted">Install the Farlink app on your own computer, then sign in with the server address
+        <b>{{SERVER}}</b>, your sign-in name and password.</p>
+    </div>
+    <div class="os" data-os="windows">
+      <h3><a href="/app/windows">Windows</a> <small>10 / 11</small></h3>
+      <ol class="steps">
+        <li><a class="btn primary" href="/download/x86_64-pc-windows-gnu/farlink.exe">Download Farlink for Windows</a></li>
+        <li>Open it once: it installs itself and adds Farlink to the Start menu.</li>
+      </ol>
+      <a class="more" href="/app/windows">Step by step for Windows →</a>
+    </div>
+    <div class="os" data-os="linux">
+      <h3><a href="/app/linux">Ubuntu</a> <small>22.04 and newer</small></h3>
+      <ol class="steps">
+        <li><a class="btn primary" href="/download/x86_64-unknown-linux-gnu/farlink.deb">Download Farlink for Ubuntu (.deb)</a></li>
+        <li>Install it with the App Center (double-click) or <code class="mono">sudo apt install ./farlink.deb</code>.</li>
+      </ol>
+      <a class="more" href="/app/linux">Step by step for Ubuntu →</a>
+    </div>
+    <p class="muted web">Nothing to install: use the web version at <a href="/">{{SERVER}}</a>.</p>
+  </section>
