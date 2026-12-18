@@ -2049,12 +2049,18 @@ const WINDOWS_LOG_DIR: &str = r"Farlink\install-logs";
 const WINDOWS_LOGS_KEPT: usize = 20;
 /// No install window closes sooner than this after its last words.
 const WINDOWS_CLOSE_SECS: u32 = 60;
+/// A failed install's window stays this long.
+const WINDOWS_FAILED_SECS: u32 = 120;
+/// Exit code of PowerShell when the install failed and the person was told
+/// (log in Notepad, window waited): `install-farlink.cmd` then adds nothing.
+const WINDOWS_EXPLAINED: u32 = 3;
 
 /// The PowerShell that fetches and runs `windows.ps1` in an elevated window
 /// (from `install-farlink.cmd`, or `windows.ps1` asking for administrator
 /// permission). When even that fails (relay unreachable, the script cut off),
 /// the error is shown, kept as a log, opened in Notepad, and the window stays
-/// for [`WINDOWS_CLOSE_SECS`] instead of vanishing.
+/// for [`WINDOWS_CLOSE_SECS`] instead of vanishing. Exit code 3 = failed
+/// and explained ([`WINDOWS_EXPLAINED`]).
 pub fn windows_fetch_script(server: &str, token: &str) -> String {
     let mark = crate::install_log::TOKEN_MARK;
     format!(
@@ -2070,16 +2076,23 @@ try {{
   Write-Host ''
   Write-Host 'Farlink was NOT installed.'
   try {{
-    $dir = Join-Path $env:ProgramData '{dir}'
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    $file = Join-Path $dir ('farlink-install-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.log')
-    Set-Content -Path $file -Value $text -Encoding UTF8 -ErrorAction Stop
+    if ($env:FARLINK_CMD_LOG -and (Test-Path $env:FARLINK_CMD_LOG)) {{
+      # install-farlink.cmd started this: its checks are in that log already.
+      $file = $env:FARLINK_CMD_LOG
+      Add-Content -Path $file -Value $text -Encoding UTF8 -ErrorAction Stop
+    }} else {{
+      $dir = Join-Path $env:ProgramData '{dir}'
+      New-Item -ItemType Directory -Force $dir | Out-Null
+      $file = Join-Path $dir ('farlink-install-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.log')
+      Set-Content -Path $file -Value $text -Encoding UTF8 -ErrorAction Stop
+    }}
     Write-Host "The log opens in Notepad ($file): please send it to your administrator."
     Start-Process notepad.exe -ArgumentList "`"$file`""
   }} catch {{ }}
   Write-Host 'This window closes by itself in {secs} seconds.'
   Start-Sleep -Seconds {secs}
-  exit 1
+  # 3 = explained already (install-farlink.cmd adds nothing).
+  exit 3
 }}
 "#,
         dir = WINDOWS_LOG_DIR,
@@ -2087,10 +2100,183 @@ try {{
     )
 }
 
+/// PowerShell functions for `windows.ps1`: what the installation log says
+/// about this computer, so a failed install can be understood from the log
+/// alone (antivirus programs, Defender, PowerShell limits, proxy, the
+/// server's certificate as this computer sees it, an earlier Farlink).
+/// `Checks` runs before anything is changed, `After-Failure` when it failed.
+/// Every check stands alone: one that fails says so and the rest go on.
+/// Uses `$server`, `$pf`, `$dl`, `$started` and `Took` from the script.
+const WINDOWS_CHECKS_PS: &str = r#"# Names of security programs seen getting in the way of programs like Farlink.
+$securityNames = 'AVG|Avast|\b360\b|McAfee|Norton|Symantec|Kaspersky|ESET|Bitdefender|Sophos|Trend Micro|Malwarebytes|Panda|Webroot|Comodo|Avira|F-Secure|G DATA|Reason|\bRAV\b|CleanPro|Total Security|Internet Security|Antivirus|Anti-Virus|Endpoint|Dr\.Web|Quick Heal|ZoneAlarm|CrowdStrike|SentinelOne|Cylance|Carbon Black'
+$securityProcesses = '^(AVG\w*|avgsvc\w*|Avast\w*|asw\w+|360Tray|360sd|360rp|ZhuDongFangYu|QHActiveDefense|mcshield|mfe\w+|McAPExe|NortonSecurity|ns|ccSvcHst|avp|avpui|ekrn|egui|bdagent|bdservicehost|vsserv|Sophos\w*|SavService|MBAMService|mbamtray|PSANHost|WRSA|cmdagent|avguard|Avira\w*|fsav\w*|AVKService|rsEngineSvc|rsWSC|rsClientSvc|RAV\w*|CleanPro\w*|SentinelAgent|CSFalconService|CylanceSvc|MsMpEng|MsSense)$'
+function Check($title, [scriptblock]$block) {
+  try {
+    $got = @(& $block)
+    if (-not $got) { $got = @('-') }
+    foreach ($line in $got) { "  " + $title + ': ' + $line }
+  } catch {
+    "  " + $title + ': could not check (' + $_.Exception.Message + ')'
+  }
+}
+function Farlink-Detections {
+  $found = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object { ($_.Resources -join ' ') -match 'farlink' })
+  if (-not $found) { return 'none' }
+  $names = @{}
+  Get-MpThreat -ErrorAction SilentlyContinue | ForEach-Object { $names[[string]$_.ThreatID] = $_.ThreatName }
+  foreach ($d in $found) {
+    "$($d.InitialDetectionTime) $($names[[string]$d.ThreatID]), removed: $($d.ActionSuccess), " + (($d.Resources | Where-Object { $_ -match 'farlink' }) -join ', ')
+  }
+}
+function Server-Certificate {
+  $u = [uri]$server
+  if ($u.Scheme -ne 'https') { return 'plain http, no certificate' }
+  $tcp = New-Object Net.Sockets.TcpClient
+  try {
+    $tcp.ReceiveTimeout = 5000
+    $tcp.SendTimeout = 5000
+    if (-not $tcp.ConnectAsync($u.Host, $u.Port).Wait(5000)) { return "no connection to $($u.Host):$($u.Port) within 5 s" }
+    $ssl = New-Object Net.Security.SslStream($tcp.GetStream(), $false, [Net.Security.RemoteCertificateValidationCallback]{ $true })
+    $ssl.AuthenticateAsClient($u.Host, $null, [Security.Authentication.SslProtocols]::Tls12, $false)
+    $c = New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+    "issued by $($c.Issuer) for $($c.Subject), valid $($c.NotBefore) to $($c.NotAfter)"
+    if ($c.Issuer -match $securityNames -or $c.Issuer -match 'Shield|Web ?Guard|Scanner') {
+      'NOTE: an antivirus program looks into this computer''s secure connections (its own certificate above)'
+    }
+  } finally { $tcp.Close() }
+}
+function Checks {
+  'Checking this computer (for the installation log):'
+  Check 'Windows' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    "$($os.Caption) $($cv.DisplayVersion) (build $($os.BuildNumber).$($cv.UBR)), $($os.OSArchitecture), language $($os.MUILanguages -join ' ')"
+    "installed $($os.InstallDate), started $($os.LastBootUpTime), now $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+  }
+  Check 'Computer' {
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $joined = if ($cs.PartOfDomain) { "domain $($cs.Domain)" } else { "workgroup $($cs.Workgroup)" }
+    "$($cs.Manufacturer) $($cs.Model), $([math]::Round($cs.TotalPhysicalMemory / 1GB, 1)) GB memory, $joined"
+  }
+  Check 'Free space' {
+    $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+    "$env:SystemDrive $([math]::Round($d.FreeSpace / 1GB, 1)) GB free of $([math]::Round($d.Size / 1GB, 1)) GB"
+  }
+  Check 'PowerShell' {
+    $bits = if ([Environment]::Is64BitProcess) { '64-bit' } else { '32-bit' }
+    "$($PSVersionTable.PSVersion) $bits, language mode $($ExecutionContext.SessionState.LanguageMode), $([Diagnostics.Process]::GetCurrentProcess().Path)"
+    'execution policy ' + ((Get-ExecutionPolicy -List | ForEach-Object { "$($_.Scope)=$($_.ExecutionPolicy)" }) -join ', ')
+  }
+  Check 'Antivirus' {
+    $products = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop)
+    if (-not $products) { 'none registered with Windows Security' }
+    foreach ($p in $products) {
+      $s = [int]$p.productState
+      $on = if ($s -band 0x1000) { 'on' } else { 'off' }
+      $signatures = if ($s -band 0x10) { 'out of date' } else { 'up to date' }
+      "$($p.displayName): $on, $signatures (state 0x$('{0:X6}' -f $s), $($p.pathToSignedReportingExe))"
+    }
+    if ($products.Count -gt 1) { "NOTE: $($products.Count) antivirus programs: they often block each other and normal programs" }
+  }
+  Check 'Firewall programs' {
+    (@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -ErrorAction Stop) | ForEach-Object { $_.displayName }) -join ', '
+  }
+  Check 'Windows Defender' {
+    $m = Get-MpComputerStatus -ErrorAction Stop
+    "mode $($m.AMRunningMode), real-time protection $($m.RealTimeProtectionEnabled), tamper protection $($m.IsTamperProtected), signatures from $($m.AntivirusSignatureLastUpdated)"
+  }
+  Check 'Defender exclusions for Farlink' {
+    $x = @((Get-MpPreference -ErrorAction Stop).ExclusionPath | Where-Object { $_ -match 'farlink' })
+    if ($x) { $x -join ', ' } else { 'none yet' }
+  }
+  Check 'Defender found Farlink' { Farlink-Detections }
+  Check 'Security programs installed' {
+    $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    $found = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match $securityNames } |
+      ForEach-Object { "$($_.DisplayName) $($_.DisplayVersion)".Trim() } | Sort-Object -Unique)
+    if ($found) { $found -join '; ' } else { 'none of the known ones' }
+  }
+  Check 'Security programs running' {
+    $found = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $securityProcesses } |
+      ForEach-Object { $_.ProcessName } | Sort-Object -Unique)
+    if ($found) { $found -join ', ' } else { 'none of the known ones' }
+  }
+  Check 'Limits' {
+    $limits = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2') { $limits += 'AppLocker rules' }
+    if (Test-Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers') { $limits += 'software restriction policies' }
+    if ($env:__PSLockdownPolicy) { $limits += "__PSLockdownPolicy=$env:__PSLockdownPolicy" }
+    $ci = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue
+    if ($ci -and $ci.SkuPolicyRequired -eq 1) { $limits += 'Windows in S mode' }
+    if ($limits) { $limits -join ', ' } else { 'none found' }
+  }
+  Check 'Earlier Farlink' {
+    $svc = Get-CimInstance Win32_Service -Filter "Name='FarlinkHost'" -ErrorAction SilentlyContinue
+    if ($svc) { "service $($svc.State), starts $($svc.StartMode): $($svc.PathName)" } else { 'no service' }
+    $exe = Join-Path $pf 'Farlink\farlink-host.exe'
+    if (Test-Path $exe) { $f = Get-Item $exe; "$exe $([math]::Round($f.Length / 1MB, 1)) MB from $($f.LastWriteTime)" }
+    if (Test-Path (Join-Path $env:ProgramData 'Farlink\host.json')) { 'settings in ProgramData\Farlink\host.json (set up before)' }
+  }
+  Check 'Restart pending' {
+    $waiting = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+                 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') | Where-Object { Test-Path $_ }
+    if ($waiting) { 'yes, Windows waits for a restart' } else { 'no' }
+  }
+  Check 'Proxy' {
+    $p = [Net.WebRequest]::DefaultWebProxy.GetProxy([uri]$server)
+    if ($p.Host -eq ([uri]$server).Host) { 'none' } else { $p.AbsoluteUri }
+  }
+  Check 'Server' {
+    $t = Get-Date
+    $r = Invoke-WebRequest -UseBasicParsing -Uri "$server/assets/icon.svg" -TimeoutSec 15
+    "$server answered $($r.StatusCode) in $(Took $t)"
+  }
+  Check 'Server certificate' { Server-Certificate }
+}
+# What changed while the install failed: what an antivirus removed or blocked.
+function After-Failure {
+  'After the failure:'
+  Check 'Defender found Farlink' { Farlink-Detections }
+  Check 'Defender events' {
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1006, 1007, 1008, 1015, 1116, 1117, 1118, 1119; StartTime = $started } -ErrorAction SilentlyContinue |
+      Where-Object { $_.Message -match 'farlink' } | Select-Object -First 5)
+    if (-not $events) { 'none about Farlink' }
+    foreach ($e in $events) { "$($e.TimeCreated) event $($e.Id): " + (($e.Message -split "`n" | Select-Object -First 6 | ForEach-Object { $_.Trim() }) -join ' | ') }
+  }
+  Check 'Downloaded host' {
+    $file = Join-Path $dl 'farlink-host-setup.exe'
+    if (Test-Path $file) { "still there ($([math]::Round((Get-Item $file).Length / 1MB, 1)) MB)" } else { 'gone' }
+  }
+  Check 'Installed host' {
+    $exe = Join-Path $pf 'Farlink\farlink-host.exe'
+    if (Test-Path $exe) { "$exe is there" } else { "$exe is missing" }
+    $svc = Get-Service FarlinkHost -ErrorAction SilentlyContinue
+    if ($svc) { "service $($svc.Status)" } else { 'no service' }
+  }
+  Check 'Errors in the Application log' {
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1, 2; StartTime = $started } -ErrorAction SilentlyContinue | Select-Object -First 8)
+    if (-not $events) { 'none' }
+    foreach ($e in $events) {
+      $first = ($e.Message -split "`n" | Select-Object -First 1)
+      if ($first.Length -gt 200) { $first = $first.Substring(0, 200) + '...' }
+      "$($e.TimeCreated) $($e.ProviderName): $($first.Trim())"
+    }
+  }
+  Check 'Security programs running' {
+    $found = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $securityProcesses } |
+      ForEach-Object { $_.ProcessName } | Sort-Object -Unique)
+    if ($found) { $found -join ', ' } else { 'none of the known ones' }
+  }
+}
+"#;
+
 pub fn windows_script(server: &str, token: &str) -> String {
     let elevated = crate::shell::powershell_encoded(&windows_fetch_script(server, token));
     let mark = crate::install_log::TOKEN_MARK;
     let (dir, kept, secs) = (WINDOWS_LOG_DIR, WINDOWS_LOGS_KEPT, WINDOWS_CLOSE_SECS);
+    let (failed_secs, explained, checks) = (WINDOWS_FAILED_SECS, WINDOWS_EXPLAINED, WINDOWS_CHECKS_PS);
     format!(
         r#"# Farlink host installer for Windows 10/11 and Windows Server 2016+.
 # What it shows is also sent to the server as this computer's installation log,
@@ -2136,7 +2322,13 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   }}
   return
 }}
-$id = [guid]::NewGuid().ToString()
+# install-farlink.cmd sends its checks under this id: one log on the server.
+$id = if ($env:FARLINK_INSTALL_ID -match '^[A-Za-z0-9-]{{8,64}}$') {{ $env:FARLINK_INSTALL_ID }} else {{ [guid]::NewGuid().ToString() }}
+$started = Get-Date
+# The 64-bit Program Files also from a 32-bit PowerShell (used when an
+# antivirus blocks the 64-bit one).
+$pf = if ($env:ProgramW6432) {{ $env:ProgramW6432 }} else {{ $env:ProgramFiles }}
+$dl = Join-Path $env:TEMP 'farlink-setup'
 $log = Join-Path $env:TEMP "farlink-install-$id.log"
 $logDir = Join-Path $env:ProgramData '{dir}'
 # Shared with the functions below whatever scope this runs in (iex).
@@ -2166,7 +2358,13 @@ function Report($outcome) {{
   try {{
     New-Item -ItemType Directory -Force $logDir | Out-Null
     $file = Join-Path $logDir ('farlink-install-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.log')
-    Set-Content -Path $file -Value $text -Encoding UTF8 -ErrorAction Stop
+    $local = $text
+    if ($env:FARLINK_CMD_LOG -and (Test-Path $env:FARLINK_CMD_LOG)) {{
+      # One file: install-farlink.cmd's checks (sent by it already), then this.
+      $file = $env:FARLINK_CMD_LOG
+      $local = (Get-Content -Raw -Encoding UTF8 -Path $file) + "`r`n" + $text
+    }}
+    Set-Content -Path $file -Value $local -Encoding UTF8 -ErrorAction Stop
     $state.kept = $file
     Get-ChildItem $logDir -Filter 'farlink-install-*.log' | Sort-Object LastWriteTime -Descending |
       Select-Object -Skip {kept} | Remove-Item -ErrorAction SilentlyContinue
@@ -2178,27 +2376,33 @@ function Report($outcome) {{
     $state.kept = $log
   }}
 }}
+{checks}
 function Fail($msg) {{
   Write-Host ''
   Write-Host $msg -ForegroundColor Red
   Write-Host ''
+  try {{ After-Failure | ForEach-Object {{ Write-Host $_ }} }} catch {{ }}
   Report 'failed'
   Write-Host 'Farlink was NOT installed. Your administrator can see what went wrong in the Farlink installation logs.'
   if ($state.kept) {{
     Write-Host "The whole log opens in Notepad ($($state.kept)): please send it to your administrator."
     try {{ Start-Process notepad.exe -ArgumentList "`"$($state.kept)`"" }} catch {{ }}
   }}
-  Close-Later 120
-  exit 1
+  Close-Later {failed_secs}
+  exit {explained}
 }}
 Send-Log 'started' "Install started on $env:COMPUTERNAME by $env:USERDOMAIN\$env:USERNAME"
 try {{ Start-Transcript -Path $log -Force | Out-Null }} catch {{ }}
 try {{
   Write-Host "Farlink install $id on $env:COMPUTERNAME ($([Environment]::OSVersion.VersionString)), run by $env:USERDOMAIN\$env:USERNAME"
+  # Before anything changes: what may get in the way (antivirus, limits, network).
+  $t = Get-Date
+  $found = @(Checks)
+  $found | ForEach-Object {{ Write-Host $_ }}
+  Send-Log 'progress' (($found + "  (checked in $(Took $t))") -join "`n") 10
   # Windows Defender often flags new, unsigned remote-control programs. Allow
   # the Farlink folders (and a private download folder) before downloading.
-  $dl = Join-Path $env:TEMP 'farlink-setup'
-  $allowed = @("$env:ProgramFiles\Farlink", "$env:ProgramData\Farlink", $dl)
+  $allowed = @("$pf\Farlink", "$env:ProgramData\Farlink", $dl)
   Progress 'Adding Windows Defender exclusions...'
   $t = Get-Date
   try {{
@@ -2251,40 +2455,186 @@ Close-Later {secs}
 }
 
 /// The downloadable `install-farlink.cmd`: asks for administrator permission
-/// itself (UAC) and runs the whole install in that one elevated window.
-/// Nothing waits for a key (no `pause`), and no window closes sooner than
+/// itself (UAC), then, in that one elevated window, **checks this computer
+/// without PowerShell** (`WINDOWS_CMD_CHECKS`: an antivirus may block
+/// PowerShell itself, as AVG + 360 + RAV did), writes that into the
+/// installation log (local file, sent to the relay with `curl.exe` under the
+/// same install id `windows.ps1` then uses), tries the 64-bit PowerShell and
+/// falls back to the 32-bit one, and runs the install. When PowerShell can't
+/// start or is ended from outside, the log opens in Notepad. Nothing waits
+/// for a key (no `pause`), and no window closes sooner than
 /// [`WINDOWS_CLOSE_SECS`] after its last words.
 pub fn windows_cmd(server: &str, token: &str) -> String {
-    let secs = WINDOWS_CLOSE_SECS;
     let fetch = crate::shell::powershell_encoded(&windows_fetch_script(server, token));
-    let lines = [
-        "@echo off".to_string(),
-        "title Farlink setup".to_string(),
-        // fltmc only works for an administrator.
-        "fltmc >nul 2>&1".to_string(),
-        "if errorlevel 1 goto elevate".to_string(),
-        "echo Installing Farlink host...".to_string(),
-        // Fetches and runs `windows.ps1` (see `windows_fetch_script`).
-        format!("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {fetch}"),
-        "exit /b".to_string(),
-        ":elevate".to_string(),
-        "echo Farlink needs administrator permission. Please click \"Yes\" in the window Windows shows now.".to_string(),
-        // The path goes through the environment: no quoting trouble with odd folder names.
-        "set \"FARLINK_SETUP=%~f0\"".to_string(),
-        "powershell -NoProfile -Command \"try { Start-Process -FilePath $env:FARLINK_SETUP -Verb RunAs -ErrorAction Stop } catch { exit 1 }\"".to_string(),
-        "if errorlevel 1 goto refused".to_string(),
-        "echo The install goes on in the new window.".to_string(),
-        "goto close".to_string(),
-        ":refused".to_string(),
-        "echo.".to_string(),
-        "echo Farlink was not installed: Windows did not give it administrator permission.".to_string(),
-        "echo Open the installer again and click \"Yes\" (or ask someone with an administrator account).".to_string(),
-        ":close".to_string(),
-        format!("echo This window closes by itself in {secs} seconds."),
-        format!("timeout /t {secs} >nul"),
-    ];
-    lines.join("\r\n") + "\r\n"
+    let host = server_host(server);
+    WINDOWS_CMD
+        .replace("@CHECKS@", WINDOWS_CMD_CHECKS)
+        .replace("@SERVER@", server)
+        .replace("@HOST@", &host)
+        .replace("@TOKEN@", token)
+        .replace("@FETCH@", &fetch)
+        .replace("@LOGDIR@", WINDOWS_LOG_DIR)
+        .replace("@SECS@", &WINDOWS_CLOSE_SECS.to_string())
+        .replace("@FAILED_SECS@", &WINDOWS_FAILED_SECS.to_string())
+        .replace("@EXPLAINED@", &WINDOWS_EXPLAINED.to_string())
+        .replace('\n', "\r\n")
 }
+
+/// `https://name:port/x` → `name` (for `nslookup`).
+fn server_host(server: &str) -> String {
+    let rest = server.split_once("://").map_or(server, |(_, r)| r);
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    host.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        .collect()
+}
+
+const WINDOWS_CMD: &str = r#"@echo off
+title Farlink setup
+set "SELF=%~f0"
+rem fltmc only works for an administrator.
+fltmc >nul 2>&1
+if errorlevel 1 goto elevate
+rem Program output as UTF-8, so the log reads right on any Windows language.
+chcp 65001 >nul
+set "FARLINK_INSTALL_ID=cmd-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%-%RANDOM%%RANDOM%"
+set "LOGDIR=%ProgramData%\@LOGDIR@"
+if not exist "%LOGDIR%\" mkdir "%LOGDIR%" >nul 2>&1
+set "LOG=%LOGDIR%\farlink-install-%FARLINK_INSTALL_ID%.log"
+rem windows.ps1 adds its part to the same file.
+set "FARLINK_CMD_LOG=%LOG%"
+set "CURL=%SystemRoot%\System32\curl.exe"
+if not exist "%CURL%" set "CURL="
+set "LOGURL=@SERVER@/install/@TOKEN@/log?id=%FARLINK_INSTALL_ID%&source=cmd&host=%COMPUTERNAME%&outcome="
+echo Checking this computer for the installation log...
+call :checks > "%LOG%" 2>&1
+call :send started "%LOG%"
+if not defined PS goto no_powershell
+echo Installing Farlink host...
+"%PS%" -NoProfile -ExecutionPolicy Bypass -EncodedCommand @FETCH@
+set "CODE=%ERRORLEVEL%"
+if "%CODE%"=="0" exit /b 0
+if "%CODE%"=="@EXPLAINED@" exit /b @EXPLAINED@
+call :fail "PowerShell stopped with exit code %CODE% before the install finished. Something ended it from outside, most likely an antivirus program."
+exit /b @EXPLAINED@
+
+:no_powershell
+call :fail "PowerShell could not start on this computer, so Farlink can't be installed. Most likely an antivirus program blocks it - AVG, Avast, 360 Total Security and RAV Endpoint Protection have done so. See the checks above."
+exit /b @EXPLAINED@
+
+rem Shown, added to the log, sent; the log opens in Notepad; the window waits.
+:fail
+echo.
+echo %~1
+>>"%LOG%" echo.
+>>"%LOG%" echo %~1
+>"%LOG%.end" echo %~1
+call :send failed "%LOG%.end"
+del "%LOG%.end" >nul 2>&1
+echo.
+echo Farlink was NOT installed. The log opens in Notepad: please send it to your administrator.
+echo %LOG%
+start "" notepad.exe "%LOG%"
+echo This window closes by itself in @FAILED_SECS@ seconds.
+timeout /t @FAILED_SECS@ >nul
+goto :eof
+
+rem Sends file %2 to the server's installation log, outcome %1.
+:send
+if not defined CURL goto :eof
+"%CURL%" -s -m 15 --ssl-no-revoke -o nul -H "Content-Type: text/plain; charset=utf-8" --data-binary "@%~2" "%LOGURL%%~1" >nul 2>&1
+goto :eof
+
+@CHECKS@
+:elevate
+echo Farlink needs administrator permission. Please click "Yes" in the window Windows shows now.
+rem The path goes through the environment: no quoting trouble with odd folder names.
+set "FARLINK_SETUP=%SELF%"
+powershell -NoProfile -Command "try { Start-Process -FilePath $env:FARLINK_SETUP -Verb RunAs -ErrorAction Stop } catch { exit 1 }"
+if errorlevel 1 goto refused
+echo The install goes on in the new window.
+goto close
+:refused
+echo.
+echo Farlink was not installed: Windows did not give it administrator permission.
+echo Open the installer again and click "Yes" (or ask someone with an administrator account).
+:close
+echo This window closes by itself in @SECS@ seconds.
+timeout /t @SECS@ >nul
+"#;
+
+/// `install-farlink.cmd`'s checks (`call :checks`, all output into the
+/// log): plain Windows commands only, so they work when PowerShell is
+/// blocked; ends by finding a PowerShell that starts (`PS`, empty = none).
+/// The deeper checks follow in `windows.ps1` ([`WINDOWS_CHECKS_PS`]).
+const WINDOWS_CMD_CHECKS: &str = r#":checks
+echo Farlink install %FARLINK_INSTALL_ID%: checks by install-farlink.cmd
+echo Time: %DATE% %TIME%
+echo Computer: %COMPUTERNAME%, run by %USERDOMAIN%\%USERNAME%
+echo Installer: %SELF%
+echo Downloaded from (Zone.Identifier):
+more < "%SELF%:Zone.Identifier"
+echo.
+echo --- Windows
+ver
+for %%V in (ProductName DisplayVersion CurrentBuild UBR EditionID InstallationType) do for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v %%V 2^>nul ^| findstr /i /c:"%%V"') do echo %%V: %%B
+echo Architecture: %PROCESSOR_ARCHITECTURE% %PROCESSOR_ARCHITEW6432%
+fsutil volume diskfree %SystemDrive%
+reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending" >nul 2>&1 && echo Restart pending: yes
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy" /v SkuPolicyRequired 2>nul | findstr /c:"0x1" >nul && echo Windows in S mode: yes
+echo.
+echo --- Antivirus registered with Windows Security
+if exist "%SystemRoot%\System32\wbem\wmic.exe" wmic /namespace:\\root\SecurityCenter2 path AntiVirusProduct get displayName,productState,pathToSignedReportingExe /format:list | more
+if not exist "%SystemRoot%\System32\wbem\wmic.exe" echo wmic is not on this Windows, see the PowerShell checks further down.
+echo --- Security programs installed, known names
+for %%K in ("HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" "HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall") do reg query %%K /s /v DisplayName 2>nul | findstr /i /c:"AVG" /c:"Avast" /c:"360 " /c:"McAfee" /c:"Norton" /c:"Symantec" /c:"Kaspersky" /c:"ESET" /c:"Bitdefender" /c:"Sophos" /c:"Trend Micro" /c:"Malwarebytes" /c:"Panda" /c:"Webroot" /c:"Comodo" /c:"Avira" /c:"F-Secure" /c:"G DATA" /c:"Reason" /c:"RAV " /c:"CleanPro" /c:"Total Security" /c:"Internet Security" /c:"Antivirus" /c:"Anti-Virus" /c:"Endpoint" /c:"Dr.Web" /c:"Quick Heal" /c:"ZoneAlarm"
+echo --- Security programs running, known names
+tasklist /nh /fo csv | findstr /i /c:"avg" /c:"avast" /c:"asw" /c:"360tray" /c:"360sd" /c:"360rp" /c:"zhudong" /c:"qhactive" /c:"mcshield" /c:"mfe" /c:"mcapexe" /c:"norton" /c:"ccsvchst" /c:"avp.exe" /c:"avpui" /c:"ekrn" /c:"egui" /c:"bdagent" /c:"bdservice" /c:"vsserv" /c:"sophos" /c:"savservice" /c:"mbam" /c:"psanhost" /c:"wrsa" /c:"cmdagent" /c:"avguard" /c:"avira" /c:"fsav" /c:"avkservice" /c:"rsengine" /c:"rswsc" /c:"rsclient" /c:"rav" /c:"cleanpro" /c:"msmpeng" /c:"mssense" /c:"sentinel" /c:"csfalcon" /c:"cylance"
+echo --- Windows Defender
+sc query WinDefend | findstr /i "STATE"
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /s 2>nul
+echo.
+echo --- Limits
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell" /s 2>nul
+if defined __PSLockdownPolicy echo __PSLockdownPolicy=%__PSLockdownPolicy%
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows\SrpV2" >nul 2>&1 && echo AppLocker rules: present
+reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers" >nul 2>&1 && echo Software restriction policies: present
+echo.
+echo --- Earlier Farlink
+sc query FarlinkHost
+if exist "%ProgramFiles%\Farlink\" dir /a "%ProgramFiles%\Farlink"
+if exist "%ProgramData%\Farlink\host.json" echo Settings: ProgramData\Farlink\host.json, set up before
+echo.
+echo --- Network
+netsh winhttp show proxy
+reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyEnable 2>nul
+reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyServer 2>nul
+nslookup @HOST@
+if not defined CURL echo curl.exe is not on this Windows: the server is checked by PowerShell further down.
+if defined CURL "%CURL%" -sS -m 20 -o nul -w "Server: HTTP %%{http_code} in %%{time_total} s from %%{remote_ip}\n" "@SERVER@/assets/icon.svg"
+echo.
+echo --- PowerShell, which the install needs
+set "PS="
+set "PS64=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS64=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+set "PS32=%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+echo 64-bit: %PS64%
+"%PS64%" -NoProfile -NonInteractive -Command "'starts: ' + $PSVersionTable.PSVersion + ', language mode ' + $ExecutionContext.SessionState.LanguageMode"
+if not errorlevel 1 set "PS=%PS64%"
+if defined PS goto :eof
+echo The 64-bit PowerShell did not start, exit code %ERRORLEVEL%.
+if not exist "%PS32%" goto :eof
+echo 32-bit: %PS32%
+"%PS32%" -NoProfile -NonInteractive -Command "'starts: ' + $PSVersionTable.PSVersion + ', language mode ' + $ExecutionContext.SessionState.LanguageMode"
+if errorlevel 1 echo The 32-bit PowerShell did not start either, exit code %ERRORLEVEL%.
+if not errorlevel 1 set "PS=%PS32%"
+if defined PS echo NOTE: using the 32-bit PowerShell, something blocks the 64-bit one.
+goto :eof
+"#;
 
 async fn install_linux(State(r): State<Shared>, Path(token): Path<String>) -> Response {
     if !valid_enroll(&r, &token) {
@@ -5790,6 +6140,10 @@ console.log('ok');
             .collect()
     }
 
+    fn fetch_exits_explained() -> bool {
+        windows_fetch_script("https://rd.example.com", "abc").contains("\n  exit 3\n}")
+    }
+
     #[test]
     fn install_windows_stay_open_for_at_least_a_minute() {
         let ps = windows_script("https://rd.example.com", "abc");
@@ -5798,14 +6152,112 @@ console.log('ok');
         assert!(closes.iter().all(|&s| s >= 60), "{closes:?}");
         let cmd = windows_cmd("https://rd.example.com", "abc");
         let waits = numbers_after(&cmd, "timeout /t ");
-        assert_eq!(waits, vec![60]);
-        // Every way out of the .cmd's first window passes that wait: only the
-        // elevated window (which runs PowerShell, itself waiting) leaves at once.
-        assert_eq!(cmd.matches("exit /b").count(), 1);
-        assert!(cmd.find("exit /b").unwrap() < cmd.find(":elevate").unwrap());
+        assert_eq!(waits, vec![120, 60]);
+        // The first window always ends in the wait; the elevated one leaves at
+        // once only after PowerShell ran and waited itself (success, or 3 =
+        // explained); anything else goes through `:fail`, which waits.
         assert!(cmd.trim_end().ends_with("timeout /t 60 >nul"));
+        let exits: Vec<&str> = cmd.lines().filter(|l| l.contains("exit /b")).collect();
+        assert_eq!(
+            exits,
+            [
+                "if \"%CODE%\"==\"0\" exit /b 0",
+                "if \"%CODE%\"==\"3\" exit /b 3",
+                "exit /b 3",
+                "exit /b 3",
+            ]
+        );
+        for after_fail in cmd.match_indices("\r\nexit /b 3").map(|(i, _)| i) {
+            let before = cmd[..after_fail].lines().last().unwrap();
+            assert!(before.starts_with("call :fail "), "{before}");
+        }
+        let fail = &cmd[cmd.find("\r\n:fail\r\n").unwrap()..];
+        let fail = &fail[..fail.find("goto :eof").unwrap()];
+        assert!(fail.contains("timeout /t 120"));
+        // PowerShell's own waits: Fail and the fetch wrapper both say "explained".
+        assert_eq!(ps.matches("\n  exit 3\n}").count(), 1, "Fail");
+        assert!(fetch_exits_explained());
         let fetch = windows_fetch_script("https://rd.example.com", "abc");
         assert_eq!(numbers_after(&fetch, "Start-Sleep -Seconds "), vec![60]);
+    }
+
+    #[test]
+    fn the_cmd_checks_the_computer_without_powershell_first() {
+        let cmd = windows_cmd("https://rd.example.com:8443/", "abc");
+        let checks = &cmd[cmd.find("\r\n:checks\r\n").unwrap()..cmd.find("\r\n:elevate").unwrap()];
+        // Nothing before the PowerShell test needs PowerShell (an antivirus may block it).
+        let before_ps = &checks[..checks.find("--- PowerShell").unwrap()];
+        assert!(!before_ps.to_lowercase().contains("powershell.exe"), "{before_ps}");
+        for what in [
+            "ver\r\n",
+            "SecurityCenter2 path AntiVirusProduct",
+            "/s /v DisplayName",
+            "tasklist /nh /fo csv",
+            "sc query WinDefend",
+            "Policies\\Microsoft\\Windows\\PowerShell",
+            "sc query FarlinkHost",
+            "netsh winhttp show proxy",
+            "nslookup rd.example.com\r\n",
+            "%%{http_code}",
+            "Zone.Identifier",
+        ] {
+            assert!(checks.contains(what), "{what}");
+        }
+        // The 32-bit PowerShell is the fallback (seen working when AVG blocked the 64-bit one).
+        assert!(checks.find("set \"PS=%PS64%\"").unwrap() < checks.find("set \"PS=%PS32%\"").unwrap());
+        // Checks run before the install, into the log, sent under the id windows.ps1 then uses.
+        let main = &cmd[..cmd.find("\r\n:no_powershell").unwrap()];
+        assert!(main.find("call :checks > \"%LOG%\"").unwrap() < main.find("call :send started").unwrap());
+        assert!(main.find("call :send started").unwrap() < main.find("-EncodedCommand").unwrap());
+        assert!(main.contains("if not defined PS goto no_powershell"));
+        assert!(main.contains("log?id=%FARLINK_INSTALL_ID%&source=cmd"));
+        let ps = windows_script("https://rd.example.com", "abc");
+        assert!(ps.contains("$env:FARLINK_INSTALL_ID -match '^[A-Za-z0-9-]{8,64}$'"));
+        assert!(crate::install_log::valid_id("cmd-12345-6789-01234"));
+        // One local file: windows.ps1 adds to the cmd's log.
+        assert!(ps.contains("$file = $env:FARLINK_CMD_LOG"));
+        assert!(main.contains("set \"FARLINK_CMD_LOG=%LOG%\""));
+        // Placeholders all filled, Windows line endings.
+        for left in ["@SERVER@", "@HOST@", "@TOKEN@", "@FETCH@", "@LOGDIR@", "@SECS@", "@FAILED_SECS@", "@EXPLAINED@", "@CHECKS@"] {
+            assert!(!cmd.contains(left), "{left}");
+        }
+        assert!(!cmd.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn windows_ps_checks_cover_what_got_in_the_way_before() {
+        let ps = windows_script("https://rd.example.com", "abc");
+        for what in [
+            "AntiVirusProduct",
+            "Get-MpComputerStatus",
+            "Get-MpThreatDetection",
+            "LanguageMode",
+            "Get-ExecutionPolicy -List",
+            "Uninstall\\*",
+            "$securityProcesses",
+            "Server-Certificate",
+            "DefaultWebProxy",
+            "RebootPending",
+            "Microsoft-Windows-Windows Defender/Operational",
+        ] {
+            assert!(ps.contains(what), "{what}");
+        }
+        // Checks before anything changes; the after-failure ones before the log is closed.
+        let body = &ps[ps.find("$found = @(Checks)").unwrap()..];
+        assert!(body.find("$found = @(Checks)").unwrap() < body.find("Add-MpPreference").unwrap());
+        let fail = &ps[ps.find("function Fail").unwrap()..];
+        assert!(fail.find("After-Failure").unwrap() < fail.find("Report 'failed'").unwrap());
+        // From a 32-bit PowerShell, still the real Program Files.
+        assert!(ps.contains("$env:ProgramW6432"));
+        assert!(!ps.contains("$env:ProgramFiles\\Farlink"));
+        // Braces and parentheses pair up (a cheap guard: nothing runs PowerShell here).
+        for text in [ps.as_str(), windows_fetch_script("https://rd.example.com", "abc").as_str()] {
+            for (open, close) in [('{', '}'), ('(', ')')] {
+                assert_eq!(text.matches(open).count(), text.matches(close).count(), "{open}{close}");
+            }
+        }
+        assert_eq!(server_host("https://rd.example.com:8443/x"), "rd.example.com");
+        assert_eq!(server_host("http://[::1]:8470"), "::1");
     }
 
     #[test]

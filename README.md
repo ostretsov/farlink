@@ -148,6 +148,54 @@ Open `https://remote.example.com`, sign in, copy the **Add a computer** link and
 
 The computer appears in your list within seconds. It updates itself in the background.
 
+### Windows: AVG (and other antivirus programs)
+
+AVG, Avast, 360 Total Security, RAV Endpoint Protection (Reason Cybersecurity) and similar programs can stop
+the install or the Farlink host. Signs of it:
+
+* the install window **flickers and closes** at once (PowerShell was not allowed to start),
+* the install **stops at a step** for a long time, often the firewall step (since 0.1.91 such a step is stopped
+  after 30 s and the install goes on),
+* the installation log (web admin → *Installation logs*) ends without "ok", or shows a step `FAILED`,
+* the computer never shows up, or goes offline soon after (the host program was removed).
+
+The installation log shows each step live, with its time (since 0.1.92): look there first.
+
+**What the person at the computer does (AVG AntiVirus Free):**
+
+1. **Turn the shields off for a while.** Open AVG → **Computer** → switch off **File Shield** and
+   **Behavior Shield** → choose **Stop for 1 hour**. (Or right-click the AVG icon by the clock →
+   *Protection is ON* → off → *For 1 hour*.) They turn themselves back on after the hour.
+2. **Add exceptions**, so AVG leaves Farlink alone afterwards: **Menu → Settings → General → Exceptions →
+   Add exception**, one at a time:
+   * `C:\Program Files\Farlink\*`
+   * `C:\ProgramData\Farlink\*`
+   * `C:\Users\<name>\AppData\Local\Temp\farlink-setup\*` (the installer downloads the host here first)
+   * the downloaded `install-farlink.cmd` itself, e.g. `C:\Users\<name>\Downloads\install-farlink.cmd`
+3. **Look in the quarantine**: **Menu → Quarantine**. If `farlink-host` or `install-farlink.cmd` is there,
+   restore it and add it to the exceptions. AVG's bell (top right) also says what it blocked.
+4. **Download `install-farlink.cmd` again** (a blocked one may be gone or damaged), right-click it →
+   **Run as administrator**.
+5. When the computer shows up in Farlink, the shields can go back on: the exceptions keep the host working.
+
+The full list of folders, files and programs to except, for the host and the app, in any antivirus:
+[ANTIVIRUS.md](ANTIVIRUS.md).
+
+**More than one antivirus.** Windows → *Settings → Apps → Installed apps*: search for `security`, `360`,
+`cyber`, `McAfee`, `Norton`, `antivirus`. Programs that came with other downloads (360 Total Security, CleanPro,
+RAV Endpoint Protection) or a preinstalled McAfee trial fight each other and block normal Windows programs.
+Keep **one** antivirus (or none: Windows Defender then switches itself back on) and uninstall the rest,
+choosing *Uninstall / Remove* whenever the uninstaller offers to keep it. **Before the restart** that follows,
+make sure the BitLocker recovery key is at hand (aka.ms/myrecoverykey, the Microsoft account of the PC):
+removing security programs can make BitLocker ask for it.
+
+**Still flickers?** Check whether PowerShell may start at all: Start → type `cmd` → right-click *Command
+Prompt* → *Run as administrator*, then run `powershell -NoProfile -Command "echo hello"`. "Access is denied"
+means something (usually one of the programs above) blocks the 64-bit PowerShell, which the installer needs;
+remove that program. (Seen on a PC with AVG + 360 + RAV: the 32-bit
+`C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe` still worked.) With PowerShell blocked the host
+also can't read disk health, which uses PowerShell.
+
 ### Linux: the sign-in screen
 
 Since 0.1.45 the Linux host is a root system service (`farlink-host.service` in `/etc/systemd/system`)
