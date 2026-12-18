@@ -2020,16 +2020,82 @@ report started "$LOG"
 {{ ( main ); echo $? > "$LOG.status"; }} 2>&1 | tee -a "$LOG"
 STATUS=$(cat "$LOG.status" 2>/dev/null || echo 1)
 if [ "$STATUS" = 0 ]; then report ok "$LOG"; else report failed "$LOG"; fi
+# A copy stays here (install token blanked), easy to send when something failed.
+KEEP="${{HOME:-/tmp}}/farlink-install-$(date +%Y-%m-%d_%H-%M-%S).log"
+sed "s/$TOKEN/<install-token>/g" "$LOG" > "$KEEP" 2>/dev/null || KEEP=
 rm -f "$LOG" "$LOG.status"
+if [ "$STATUS" != 0 ]; then
+  echo
+  echo "Farlink was NOT installed. Your administrator can see what went wrong in the Farlink installation logs."
+  if [ -n "$KEEP" ]; then
+    echo "The whole log is in $KEEP - send it to your administrator."
+    # Open it in a text editor when this is the person's own desktop.
+    if [ "$(id -u)" -ne 0 ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && command -v xdg-open >/dev/null 2>&1; then
+      xdg-open "$KEEP" >/dev/null 2>&1 &
+    fi
+  fi
+elif [ -n "$KEEP" ]; then
+  echo "Installation log: $KEEP"
+fi
 exit "$STATUS"
 "#
     )
 }
 
+/// Where the Windows install keeps its logs (install token blanked): one
+/// file per install, the newest `WINDOWS_LOGS_KEPT`, readable by
+/// administrators once the host is installed (the folder's rights).
+const WINDOWS_LOG_DIR: &str = r"Farlink\install-logs";
+const WINDOWS_LOGS_KEPT: usize = 20;
+/// No install window closes sooner than this after its last words.
+const WINDOWS_CLOSE_SECS: u32 = 60;
+
+/// The PowerShell that fetches and runs `windows.ps1` in an elevated window
+/// (from `install-farlink.cmd`, or `windows.ps1` asking for administrator
+/// permission). When even that fails (relay unreachable, the script cut off),
+/// the error is shown, kept as a log, opened in Notepad, and the window stays
+/// for [`WINDOWS_CLOSE_SECS`] instead of vanishing.
+pub fn windows_fetch_script(server: &str, token: &str) -> String {
+    let mark = crate::install_log::TOKEN_MARK;
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+try {{
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  iex (irm '{server}/install/{token}/windows.ps1')
+}} catch {{
+  $text = ("Farlink install on $env:COMPUTERNAME ($([Environment]::OSVersion.VersionString)), " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "`r`n" +
+    "Could not get or start the installer from {server}: $($_.Exception.Message)`r`n$($_.InvocationInfo.PositionMessage)").Replace('{token}', '{mark}')
+  Write-Host ''
+  Write-Host $text -ForegroundColor Red
+  Write-Host ''
+  Write-Host 'Farlink was NOT installed.'
+  try {{
+    $dir = Join-Path $env:ProgramData '{dir}'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir ('farlink-install-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.log')
+    Set-Content -Path $file -Value $text -Encoding UTF8 -ErrorAction Stop
+    Write-Host "The log opens in Notepad ($file): please send it to your administrator."
+    Start-Process notepad.exe -ArgumentList "`"$file`""
+  }} catch {{ }}
+  Write-Host 'This window closes by itself in {secs} seconds.'
+  Start-Sleep -Seconds {secs}
+  exit 1
+}}
+"#,
+        dir = WINDOWS_LOG_DIR,
+        secs = WINDOWS_CLOSE_SECS,
+    )
+}
+
 pub fn windows_script(server: &str, token: &str) -> String {
+    let elevated = crate::shell::powershell_encoded(&windows_fetch_script(server, token));
+    let mark = crate::install_log::TOKEN_MARK;
+    let (dir, kept, secs) = (WINDOWS_LOG_DIR, WINDOWS_LOGS_KEPT, WINDOWS_CLOSE_SECS);
     format!(
         r#"# Farlink host installer for Windows 10/11 and Windows Server 2016+.
-# What it shows is also sent to the server as this computer's installation log.
+# What it shows is also sent to the server as this computer's installation log,
+# and kept on this computer in <ProgramData>\{dir} (opened in Notepad when
+# the install fails, so it is easy to send).
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $server = '{server}'
@@ -2049,6 +2115,7 @@ try {{
     [void][FarlinkSetup.Console]::SetConsoleMode($in, [uint32](($mode -bor 0x80) -bxor ($mode -band 0x40)))
   }}
 }} catch {{ }}
+# Never shorter than {secs} s: time to read what happened.
 function Close-Later($seconds) {{
   Write-Host "This window closes by itself in $seconds seconds."
   Start-Sleep -Seconds $seconds
@@ -2056,19 +2123,24 @@ function Close-Later($seconds) {{
 $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
   Write-Host 'Farlink needs administrator permission. Please click "Yes" in the window Windows shows now.'
-  $cmd = "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm '$server/install/$token/windows.ps1')"
   try {{
-    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`"" -ErrorAction Stop
+    # Encoded: the elevated window fetches and runs this script, and stays
+    # open with the error if even that fails.
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand {elevated}" -ErrorAction Stop
+    Write-Host 'The install goes on in the new window.'
   }} catch {{
     Write-Host ''
     Write-Host 'Farlink was not installed: Windows did not give it administrator permission.' -ForegroundColor Red
     Write-Host 'Run the installer again and click "Yes" (or ask someone with an administrator account).'
-    Close-Later 30
+    Close-Later {secs}
   }}
   return
 }}
 $id = [guid]::NewGuid().ToString()
 $log = Join-Path $env:TEMP "farlink-install-$id.log"
+$logDir = Join-Path $env:ProgramData '{dir}'
+# Shared with the functions below whatever scope this runs in (iex).
+$state = @{{ kept = $null }}
 function Send-Log($outcome, $text, $timeout = 15) {{
   try {{
     $url = "$server/install/$token/log?id=$id&source=script&outcome=$outcome&host=" + [uri]::EscapeDataString($env:COMPUTERNAME)
@@ -2084,76 +2156,107 @@ function Progress($text) {{
 function Took($since) {{
   "$([math]::Round(((Get-Date) - $since).TotalSeconds, 1)) s"
 }}
+# Ends the log: kept on this computer (install token blanked, the newest
+# {kept}), then sent to the server.
 function Report($outcome) {{
   try {{ Stop-Transcript | Out-Null }} catch {{ }}
   $text = ''
   try {{ $text = Get-Content -Raw -Path $log -ErrorAction Stop }} catch {{ }}
+  $text = ([string]$text).Replace($token, '{mark}')
+  try {{
+    New-Item -ItemType Directory -Force $logDir | Out-Null
+    $file = Join-Path $logDir ('farlink-install-' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss') + '.log')
+    Set-Content -Path $file -Value $text -Encoding UTF8 -ErrorAction Stop
+    $state.kept = $file
+    Get-ChildItem $logDir -Filter 'farlink-install-*.log' | Sort-Object LastWriteTime -Descending |
+      Select-Object -Skip {kept} | Remove-Item -ErrorAction SilentlyContinue
+  }} catch {{ }}
   Send-Log $outcome $text
-  Remove-Item $log -ErrorAction SilentlyContinue
+  if ($state.kept) {{
+    Remove-Item $log -ErrorAction SilentlyContinue
+  }} elseif (Test-Path $log) {{
+    $state.kept = $log
+  }}
 }}
 function Fail($msg) {{
   Write-Host ''
   Write-Host $msg -ForegroundColor Red
   Write-Host ''
   Report 'failed'
-  Write-Host 'Your administrator can see what went wrong in the Farlink installation logs.'
+  Write-Host 'Farlink was NOT installed. Your administrator can see what went wrong in the Farlink installation logs.'
+  if ($state.kept) {{
+    Write-Host "The whole log opens in Notepad ($($state.kept)): please send it to your administrator."
+    try {{ Start-Process notepad.exe -ArgumentList "`"$($state.kept)`"" }} catch {{ }}
+  }}
   Close-Later 120
   exit 1
 }}
 Send-Log 'started' "Install started on $env:COMPUTERNAME by $env:USERDOMAIN\$env:USERNAME"
 try {{ Start-Transcript -Path $log -Force | Out-Null }} catch {{ }}
-Write-Host "Farlink install $id on $env:COMPUTERNAME ($([Environment]::OSVersion.VersionString)), run by $env:USERDOMAIN\$env:USERNAME"
-# Windows Defender often flags new, unsigned remote-control programs. Allow
-# the Farlink folders (and a private download folder) before downloading.
-$dl = Join-Path $env:TEMP 'farlink-setup'
-$allowed = @("$env:ProgramFiles\Farlink", "$env:ProgramData\Farlink", $dl)
-Progress 'Adding Windows Defender exclusions...'
-$t = Get-Date
 try {{
-  Add-MpPreference -ExclusionPath $allowed -ErrorAction Stop
-  Progress "  done in $(Took $t)"
-}} catch {{ Progress "  Note: could not add Windows Defender exclusions after $(Took $t) ($($_.Exception.Message))." }}
-New-Item -ItemType Directory -Force $dl | Out-Null
-$tmp = Join-Path $dl 'farlink-host-setup.exe'
-Progress 'Downloading the Farlink host...'
-$t = Get-Date
-try {{
-  Invoke-WebRequest -UseBasicParsing -Uri "$server/download/x86_64-pc-windows-gnu/farlink-host.exe" -OutFile $tmp
+  Write-Host "Farlink install $id on $env:COMPUTERNAME ($([Environment]::OSVersion.VersionString)), run by $env:USERDOMAIN\$env:USERNAME"
+  # Windows Defender often flags new, unsigned remote-control programs. Allow
+  # the Farlink folders (and a private download folder) before downloading.
+  $dl = Join-Path $env:TEMP 'farlink-setup'
+  $allowed = @("$env:ProgramFiles\Farlink", "$env:ProgramData\Farlink", $dl)
+  Progress 'Adding Windows Defender exclusions...'
+  $t = Get-Date
+  try {{
+    Add-MpPreference -ExclusionPath $allowed -ErrorAction Stop
+    Progress "  done in $(Took $t)"
+  }} catch {{ Progress "  Note: could not add Windows Defender exclusions after $(Took $t) ($($_.Exception.Message))." }}
+  New-Item -ItemType Directory -Force $dl | Out-Null
+  $tmp = Join-Path $dl 'farlink-host-setup.exe'
+  Progress 'Downloading the Farlink host...'
+  $t = Get-Date
+  try {{
+    Invoke-WebRequest -UseBasicParsing -Uri "$server/download/x86_64-pc-windows-gnu/farlink-host.exe" -OutFile $tmp
+  }} catch {{
+    Fail "Could not download the Farlink host from $server after $(Took $t): $($_.Exception.Message)"
+  }}
+  Progress "  downloaded $([math]::Round((Get-Item $tmp).Length / 1MB, 1)) MB in $(Took $t)"
+  Start-Sleep -Seconds 2
+  if (-not (Test-Path $tmp)) {{
+    Fail ("The downloaded host disappeared - most likely your antivirus (Windows Defender) removed it.`n" +
+          "Open Windows Security > Virus & threat protection > Protection history, allow 'farlink-host', then run this install link again.")
+  }}
+  # The host sends its own steps and output to the same log (--install-id).
+  # Its output goes through PowerShell so the local log has it too (the
+  # transcript misses what programs print straight to the console).
+  Progress 'Starting the host installer (its steps follow)...'
+  $t = Get-Date
+  $ErrorActionPreference = 'Continue'
+  & $tmp install --server $server --token $token --install-id $id 2>&1 | ForEach-Object {{ Write-Host "$_" }}
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Progress "Host installer finished (exit code $code) after $(Took $t)."
+  Remove-Item $tmp -ErrorAction SilentlyContinue
+  try {{ Remove-MpPreference -ExclusionPath $dl -ErrorAction Stop }} catch {{ }}
+  if ($code -ne 0) {{
+    Fail "The Farlink installer failed (exit code $code). See the messages above."
+  }}
+  if (-not (Get-Service FarlinkHost -ErrorAction SilentlyContinue)) {{
+    Fail ("The Farlink service was not installed - most likely your antivirus removed the program.`n" +
+          "Check Windows Security > Protection history, allow 'farlink-host', then run this install link again.")
+  }}
 }} catch {{
-  Fail "Could not download the Farlink host from $server after $(Took $t): $($_.Exception.Message)"
-}}
-Progress "  downloaded $([math]::Round((Get-Item $tmp).Length / 1MB, 1)) MB in $(Took $t)"
-Start-Sleep -Seconds 2
-if (-not (Test-Path $tmp)) {{
-  Fail ("The downloaded host disappeared - most likely your antivirus (Windows Defender) removed it.`n" +
-        "Open Windows Security > Virus & threat protection > Protection history, allow 'farlink-host', then run this install link again.")
-}}
-# The host sends its own steps and output to the same log (--install-id).
-Progress 'Starting the host installer (its steps follow)...'
-$t = Get-Date
-& $tmp install --server $server --token $token --install-id $id
-$code = $LASTEXITCODE
-Progress "Host installer finished (exit code $code) after $(Took $t)."
-Remove-Item $tmp -ErrorAction SilentlyContinue
-try {{ Remove-MpPreference -ExclusionPath $dl -ErrorAction Stop }} catch {{ }}
-if ($code -ne 0) {{
-  Fail "The Farlink installer failed (exit code $code). See the messages above."
-}}
-if (-not (Get-Service FarlinkHost -ErrorAction SilentlyContinue)) {{
-  Fail ("The Farlink service was not installed - most likely your antivirus removed the program.`n" +
-        "Check Windows Security > Protection history, allow 'farlink-host', then run this install link again.")
+  Fail "Unexpected error: $($_.Exception.Message)`n$($_.InvocationInfo.PositionMessage)"
 }}
 Write-Host 'Done. This computer now appears in your Farlink list.' -ForegroundColor Green
 Report 'ok'
-Close-Later 5
+if ($state.kept) {{ Write-Host "Installation log: $($state.kept)" }}
+Close-Later {secs}
 "#
     )
 }
 
 /// The downloadable `install-farlink.cmd`: asks for administrator permission
-/// itself (UAC) and runs the whole install in that one elevated window, which
-/// closes by itself. Nothing waits for a key (no `pause`).
+/// itself (UAC) and runs the whole install in that one elevated window.
+/// Nothing waits for a key (no `pause`), and no window closes sooner than
+/// [`WINDOWS_CLOSE_SECS`] after its last words.
 pub fn windows_cmd(server: &str, token: &str) -> String {
+    let secs = WINDOWS_CLOSE_SECS;
+    let fetch = crate::shell::powershell_encoded(&windows_fetch_script(server, token));
     let lines = [
         "@echo off".to_string(),
         "title Farlink setup".to_string(),
@@ -2161,21 +2264,24 @@ pub fn windows_cmd(server: &str, token: &str) -> String {
         "fltmc >nul 2>&1".to_string(),
         "if errorlevel 1 goto elevate".to_string(),
         "echo Installing Farlink host...".to_string(),
-        format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm '{server}/install/{token}/windows.ps1')\""
-        ),
+        // Fetches and runs `windows.ps1` (see `windows_fetch_script`).
+        format!("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {fetch}"),
         "exit /b".to_string(),
         ":elevate".to_string(),
         "echo Farlink needs administrator permission. Please click \"Yes\" in the window Windows shows now.".to_string(),
         // The path goes through the environment: no quoting trouble with odd folder names.
         "set \"FARLINK_SETUP=%~f0\"".to_string(),
         "powershell -NoProfile -Command \"try { Start-Process -FilePath $env:FARLINK_SETUP -Verb RunAs -ErrorAction Stop } catch { exit 1 }\"".to_string(),
-        "if not errorlevel 1 exit /b".to_string(),
+        "if errorlevel 1 goto refused".to_string(),
+        "echo The install goes on in the new window.".to_string(),
+        "goto close".to_string(),
+        ":refused".to_string(),
         "echo.".to_string(),
         "echo Farlink was not installed: Windows did not give it administrator permission.".to_string(),
         "echo Open the installer again and click \"Yes\" (or ask someone with an administrator account).".to_string(),
-        "echo This window closes by itself in 30 seconds.".to_string(),
-        "timeout /t 30 >nul".to_string(),
+        ":close".to_string(),
+        format!("echo This window closes by itself in {secs} seconds."),
+        format!("timeout /t {secs} >nul"),
     ];
     lines.join("\r\n") + "\r\n"
 }
@@ -5615,7 +5721,14 @@ console.log('ok');
             "does not claim success when the installer failed"
         );
         assert!(ps.find("Done.").unwrap() > ps.find("Get-Service FarlinkHost").unwrap());
-        assert!(windows_cmd("https://x.y", "t").contains("https://x.y/install/t/windows.ps1"));
+        let fetch = windows_fetch_script("https://x.y", "t");
+        assert!(fetch.contains("iex (irm 'https://x.y/install/t/windows.ps1')"));
+        let encoded = crate::shell::powershell_encoded(&fetch);
+        assert!(windows_cmd("https://x.y", "t").contains(&encoded));
+        assert!(
+            windows_script("https://x.y", "t").contains(&encoded),
+            "the elevated window runs the same"
+        );
     }
 
     #[test]
@@ -5639,26 +5752,89 @@ console.log('ok');
 
     #[test]
     fn windows_install_never_waits_for_a_key() {
-        let ps = windows_script("https://rd.example.com", "abc");
-        let cmd = windows_cmd("https://rd.example.com", "abc");
+        let encoded =
+            crate::shell::powershell_encoded(&windows_fetch_script("https://rd.example.com", "abc"));
+        // The encoded payload is checked as text (`fetch`), not as base64.
+        let ps = windows_script("https://rd.example.com", "abc").replace(&encoded, "");
+        let cmd = windows_cmd("https://rd.example.com", "abc").replace(&encoded, "");
+        let fetch = windows_fetch_script("https://rd.example.com", "abc");
         for bad in ["Read-Host", "ReadKey", "pause", "Pause"] {
             assert!(!ps.contains(bad), "script waits for input: {bad}");
             assert!(!cmd.contains(bad), "cmd waits for input: {bad}");
+            assert!(!fetch.contains(bad), "fetch waits for input: {bad}");
         }
         // A click into the window must not freeze the install (QuickEdit).
         assert!(ps.contains("SetConsoleMode"));
         assert!(ps.find("SetConsoleMode").unwrap() < ps.find("RunAs").unwrap());
         // The .cmd asks for administrator rights itself and runs the install only when it has them.
-        assert!(cmd.find("fltmc").unwrap() < cmd.find("windows.ps1").unwrap());
+        assert!(cmd.find("fltmc").unwrap() < cmd.find("-EncodedCommand").unwrap());
         assert!(cmd.contains("-Verb RunAs"));
         assert!(
-            cmd.contains("timeout /t 30"),
+            cmd.find("goto refused").unwrap() < cmd.find("Windows did not give it").unwrap(),
             "a refused UAC prompt is explained, then closes"
         );
         assert!(
             !cmd.replace("\r\n", "").contains('\n'),
             "Windows line endings"
         );
+    }
+
+    /// Every number after `word` in `text`.
+    fn numbers_after(text: &str, word: &str) -> Vec<u32> {
+        text.match_indices(word)
+            .filter_map(|(i, _)| {
+                let rest = &text[i + word.len()..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse().ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn install_windows_stay_open_for_at_least_a_minute() {
+        let ps = windows_script("https://rd.example.com", "abc");
+        let closes = numbers_after(&ps, "Close-Later ");
+        assert!(closes.len() >= 3, "{closes:?}");
+        assert!(closes.iter().all(|&s| s >= 60), "{closes:?}");
+        let cmd = windows_cmd("https://rd.example.com", "abc");
+        let waits = numbers_after(&cmd, "timeout /t ");
+        assert_eq!(waits, vec![60]);
+        // Every way out of the .cmd's first window passes that wait: only the
+        // elevated window (which runs PowerShell, itself waiting) leaves at once.
+        assert_eq!(cmd.matches("exit /b").count(), 1);
+        assert!(cmd.find("exit /b").unwrap() < cmd.find(":elevate").unwrap());
+        assert!(cmd.trim_end().ends_with("timeout /t 60 >nul"));
+        let fetch = windows_fetch_script("https://rd.example.com", "abc");
+        assert_eq!(numbers_after(&fetch, "Start-Sleep -Seconds "), vec![60]);
+    }
+
+    #[test]
+    fn install_logs_are_kept_and_opened_when_the_install_fails() {
+        let ps = windows_script("https://rd.example.com", "abc");
+        // Kept on the computer with the install token blanked, the newest few.
+        let report = &ps[ps.find("function Report").unwrap()..ps.find("function Fail").unwrap()];
+        assert!(report.contains("Replace($token, '<install-token>')"));
+        assert!(report.find("Replace(").unwrap() < report.find("Set-Content").unwrap());
+        assert!(ps.contains(r"$logDir = Join-Path $env:ProgramData 'Farlink\install-logs'"));
+        assert!(report.contains("-Skip 20"));
+        // A failure opens it in Notepad, after the log is complete.
+        let fail = &ps[ps.find("function Fail").unwrap()..];
+        assert!(fail.find("Report 'failed'").unwrap() < fail.find("notepad.exe").unwrap());
+        assert!(fail.find("notepad.exe").unwrap() < fail.find("Close-Later").unwrap());
+        // Unexpected errors end in Fail too, not in a vanishing window.
+        assert!(ps.contains("Fail \"Unexpected error:"));
+        // The host installer's own output reaches the local log.
+        assert!(ps.contains("--install-id $id 2>&1 | ForEach-Object { Write-Host \"$_\" }"));
+        // Even fetching the script failing leaves a log in Notepad.
+        let fetch = windows_fetch_script("https://rd.example.com", "abc");
+        assert!(fetch.contains("notepad.exe"));
+        assert!(fetch.contains(".Replace('abc', '<install-token>')"));
+        assert!(fetch.find("notepad.exe").unwrap() < fetch.find("Start-Sleep").unwrap());
+        // Linux keeps a copy too, token blanked, and says where.
+        let sh = linux_script("https://rd.example.com", "abc");
+        assert!(sh.contains("sed \"s/$TOKEN/<install-token>/g\" \"$LOG\" > \"$KEEP\""));
+        assert!(sh.find("> \"$KEEP\"").unwrap() < sh.find("rm -f \"$LOG\"").unwrap());
+        assert!(sh.contains("send it to your administrator"));
     }
 
     #[test]
