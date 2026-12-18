@@ -153,7 +153,11 @@ fn style(ctx: &egui::Context) {
     ] {
         w.corner_radius = CornerRadius::same(7);
     }
-    ctx.set_visuals(v);
+    // Always dark, whatever the system's theme: egui follows a light Windows
+    // theme by default, and `set_visuals` alone styles only the theme active
+    // at that moment, so buttons and headings came out light on Windows.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|s| s.visuals = v.clone());
     // All text 20% bigger: scaling the fonts themselves also covers every
     // hard-coded `.size(..)` / `FontId`, and leaves the remote picture alone.
     let mut fonts = egui::FontDefinitions::default();
@@ -161,7 +165,7 @@ fn style(ctx: &egui::Context) {
         Arc::make_mut(data).tweak.scale *= TEXT_SCALE;
     }
     ctx.set_fonts(fonts);
-    ctx.global_style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = Vec2::new(8.0, 7.0);
         s.spacing.button_padding = Vec2::new(11.0, 5.0);
         s.spacing.interact_size.y = 26.0;
@@ -9553,6 +9557,36 @@ mod tests {
             path.y < bar.top() && bar.bottom() < first.y,
             "path {path:?}, bar {bar:?}, list {first:?}"
         );
+    }
+
+    #[test]
+    fn the_app_stays_dark_on_a_light_system_theme() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        for system in [egui::Theme::Light, egui::Theme::Dark] {
+            let input = egui::RawInput {
+                system_theme: Some(system),
+                ..Default::default()
+            };
+            let mut seen = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let v = ui.visuals();
+                seen = Some((
+                    v.dark_mode,
+                    v.panel_fill,
+                    v.override_text_color,
+                    v.widgets.inactive.weak_bg_fill,
+                    ui.spacing().item_spacing,
+                ));
+            });
+            out.textures_delta.clear();
+            assert_eq!(ctx.theme(), egui::Theme::Dark, "system theme {system:?}");
+            assert_eq!(
+                seen,
+                Some((true, PANEL, Some(TEXT), PANEL2, Vec2::new(8.0, 7.0))),
+                "system theme {system:?}"
+            );
+        }
     }
 
     #[test]
