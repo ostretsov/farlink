@@ -30,6 +30,11 @@
       <button class="small" onclick="rotate()" title="Old install links stop working">New link</button></div>
   </div>
 
+  <div class="card admin-only asking hidden" id="askCard">
+    <h2>Asking for access <small>users see their computers only while you let them, for up to 12 hours</small></h2>
+    <table><tbody id="asking"></tbody></table>
+  </div>
+
   <div class="card admin-only announce hidden" id="annCard" data-page="/">
     <h2>Message for everyone <small id="annAge"></small><span class="spacer"></span>
       <button class="small" onclick="openAnnounce(true)" title="Send a changed message: everyone has to read and confirm it again">Change…</button>
@@ -58,7 +63,7 @@
 
   <div class="card admin-only" data-page="/users">
     <h2>Users <small>administrators manage everything; users only reach the computers you give them, with no technical details</small><span class="spacer"></span><button class="small primary" onclick="openUser()">Add user</button></h2>
-    <table><thead><tr><th>Name</th><th>Sign-in</th><th>Role</th><th>Computers</th><th>Personal install link</th><th></th></tr></thead><tbody id="users"></tbody></table>
+    <table><thead><tr><th>Name</th><th>Sign-in</th><th>Role</th><th>Computers</th><th>Access</th><th>Personal install link</th><th></th></tr></thead><tbody id="users"></tbody></table>
   </div>
 
   <div class="grid2 admin-only" data-page="/users">

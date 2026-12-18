@@ -643,6 +643,11 @@ async fn people_cannot_use_mcp() {
             .header("Authorization", &format!("Bearer {admin}"))
             .send_json(json!({"users": [anna["id"]]}))
             .unwrap();
+        // ...and she is let in right now.
+        ureq::post(&format!("{base}/api/users/{}/access", anna["id"].as_str().unwrap()))
+            .header("Authorization", &format!("Bearer {admin}"))
+            .send_json(json!({"hours": 12}))
+            .unwrap();
         let only_admins = farlink::server::MCP_ADMINS_ONLY;
 
         // `farlink mcp` itself says no, with a password or a saved sign-in.

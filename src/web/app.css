@@ -281,3 +281,4 @@ main.install.narrow { max-width: 760px; }
 .install .facts { margin: 0 0 10px; padding-left: 22px; line-height: 1.6; max-width: 80ch; }
 .install .facts li { margin-bottom: 4px; }
 .side .notice { border: 1px solid color-mix(in srgb, var(--accent2) 70%, transparent); border-radius: 10px; padding: 12px 14px; }
+.card.asking { border-color: #5b4a24; }

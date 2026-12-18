@@ -354,6 +354,24 @@ impl Api {
             .unwrap_or_default())
     }
 
+    /// A person asks the administrators to let them use their computers;
+    /// returns when the request was made (unix seconds).
+    pub fn ask_access(&self) -> Result<u64> {
+        let v = self.post_reading_error("/api/access/ask")?;
+        Ok(v["access_asked"].as_u64().unwrap_or_default())
+    }
+
+    /// Let a person use their computers for `hours` (1, 3, 6 or 12), or take
+    /// it away / turn their request down (0); administrators only. Returns
+    /// until when (0 = no access).
+    pub fn set_user_access(&self, user_id: &str, hours: u64) -> Result<u64> {
+        let v = self.post_json_reading_error(
+            &format!("/api/users/{}/access", url_encode(user_id)),
+            Some(serde_json::json!({ "hours": hours })),
+        )?;
+        Ok(v["access_until"].as_u64().unwrap_or_default())
+    }
+
     /// Restart or switch off a computer (administrator only); returns once
     /// its helper took the order.
     pub fn power(&self, machine_id: &str, action: crate::proto::PowerAction) -> Result<()> {

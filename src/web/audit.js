@@ -111,6 +111,9 @@ function describe(e) {
     case 'admin_password': return ['Changed password', 'view', 'of the built-in admin'];
     case 'admin_off': return [e.on ? 'Built-in admin on' : 'Built-in admin off', e.on ? 'view' : 'bad', e.on ? 'with a new password' : 'nobody can sign in as admin'];
     case 'account_computers': return ['Gave computers', '', `${account(e)}: ${e.computers ? esc(e.computers) : 'none'}`];
+    case 'access_asked': return ['Asked for access', 'view', 'to their computers'];
+    case 'access_given': return ['Gave access', 'ctrl', `${account(e)} for ${plural(e.hours || 0, 'hour')}${e.until ? ', until ' + esc(new Date(e.until * 1000).toLocaleString()) : ''}`];
+    case 'access_taken': return [e.declined ? 'Turned access down' : 'Took access away', 'bad', account(e)];
     case 'computer_users': return ['Who may use it', '', e.users ? esc(e.users) : 'administrators only'];
     default: {
       const known = ['ts', 'event', 'machine', 'computer', 'session', 'role', 'user', 'client', 'ip'];

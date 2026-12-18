@@ -1392,6 +1392,8 @@ pub fn router(relay: Shared) -> Router {
         .route("/api/users/{id}/password", post(api_user_password))
         .route("/api/users/{id}/role", post(api_user_role))
         .route("/api/users/{id}/machines", post(api_user_machines))
+        .route("/api/users/{id}/access", post(api_user_access))
+        .route("/api/access/ask", post(api_ask_access))
         .route("/api/grants", post(api_create_grant))
         .route("/api/grants/{token}", delete(api_revoke))
         .route("/api/sessions/{id}/end", post(api_end_session))
@@ -1597,6 +1599,7 @@ pub fn spawn_housekeeping(relay: Shared) {
             tick.tick().await;
             n += 1;
             relay.expire_sessions();
+            kill_lost_access(&relay);
             if n.is_multiple_of(360) {
                 relay.with_store(|s| s.prune(now_secs()));
             }
@@ -3214,6 +3217,13 @@ pub struct UserView {
     pub install_url: String,
     /// Ids of the computers given to them (administrators reach every one).
     pub machines: Vec<String>,
+    /// A user may use their computers until then (unix seconds, 0 = not let
+    /// in; see `Store::set_user_access`).
+    #[serde(default)]
+    pub access_until: u64,
+    /// When they asked for access (0 = not asking).
+    #[serde(default)]
+    pub access_asked: u64,
 }
 
 fn user_role() -> String {
@@ -3274,6 +3284,22 @@ pub struct Overview {
     /// (admin only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub announcement: Option<AnnouncementView>,
+    /// A user's own access window: their computers are listed only until
+    /// then (unix seconds, 0 = not let in; user only).
+    #[serde(default)]
+    pub access_until: u64,
+    /// When the user asked an administrator for access (0 = not asking;
+    /// user only).
+    #[serde(default)]
+    pub access_asked: u64,
+}
+
+impl Overview {
+    /// A user signed in but not let in by an administrator right now: no
+    /// computers are listed, they should ask for access.
+    pub fn needs_access(&self) -> bool {
+        self.role == "user" && self.now >= self.access_until
+    }
 }
 
 /// The message for everyone as administrators see it.
@@ -3327,8 +3353,21 @@ pub fn overview_for(r: &Relay, who: &Who) -> Overview {
         o.user_id = id.clone();
     }
     if let Who::User(uid) = who {
-        let name = r.read_store(|s| s.display_name(who));
+        let (name, until, asked) = r.read_store(|s| {
+            let u = s.users.get(uid);
+            (
+                s.display_name(who),
+                u.map_or(0, |u| u.access_until),
+                u.map_or(0, |u| u.access_asked),
+            )
+        });
         only_for_user(&mut o, uid, name);
+        o.access_until = until;
+        o.access_asked = asked;
+        if o.needs_access() {
+            // Their computers stay hidden until an administrator lets them in.
+            o.machines.clear();
+        }
     }
     o
 }
@@ -3481,6 +3520,8 @@ pub fn overview(r: &Relay) -> Overview {
                 role: u.role.as_str().into(),
                 install_url: format!("{base}/install/{}", u.enroll_token),
                 machines: s.machines_of(&u.id),
+                access_until: u.access_until,
+                access_asked: u.access_asked,
             })
             .collect();
         users.sort_by_key(|u| u.name.to_lowercase());
@@ -3532,6 +3573,8 @@ pub fn overview(r: &Relay) -> Overview {
         tags: r.read_store(|s| s.sorted_tags()),
         admin_off: r.read_store(|s| s.admin_off),
         announcement: r.read_store(announcement_view),
+        access_until: 0,
+        access_asked: 0,
     }
 }
 
@@ -3857,27 +3900,119 @@ async fn api_user_role(
     }
 }
 
-/// Disconnect users from the computers they may no longer reach.
-fn kill_lost_access(r: &Relay) {
-    let reach: Vec<(String, String)> = r.read_store(|s| {
-        s.users
-            .values()
-            .filter(|u| u.role == Role::User)
-            .flat_map(|u| s.machines_of(&u.id).into_iter().map(|m| (u.id.clone(), m)))
+/// Disconnect users from the computers they may no longer reach: taken
+/// away, or their access window is over (checked by the housekeeping too).
+pub fn kill_lost_access(r: &Relay) {
+    let now = now_secs();
+    // (user, machine) → why they may not, for users' sessions only.
+    let lost: Vec<(String, String, &'static str)> = r.read_store(|s| {
+        r.session_list()
+            .into_iter()
+            .filter_map(|v| {
+                let u = s.users.get(v.user.as_deref()?)?;
+                if u.role != Role::User {
+                    return None;
+                }
+                let why = if !u.access_open(now) {
+                    ACCESS_ENDED
+                } else if !s.can_access(&Who::User(u.id.clone()), &v.machine_id, now) {
+                    "You can't use this computer any more"
+                } else {
+                    return None;
+                };
+                Some((u.id.clone(), v.machine_id, why))
+            })
             .collect()
     });
-    let users = r.read_store(|s| {
-        s.users
-            .values()
-            .filter(|u| u.role == Role::User)
-            .map(|u| u.id.clone())
-            .collect::<Vec<_>>()
-    });
-    r.kill_sessions("You can't use this computer any more", |s| {
-        s.user.as_ref().is_some_and(|u| {
-            users.contains(u) && !reach.iter().any(|(ru, m)| ru == u && *m == s.machine_id)
-        })
-    });
+    for why in [ACCESS_ENDED, "You can't use this computer any more"] {
+        r.kill_sessions(why, |v| {
+            lost.iter().any(|(u, m, w)| {
+                *w == why && v.user.as_deref() == Some(u.as_str()) && v.machine_id == *m
+            })
+        });
+    }
+}
+
+/// What a user is told when their access window closes.
+pub const ACCESS_ENDED: &str =
+    "Your access time is over. Ask an administrator to let you in again.";
+
+#[derive(Deserialize)]
+struct AccessReq {
+    /// 1, 3, 6 or 12 (`grants::ACCESS_HOURS`); 0 = take access away / turn
+    /// the request down.
+    hours: u64,
+}
+
+/// Let a user use their computers for some hours, or take it away
+/// (administrators).
+async fn api_user_access(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<AccessReq>,
+) -> Response {
+    if !is_admin(&r, &headers) {
+        return unauthorized();
+    }
+    let now = now_secs();
+    let before = r.read_store(|s| s.users.get(&id).map(|u| (u.access_open(now), u.access_asked)));
+    match r.with_store(|s| s.set_user_access(&id, req.hours, now)) {
+        Ok(until) => {
+            let (name, login) = account_names(&r, &id);
+            if req.hours > 0 {
+                r.audit.record(
+                    r.api_entry("access_given", &ext, &headers, "")
+                        .with("account", name)
+                        .with("login", login)
+                        .with("hours", req.hours)
+                        .with("until", until),
+                );
+            } else {
+                kill_lost_access(&r);
+                let (was_open, asked) = before.unwrap_or_default();
+                if was_open || asked > 0 {
+                    r.audit.record(
+                        r.api_entry("access_taken", &ext, &headers, "")
+                            .with("account", name)
+                            .with("login", login)
+                            .with("declined", !was_open),
+                    );
+                }
+            }
+            Json(json!({"ok": true, "access_until": until})).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// A user asks the administrators to let them use their computers.
+async fn api_ask_access(
+    State(r): State<Shared>,
+    ext: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
+    let Some(Who::User(id)) = who(&r, &headers) else {
+        return match who(&r, &headers) {
+            Some(_) => bad(StoreError::InvalidRequest(
+                "administrators always have access".into(),
+            )),
+            None => unauthorized(),
+        };
+    };
+    let now = now_secs();
+    let was = r.read_store(|s| s.users.get(&id).map_or(0, |u| u.access_asked));
+    match r.with_store(|s| s.ask_access(&id, now)) {
+        Ok(()) => {
+            if was == 0 {
+                r.audit.record(r.api_entry("access_asked", &ext, &headers, ""));
+            }
+            let asked = r.read_store(|s| s.users.get(&id).map_or(0, |u| u.access_asked));
+            Json(json!({"ok": true, "access_asked": asked})).into_response()
+        }
+        Err(e) => bad(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -4109,7 +4244,7 @@ async fn api_preview(
     let Some(who) = who(&r, &headers) else {
         return unauthorized();
     };
-    if !r.read_store(|s| s.can_access(&who, &id)) {
+    if !r.read_store(|s| s.can_access(&who, &id, now_secs())) {
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
     match r.preview(&id, None).await {
@@ -4128,7 +4263,7 @@ async fn api_screenshot(
     let Some(who) = who(&r, &headers) else {
         return unauthorized();
     };
-    if !r.read_store(|s| s.can_access(&who, &id)) {
+    if !r.read_store(|s| s.can_access(&who, &id, now_secs())) {
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
     match r.preview(&id, Some(index)).await {
@@ -4176,7 +4311,7 @@ async fn api_wake(
     let Some(who) = who(&r, &headers) else {
         return unauthorized();
     };
-    if !r.read_store(|s| s.can_access(&who, &id)) {
+    if !r.read_store(|s| s.can_access(&who, &id, now_secs())) {
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
     match r.wake(&id) {
@@ -4949,7 +5084,7 @@ async fn ws_view(
         return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
     };
     // People only reach their own computers.
-    let (allowed, name) = r.read_store(|s| (s.can_access(&who, &machine), s.display_name(&who)));
+    let (allowed, name) = r.read_store(|s| (s.can_access(&who, &machine, now_secs()), s.display_name(&who)));
     if !allowed {
         return (StatusCode::FORBIDDEN, "not your computer").into_response();
     }
@@ -5951,6 +6086,86 @@ console.log('ok');
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    /// One piece of `web/admin.js`: from the line starting with `from` up to
+    /// (not including) the line starting with `to`.
+    fn admin_js_part(from: &str, to: &str) -> String {
+        let js = include_str!("web/admin.js").replace("\r\n", "\n");
+        let start = js.find(&format!("\n{from}")).unwrap_or_else(|| panic!("{from}")) + 1;
+        let end = start + js[start..].find(&format!("\n{to}")).unwrap_or_else(|| panic!("{to}")) + 1;
+        js[start..end].to_string()
+    }
+
+    /// The web pages' access window: a person without access gets "Ask for
+    /// access" (or when they asked), administrators a card of who is asking
+    /// with 1/3/6/12 h buttons. Run with Node when it is installed.
+    #[test]
+    fn the_web_pages_show_and_answer_access_requests() {
+        let script = format!(
+            r#"const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({{ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }}[c]));
+const els = {{}};
+const $ = (id) => (els[id] ||= {{ html: '', hidden: false, classList: {{ add() {{}}, toggle(c, on) {{ if (c === 'hidden') els[id].hidden = on; }} }} }});
+const setHTML = (el, html) => {{ el.html = html; }};
+let data;
+{ago_left}
+{access}
+const assert = require('assert');
+const now = 1000000;
+data = {{ role: 'user', now, access_until: 0, access_asked: 0, users: [] }};
+assert.ok(needsAccess());
+renderNoAccess();
+assert.ok(els.machines.html.includes('No access right now'));
+assert.ok(els.machines.html.includes('onclick="askAccess()"'));
+data.access_asked = now - 60;
+renderNoAccess();
+assert.ok(els.machines.html.includes('You asked at'));
+assert.ok(!els.machines.html.includes('askAccess()'));
+data.access_until = now + 60;
+assert.ok(!needsAccess());
+data.role = 'admin'; data.access_until = 0;
+assert.ok(!needsAccess(), 'administrators always');
+
+const user = (id, until, asked) => ({{ id, name: id, login: id, role: 'user', access_until: until, access_asked: asked }});
+data = {{ role: 'admin', now, users: [user('olga', 0, now - 600), user('anna', now + 3600, 0), user('ivan', 0, 0),
+  {{ id: 'boss', name: 'Boss', login: 'boss', role: 'admin', access_until: 0, access_asked: now - 5 }}] }};
+renderAsking();
+assert.strictEqual(els.askCard.hidden, false);
+const rows = els.asking.html;
+assert.ok(rows.includes('olga') && !rows.includes('anna') && !rows.includes('ivan') && !rows.includes('Boss'), rows);
+for (const h of [1, 3, 6, 12]) assert.ok(rows.includes(`onclick="setAccess('olga', ${{h}})"`), h);
+assert.ok(rows.includes(`<button class="small primary" onclick="setAccess('olga', 12)"`), '12 h is the default');
+assert.ok(rows.includes(`onclick="setAccess('olga', 0)"`), 'turn down');
+assert.ok(accessText(data.users[1]).includes('until'));
+assert.ok(accessText(data.users[0]).includes('asking since'));
+assert.ok(accessText(data.users[2]).includes('no access'));
+data.users = [user('anna', now + 3600, 0)];
+renderAsking();
+assert.strictEqual(els.askCard.hidden, true, 'nobody asking: no card');
+console.log('ok');
+"#,
+            ago_left = admin_js_part("function ago(", "// Who besides administrators"),
+            access = admin_js_part("const ACCESS_HOURS", "function dotHtml"),
+        );
+        let file = std::env::temp_dir().join(format!("farlink-access-{}.js", std::process::id()));
+        std::fs::write(&file, script).unwrap();
+        let out = std::process::Command::new("node").arg(&file).output();
+        let _ = std::fs::remove_file(&file);
+        match out {
+            Err(e) => eprintln!("node not found ({e}): web access requests not checked"),
+            Ok(out) => assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+        // Wired into the page: a person without access never gets the list.
+        let js = include_str!("web/admin.js");
+        assert!(js.contains("if (needsAccess()) { $('filter').classList.add('hidden'); renderNoAccess(); return; }"));
+        assert!(js.contains("renderAsking();"));
+        let html = include_str!("web/admin.html");
+        assert!(html.contains("id=\"askCard\"") && html.contains("id=\"asking\"") && html.contains("<th>Access</th>"));
     }
 
     #[test]

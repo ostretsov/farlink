@@ -80,6 +80,21 @@ impl TestServer {
     }
 }
 
+/// An administrator lets every user (role User) use their computers for 12
+/// hours: without it people see no computers (tests about something else).
+async fn let_users_in(s: &TestServer) {
+    for u in s.overview().await.users.iter().filter(|u| u.role == "user") {
+        let (code, answer) = post_json(
+            s,
+            &format!("/api/users/{}/access", u.id),
+            &s.admin,
+            serde_json::json!({"hours": 12}),
+        )
+        .await;
+        assert_eq!(code, 200, "{answer}");
+    }
+}
+
 async fn send(ws: &mut Ws, m: &impl serde::Serialize) {
     ws.send(Message::Text(serde_json::to_string(m).unwrap().into()))
         .await
@@ -1114,6 +1129,7 @@ async fn a_person_sees_and_controls_only_their_own_computer() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let install_url = created["install_url"].as_str().unwrap().to_string();
     let anna_token = install_url.rsplit('/').next().unwrap().to_string();
 
@@ -1451,6 +1467,7 @@ async fn only_the_admin_renames_and_everyone_sees_the_new_name() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -1527,6 +1544,7 @@ async fn tags_are_the_admins_and_follow_the_computers() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -1628,6 +1646,7 @@ async fn notes_are_the_admins_and_heartbeats_bring_load_and_disks() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -2271,6 +2290,7 @@ async fn previews_follow_access_rules_and_are_shared_briefly() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -2489,6 +2509,7 @@ async fn password_guessing_is_stopped() {
             .unwrap();
     })
     .await;
+    let_users_in(&s).await;
     // Guesses sent all at once are counted too (the delay alone would not stop them).
     let guesses: Vec<_> = (0..farlink::guard::PER_ADDRESS)
         .map(|i| {
@@ -2571,6 +2592,7 @@ async fn a_new_password_ends_that_persons_open_screens() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let (uid, enroll) = (
         created["id"].as_str().unwrap().to_string(),
         created["install_url"]
@@ -3598,6 +3620,7 @@ async fn only_the_administrator_gets_a_shell() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_enroll = created["install_url"]
         .as_str()
         .unwrap()
@@ -3665,6 +3688,7 @@ async fn the_relay_allows_the_shell_only_in_the_administrators_sessions() {
             .0,
             200
         );
+        let_users_in(&s).await;
         let t = sign_in(&s, login, &pw).await;
         let _v = tokio::spawn(connect_async(s.ws(&format!("/ws/view/{id}?token={t}"))));
         let AgentMsg::OpenSession { shell, by, .. } = next_json::<AgentMsg>(&mut agent).await
@@ -3815,6 +3839,7 @@ async fn the_relay_tells_the_helper_who_connects() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_enroll = created["install_url"]
         .as_str()
         .unwrap()
@@ -4072,6 +4097,7 @@ async fn installation_logs_are_for_the_administrator_only() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_link = created["install_url"]
         .as_str()
         .unwrap()
@@ -4903,6 +4929,7 @@ async fn sleeping_computers_are_woken_by_a_neighbour_in_their_network() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna = mine_token(&s).await;
     assert_eq!(
         post_json(&s, &path, &anna, serde_json::json!({})).await.0,
@@ -5067,6 +5094,7 @@ async fn activity_reaches_the_admin_only_while_the_helper_is_connected() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -5556,6 +5584,7 @@ async fn administrators_and_users_are_managed_on_the_relay() {
         serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
     )
     .await;
+    let_users_in(&s).await;
     assert_eq!(
         anna["role"], "user",
         "a new account is a user unless said otherwise"
@@ -5664,6 +5693,7 @@ async fn administrators_and_users_are_managed_on_the_relay() {
     );
 
     // Anna sees her two, Olga the shared one; neither can manage anything.
+    let_users_in(&s).await;
     let anna_t = sign_in(&s, "anna", "anna-pass-1").await;
     let olga_t = sign_in(&s, "olga", "olga-pass-1").await;
     let mut mine: Vec<String> = overview_as(&s, &anna_t)
@@ -6125,6 +6155,7 @@ async fn administrators_restart_and_shut_down_computers() {
             .unwrap();
     })
     .await;
+    let_users_in(&s).await;
     let anna = mine_token(&s).await;
     assert_eq!(
         post_json(&s, &path, &anna, serde_json::json!({})).await.0,
@@ -6239,6 +6270,7 @@ async fn administrators_uninstall_the_host_after_typing_the_computer_name() {
             .unwrap();
     })
     .await;
+    let_users_in(&s).await;
     let anna = mine_token(&s).await;
     assert_eq!(post_json(&s, &path, &anna, right.clone()).await.0, 401);
     assert_eq!(
@@ -6426,6 +6458,7 @@ async fn a_message_for_everyone_reaches_every_helper_and_is_confirmed_per_person
         assert_eq!(status, 200);
         sign_in(&s, "anna", "anna-pass-1").await
     };
+    let_users_in(&s).await;
     let api = farlink::net::Api {
         server: s.url.clone(),
         token: anna.clone(),
@@ -6477,6 +6510,7 @@ async fn activity_history_is_kept_and_shown_to_administrators_only() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -6596,6 +6630,7 @@ async fn programs_used_are_added_up_and_shown_to_administrators_only() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let anna_token = created["install_url"]
         .as_str()
         .unwrap()
@@ -6740,6 +6775,7 @@ async fn a_persons_unused_control_session_is_ended() {
             .unwrap()
     })
     .await;
+    let_users_in(&s).await;
     let enroll = created["install_url"]
         .as_str()
         .unwrap()
@@ -6937,4 +6973,151 @@ async fn the_web_admin_hears_how_many_are_connected_now() {
     assert_eq!(next_event(&mut rd, "connected").await, "1");
     viewer.close(None).await.unwrap();
     assert_eq!(next_event(&mut rd, "connected").await, "0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_reach_their_computers_only_while_an_administrator_lets_them() {
+    let s = start_server().await;
+    let (code, made) = post_json(
+        &s,
+        "/api/users",
+        &s.admin,
+        serde_json::json!({"name": "Anna", "login": "anna", "password": "anna-pass-1"}),
+    )
+    .await;
+    assert_eq!(code, 200, "{made}");
+    let uid = made["id"].as_str().unwrap().to_string();
+    let enroll = made["install_url"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let (mut agent, pc, secret) = fake_host_with(&s, &enroll, "ANNA-PC").await;
+    let anna = sign_in(&s, "anna", "anna-pass-1").await;
+
+    // Signed in, her own computer, but nobody let her in: an empty list.
+    let mine = overview_as(&s, &anna).await.unwrap();
+    assert_eq!(mine.role, "user");
+    assert!(mine.machines.is_empty(), "{:?}", mine.machines);
+    assert!(mine.needs_access());
+    assert_eq!((mine.access_until, mine.access_asked), (0, 0));
+    // ...and nothing of it can be reached another way.
+    assert!(
+        connect_async(s.ws(&format!("/ws/view/{pc}?token={anna}")))
+            .await
+            .is_err()
+    );
+    assert_eq!(preview_status(&s, &pc, &anna).await, 403);
+    assert_eq!(
+        post_json(&s, &format!("/api/machines/{pc}/wake"), &anna, serde_json::json!({}))
+            .await
+            .0,
+        403
+    );
+    // She can't let herself in.
+    let mine_access = format!("/api/users/{uid}/access");
+    assert_eq!(
+        post_json(&s, &mine_access, &anna, serde_json::json!({"hours": 12}))
+            .await
+            .0,
+        401
+    );
+
+    // She asks; the administrators see it.
+    let (code, asked) = post_json(&s, "/api/access/ask", &anna, serde_json::json!({})).await;
+    assert_eq!(code, 200, "{asked}");
+    let at = asked["access_asked"].as_u64().unwrap();
+    assert!(at > 0);
+    assert_eq!(overview_as(&s, &anna).await.unwrap().access_asked, at);
+    let o = s.overview().await;
+    let u = o.users.iter().find(|u| u.id == uid).unwrap();
+    assert_eq!((u.access_asked, u.access_until), (at, 0));
+    assert_eq!(
+        o.access_asked, 0,
+        "an administrator's own overview has no request"
+    );
+    // Administrators don't ask; nobody signed in doesn't either.
+    assert_eq!(
+        post_json(&s, "/api/access/ask", &s.admin, serde_json::json!({}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        post_json(&s, "/api/access/ask", "", serde_json::json!({}))
+            .await
+            .0,
+        401
+    );
+
+    // Only 1, 3, 6 or 12 hours.
+    for bad in [2, 24] {
+        assert_eq!(
+            post_json(&s, &mine_access, &s.admin, serde_json::json!({"hours": bad}))
+                .await
+                .0,
+            400,
+            "{bad} h"
+        );
+    }
+
+    // An administrator lets her in for 1 hour: her computer is listed, she connects.
+    let (code, given) =
+        post_json(&s, &mine_access, &s.admin, serde_json::json!({"hours": 1})).await;
+    assert_eq!(code, 200, "{given}");
+    let until = given["access_until"].as_u64().unwrap();
+    let now = farlink::util::now_secs();
+    assert!(until > now + 3590 && until <= now + 3600, "{until} vs {now}");
+    let mine = overview_as(&s, &anna).await.unwrap();
+    assert!(!mine.needs_access());
+    assert_eq!((mine.access_until, mine.access_asked), (until, 0));
+    assert_eq!(mine.machines.len(), 1);
+    assert_eq!(mine.machines[0].machine.id, pc);
+    let url = s.ws(&format!("/ws/view/{pc}?token={anna}"));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host, _) = accept_session(&s, &mut agent, &pc, &secret).await;
+    let mut viewer = viewer_task.await.unwrap();
+
+    // Taken away early: her open screen ends, the list is empty again.
+    assert_eq!(
+        post_json(&s, &mine_access, &s.admin, serde_json::json!({"hours": 0}))
+            .await
+            .0,
+        200
+    );
+    let reason = loop {
+        if let SessionMsg::Closed { reason } = next_json::<SessionMsg>(&mut viewer).await {
+            break reason;
+        }
+    };
+    assert_eq!(reason, farlink::server::ACCESS_ENDED);
+    assert!(overview_as(&s, &anna).await.unwrap().machines.is_empty());
+
+    // Let in again, then the window runs out: the housekeeping ends the session.
+    post_json(&s, &mine_access, &s.admin, serde_json::json!({"hours": 12})).await;
+    let url = s.ws(&format!("/ws/view/{pc}?token={anna}"));
+    let viewer_task = tokio::spawn(async move { connect_async(url).await.unwrap().0 });
+    let (_host2, _) = accept_session(&s, &mut agent, &pc, &secret).await;
+    let mut viewer = viewer_task.await.unwrap();
+    s.relay.with_store(|st| {
+        st.users.get_mut(&uid).unwrap().access_until = farlink::util::now_secs() - 1;
+    });
+    farlink::server::kill_lost_access(&s.relay);
+    let reason = loop {
+        if let SessionMsg::Closed { reason } = next_json::<SessionMsg>(&mut viewer).await {
+            break reason;
+        }
+    };
+    assert_eq!(reason, farlink::server::ACCESS_ENDED);
+    let mine = overview_as(&s, &anna).await.unwrap();
+    assert!(mine.needs_access() && mine.machines.is_empty());
+
+    // Everything is in the audit log.
+    let (_, log, _) = get_as(&format!("{}/api/audit?q=access", s.url), &s.admin);
+    let log = String::from_utf8_lossy(&log);
+    for event in ["access_asked", "access_given", "access_taken"] {
+        assert!(log.contains(event), "{event}: {log}");
+    }
 }

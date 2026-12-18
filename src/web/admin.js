@@ -217,6 +217,55 @@ function renderSimple(ms) {
         <a class="btn small" href="/view/${m.id}?view_only=1" target="_blank" title="See its screen without touching anything">Only watch</a>` : ''}</div></td></tr>`];
   }), `<tr><td colspan="2" class="muted">${data.machines.length ? 'No computer matches the search.' : 'No computers for you yet. Ask your administrator.'}</td></tr>`);
 }
+// A user not let in by an administrator right now: no computers, and a way
+// to ask (`grants::ACCESS_HOURS`: 1, 3, 6 or 12 hours at a time).
+const ACCESS_HOURS = [1, 3, 6, 12];
+const ACCESS_DEFAULT = 12;
+const needsAccess = () => data.role === 'user' && data.now >= (data.access_until || 0);
+const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function renderNoAccess() {
+  setHTML($('mhead'), '');
+  $('mtable').classList.add('simple');
+  const asked = data.access_asked || 0;
+  setHTML($('machines'), `<tr><td colspan="2"><div id="noAccess"><b>No access right now</b>
+    <p class="muted">Your computers are listed only while an administrator lets you use them, for up to ${ACCESS_DEFAULT} hours at a time.
+    Ask any administrator for access for the next hours.</p>
+    ${asked ? `<p id="askedAt">You asked at ${clock(asked)}. Your computers appear here as soon as an administrator lets you in.</p>`
+    : '<button class="primary" id="askBtn" onclick="askAccess()">Ask for access</button>'}</div></td></tr>`);
+}
+async function askAccess() {
+  try { await api('POST', '/api/access/ask'); toast('Asked. Your computers appear as soon as an administrator lets you in'); } catch (e) { toast(e.message, 'error'); }
+  refresh();
+}
+// A user's access in words (administrators' pages).
+function accessText(u) {
+  if (data.now < u.access_until) return `<span class="tag ctrl" title="Until ${new Date(u.access_until * 1000).toLocaleString()}">until ${clock(u.access_until)}</span> <span class="muted">ends ${left(u.access_until - data.now)}</span>`;
+  if (u.access_asked) return `<span class="tag view">asking since ${clock(u.access_asked)}</span>`;
+  return '<span class="muted">no access</span>';
+}
+function hourButtons(u) {
+  return ACCESS_HOURS.map((h) => `<button class="small${h === ACCESS_DEFAULT ? ' primary' : ''}" onclick="setAccess('${u.id}', ${h})"
+    title="Until ${clock(data.now + h * 3600)}">${h} h</button>`).join(' ');
+}
+async function setAccess(id, hours) {
+  const u = data.users.find((x) => x.id === id);
+  if (!hours && data.now < u.access_until && !confirm('Take access away from ' + u.name + '? Their open connections end now.')) return;
+  try {
+    const r = await api('POST', '/api/users/' + id + '/access', { hours });
+    toast(hours ? u.name + ' can use their computers until ' + clock(r.access_until) : u.name + ' has no access now');
+  } catch (e) { toast(e.message, 'error'); }
+  refresh();
+}
+function renderAsking() {
+  const asking = (data.users || []).filter((u) => u.role === 'user' && u.access_asked && data.now >= u.access_until)
+    .sort((a, b) => a.access_asked - b.access_asked);
+  $('askCard').classList.toggle('hidden', !asking.length);
+  setHTML($('asking'), asking.map((u) => `<tr data-key="${u.id}"><td><b>${esc(u.name)}</b> <span class="muted mono">${esc(u.login)}</span></td>
+    <td class="muted">asked ${ago(data.now - u.access_asked)}</td>
+    <td style="text-align:right;white-space:nowrap">Let in for ${hourButtons(u)}
+    <button class="small danger" onclick="setAccess('${u.id}', 0)" title="They keep having no access; they can ask again">Turn down</button></td></tr>`).join(''));
+}
+
 function dotHtml(m) {
   return `<span class="dot ${m.online ? 'on' : ''}" role="img" aria-label="${m.online ? 'online' : 'offline'}" title="${m.online ? 'Online' : 'Offline'}"></span>`;
 }
@@ -305,7 +354,12 @@ function render() {
   const warnings = all.filter(hasWarning).length;
   $('mcount').textContent = admin ? showing + online + ' online of ' + all.length
     + (offline ? ' · ' + offline + ' offline' : '') + (warnings ? ' · ' + warnings + (warnings === 1 ? ' needs' : ' need') + ' a look' : '') : '';
-  if (!admin) { renderSimple(ms); return; }
+  if (!admin) {
+    if (needsAccess()) { $('filter').classList.add('hidden'); renderNoAccess(); return; }
+    $('mcount').textContent = data.access_until ? 'access until ' + clock(data.access_until) + ' · ends ' + left(data.access_until - data.now) : '';
+    renderSimple(ms); return;
+  }
+  renderAsking();
   $('mtable').classList.remove('simple');
   const states = STATES.filter((st) => !st.onlyIfAny || all.some(st.test) || stateFilter.has(st.key));
   setHTML($('tagbar'), states.map((st) => chipHtml(stateFilter, st.key, st.label,
@@ -328,10 +382,10 @@ function render() {
   const otherAdmins = data.users.some((u) => u.role === 'admin');
   const builtIn = data.admin_off
     ? `<tr class="muted"><td><b>Administrator</b> <span class="tag view">built-in · turned off</span></td><td class="mono"><s>admin</s></td>
-    <td>Administrator</td><td>Can't sign in</td><td>—</td>
+    <td>Administrator</td><td>Can't sign in</td><td>—</td><td>—</td>
     <td style="text-align:right"><button class="small" onclick="adminOn()" title="Let the built-in admin sign in again, with a new password">Turn on…</button></td></tr>`
     : `<tr><td><b>Administrator</b> <span class="muted">built-in${data.user_id ? '' : ' · you'}</span></td><td class="mono">admin</td>
-    <td>Administrator</td><td class="muted">All computers</td><td class="muted">—</td>
+    <td>Administrator</td><td class="muted">All computers</td><td class="muted">Always</td><td class="muted">—</td>
     <td style="text-align:right;white-space:nowrap"><button class="small" onclick="adminPw()">New password</button>
     <button class="small danger" onclick="adminOff()" ${otherAdmins ? '' : 'disabled'} title="${otherAdmins ? 'Nobody can sign in as admin until it is turned on again' : 'Add another administrator first'}">Turn off</button></td></tr>`;
   $('users').innerHTML = builtIn + data.users.map((u) => {
@@ -343,7 +397,11 @@ function render() {
         + ` <button class="small" onclick="openAccess('user', '${u.id}')" title="Choose the computers this user may use">Choose…</button>`;
     const role = `<select ${me ? 'disabled title="You can\'t change your own role"' : ''} onchange="setRole('${u.id}', this.value)">
       <option value="user" ${isAdmin ? '' : 'selected'}>User</option><option value="admin" ${isAdmin ? 'selected' : ''}>Administrator</option></select>`;
-    return `<tr><td><b>${esc(u.name)}</b>${me ? ' <span class="muted">you</span>' : ''}</td><td class="mono">${esc(u.login)}</td><td>${role}</td><td>${computers}</td>
+    const open = data.now < u.access_until;
+    const access = isAdmin ? '<span class="muted">Always</span>'
+      : `${accessText(u)}<div class="row" style="margin-top:6px;gap:4px;flex-wrap:nowrap">${hourButtons(u)}
+        ${open || u.access_asked ? `<button class="small danger" onclick="setAccess('${u.id}', 0)">${open ? 'Take away' : 'Turn down'}</button>` : ''}</div>`;
+    return `<tr><td><b>${esc(u.name)}</b>${me ? ' <span class="muted">you</span>' : ''}</td><td class="mono">${esc(u.login)}</td><td>${role}</td><td>${computers}</td><td>${access}</td>
       <td>${isAdmin ? '<span class="muted">—</span>' : `<button class="small" onclick="copyText('${u.install_url}')" title="A computer installed with it is given to ${esc(u.name)}">Copy link</button>`}</td>
       <td style="text-align:right;white-space:nowrap"><button class="small" onclick="resetPw('${u.id}')">New password</button>
       ${me ? '' : `<button class="small danger" onclick="removeUser('${u.id}')">Remove</button>`}</td></tr>`;

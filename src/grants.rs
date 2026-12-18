@@ -15,6 +15,12 @@ use std::collections::BTreeMap;
 pub const ADMIN_SESSION_SECS: u64 = 30 * 86_400;
 /// Longest a temporary link may live: 30 days.
 pub const MAX_GRANT_MINUTES: u64 = 30 * 24 * 60;
+/// How long an administrator may let a person (role User) use their
+/// computers at a time, in hours. Without such a window a person sees no
+/// computers at all, even signed in.
+pub const ACCESS_HOURS: [u64; 4] = [1, 3, 6, 12];
+/// What the web admin offers first.
+pub const ACCESS_DEFAULT_HOURS: u64 = 12;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
@@ -152,6 +158,21 @@ pub struct User {
     /// Accounts saved before roles existed were all users.
     #[serde(default)]
     pub role: Role,
+    /// A person (role User) may use their computers until then (unix
+    /// seconds; 0 = never let in). Administrators don't need it.
+    #[serde(default)]
+    pub access_until: u64,
+    /// When the person last asked for access (0 = not asking): shown to
+    /// administrators until one of them answers.
+    #[serde(default)]
+    pub access_asked: u64,
+}
+
+impl User {
+    /// May this account use its computers at `now`? Administrators always.
+    pub fn access_open(&self, now: u64) -> bool {
+        self.role == Role::Admin || now < self.access_until
+    }
 }
 
 /// Who is signed in.
@@ -590,6 +611,8 @@ impl Store {
             enroll_token: random_code(INSTALL_CODE_LEN),
             created: now,
             role,
+            access_until: 0,
+            access_asked: 0,
         };
         self.users.insert(u.id.clone(), u.clone());
         Ok(u)
@@ -626,6 +649,54 @@ impl Store {
             .ok_or(StoreError::InvalidRequest("no such person".into()))?
             .role = role;
         Ok(())
+    }
+
+    /// Let a person (role User) use their computers for `hours` (one of
+    /// [`ACCESS_HOURS`]) from `now`, or take it away (`hours` = 0; also
+    /// how a request is turned down). Answers the request either way.
+    /// Returns until when (0 = no access).
+    pub fn set_user_access(&mut self, id: &str, hours: u64, now: u64) -> Result<u64, StoreError> {
+        if hours != 0 && !ACCESS_HOURS.contains(&hours) {
+            return Err(StoreError::InvalidRequest(format!(
+                "access can be given for {} hours",
+                ACCESS_HOURS.map(|h| h.to_string()).join(", ")
+            )));
+        }
+        let u = self
+            .users
+            .get_mut(id)
+            .ok_or(StoreError::InvalidRequest("no such person".into()))?;
+        if u.role != Role::User {
+            return Err(StoreError::InvalidRequest(
+                "administrators always have access".into(),
+            ));
+        }
+        u.access_until = if hours == 0 { 0 } else { now + hours * 3600 };
+        u.access_asked = 0;
+        Ok(u.access_until)
+    }
+
+    /// A person asks the administrators for access. Asking again while a
+    /// request waits keeps the first time.
+    pub fn ask_access(&mut self, id: &str, now: u64) -> Result<(), StoreError> {
+        let u = self
+            .users
+            .get_mut(id)
+            .ok_or(StoreError::InvalidRequest("no such person".into()))?;
+        if u.role != Role::User {
+            return Err(StoreError::InvalidRequest(
+                "administrators always have access".into(),
+            ));
+        }
+        if u.access_asked == 0 {
+            u.access_asked = now;
+        }
+        Ok(())
+    }
+
+    /// May this account use its computers at `now` (see [`User::access_open`])?
+    pub fn access_open(&self, id: &str, now: u64) -> bool {
+        self.users.get(id).is_some_and(|u| u.access_open(now))
     }
 
     /// Remove an account: computers stay, their sign-ins end.
@@ -777,14 +848,19 @@ impl Store {
         }
     }
 
-    /// May `who` see and control this computer?
-    pub fn can_access(&self, who: &Who, machine_id: &str) -> bool {
+    /// May `who` see and control this computer at `now`? A person only
+    /// their own computers, and only while an administrator lets them
+    /// ([`Store::set_user_access`]).
+    pub fn can_access(&self, who: &Who, machine_id: &str, now: u64) -> bool {
         match who {
             Who::Admin(_) => self.machines.contains_key(machine_id),
-            Who::User(uid) => self
-                .machines
-                .get(machine_id)
-                .is_some_and(|m| m.users.iter().any(|u| u == uid)),
+            Who::User(uid) => {
+                self.access_open(uid, now)
+                    && self
+                        .machines
+                        .get(machine_id)
+                        .is_some_and(|m| m.users.iter().any(|u| u == uid))
+            }
         }
     }
 
@@ -1472,13 +1548,14 @@ mod tests {
         assert_eq!(name, "Anna");
         assert_eq!(s.who(&tok, 1), Some(who.clone()));
         assert!(!s.check_admin(&tok, 1), "a person is never an admin");
-        assert!(s.can_access(&who, &pc_anna));
-        assert!(!s.can_access(&who, &pc_office));
-        assert!(s.can_access(&Who::BUILT_IN, &pc_office));
+        s.set_user_access(&anna.id, 12, 0).unwrap();
+        assert!(s.can_access(&who, &pc_anna, 1));
+        assert!(!s.can_access(&who, &pc_office, 1));
+        assert!(s.can_access(&Who::BUILT_IN, &pc_office, 1));
 
         // Admin gives the office PC to Anna too, then removes Anna.
         s.set_machine_users(&pc_office, &[anna.id.clone()]).unwrap();
-        assert!(s.can_access(&who, &pc_office));
+        assert!(s.can_access(&who, &pc_office, 1));
         s.delete_user(&anna.id).unwrap();
         assert_eq!(s.who(&tok, 1), None, "her sign-in ends");
         assert!(
@@ -1520,7 +1597,7 @@ mod tests {
         assert_eq!(who.account(), Some(bro.id.as_str()));
         assert_eq!(Who::BUILT_IN.account(), None);
         assert!(
-            s.can_access(&who, &pc),
+            s.can_access(&who, &pc, 1),
             "administrators reach every computer"
         );
         assert_eq!(s.display_name(&who), "Brother");
@@ -1531,13 +1608,72 @@ mod tests {
         let now_user = s.who(&t, 1).unwrap();
         assert_eq!(now_user, Who::User(bro.id.clone()));
         assert!(!now_user.is_admin());
-        assert!(!s.can_access(&now_user, &pc));
+        assert!(!s.can_access(&now_user, &pc, 1));
         s.set_user_role(&bro.id, Role::Admin).unwrap();
         assert!(s.who(&t, 1).unwrap().is_admin());
         assert!(s.set_user_role("ghost", Role::Admin).is_err());
         assert_eq!(Role::parse("admin"), Some(Role::Admin));
         assert_eq!(Role::parse("root"), None);
         assert_eq!(Role::User.as_str(), "user");
+    }
+
+    #[test]
+    fn people_reach_their_computers_only_while_an_administrator_lets_them() {
+        let mut s = Store::new("pw", 0);
+        let tok = s.enroll_token.clone();
+        let (pc, _, _) = s.register(Some(&tok), None, None, info("PC"), 0).unwrap();
+        let anna = s
+            .create_user("Anna", "anna", "12345678", Role::User, 0)
+            .unwrap();
+        let boss = s
+            .create_user("Boss", "boss", "12345678", Role::Admin, 0)
+            .unwrap();
+        s.set_user_machines(&anna.id, &[pc.clone()]).unwrap();
+        let who = Who::User(anna.id.clone());
+        assert!(
+            !s.can_access(&who, &pc, 100),
+            "her computer, but nobody let her in yet"
+        );
+        assert!(s.can_access(&Who::Admin(Some(boss.id.clone())), &pc, 100));
+        assert!(s.access_open(&boss.id, 100), "administrators always");
+
+        // She asks; asking again keeps the first time.
+        s.ask_access(&anna.id, 100).unwrap();
+        s.ask_access(&anna.id, 150).unwrap();
+        assert_eq!(s.users[&anna.id].access_asked, 100);
+        assert!(s.ask_access(&boss.id, 100).is_err());
+        assert!(s.ask_access("ghost", 100).is_err());
+
+        // Only 1, 3, 6 or 12 hours, and only for people.
+        for bad in [2, 13, 24] {
+            assert!(s.set_user_access(&anna.id, bad, 200).is_err(), "{bad} h");
+        }
+        assert!(s.set_user_access(&boss.id, 12, 200).is_err());
+        assert!(s.set_user_access("ghost", 12, 200).is_err());
+        assert_eq!(s.users[&anna.id].access_asked, 100, "refusals change nothing");
+
+        let until = s.set_user_access(&anna.id, 3, 200).unwrap();
+        assert_eq!(until, 200 + 3 * 3600);
+        assert_eq!(s.users[&anna.id].access_asked, 0, "the request is answered");
+        assert!(s.can_access(&who, &pc, 200));
+        assert!(s.can_access(&who, &pc, until - 1));
+        assert!(!s.can_access(&who, &pc, until), "the window ends");
+
+        // Taken away early (also how a request is turned down).
+        s.set_user_access(&anna.id, 12, 300).unwrap();
+        assert!(s.can_access(&who, &pc, 400));
+        s.ask_access(&anna.id, 400).unwrap();
+        assert_eq!(s.set_user_access(&anna.id, 0, 500).unwrap(), 0);
+        assert!(!s.can_access(&who, &pc, 500));
+        assert_eq!(s.users[&anna.id].access_asked, 0);
+
+        // Saved state from before the window existed: nobody is let in.
+        let mut v = serde_json::to_value(&s.users[&anna.id]).unwrap();
+        v.as_object_mut().unwrap().remove("access_until");
+        v.as_object_mut().unwrap().remove("access_asked");
+        let old: User = serde_json::from_value(v).unwrap();
+        assert_eq!((old.access_until, old.access_asked), (0, 0));
+        assert!(!old.access_open(500));
     }
 
     #[test]
@@ -1563,9 +1699,11 @@ mod tests {
         );
         assert_eq!(s.machines[&a].users, [anna.id.clone(), olga.id.clone()]);
         let (ann, olg) = (Who::User(anna.id.clone()), Who::User(olga.id.clone()));
-        assert!(s.can_access(&ann, &a) && s.can_access(&olg, &a));
-        assert!(s.can_access(&ann, &b) && !s.can_access(&olg, &b));
-        assert!(!s.can_access(&ann, &c));
+        s.set_user_access(&anna.id, 1, 0).unwrap();
+        s.set_user_access(&olga.id, 1, 0).unwrap();
+        assert!(s.can_access(&ann, &a, 1) && s.can_access(&olg, &a, 1));
+        assert!(s.can_access(&ann, &b, 1) && !s.can_access(&olg, &b, 1));
+        assert!(!s.can_access(&ann, &c, 1));
 
         // Taking one away leaves the others alone.
         s.set_user_machines(&anna.id, &[b.clone()]).unwrap();
@@ -1585,7 +1723,7 @@ mod tests {
         assert!(s.set_machine_users(&c, &["ghost".into()]).is_err());
         assert!(s.set_machine_users("ghost", &[]).is_err());
         s.set_machine_users(&c, &[]).unwrap();
-        assert!(!s.can_access(&olg, &c));
+        assert!(!s.can_access(&olg, &c, 1));
 
         s.delete_user(&olga.id).unwrap();
         assert!(s.machines[&a].users.is_empty());

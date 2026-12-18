@@ -13,7 +13,7 @@ use crate::proto::{
     InputEvent, MonitorInfo, MouseButton, PowerAction, SessionMsg, monitor_fingerprint,
 };
 use crate::quality::{Codec, ColorDepth, Preset, Quality};
-use crate::server::{MachineSummary, MachineView, Overview, SessionView};
+use crate::server::{MachineSummary, MachineView, Overview, SessionView, UserView};
 use crate::tray::{Tray, TrayEvent, TrayStatus};
 use crate::util::{human_duration, normalize_server_url, now_secs};
 use eframe::egui::{
@@ -2218,6 +2218,14 @@ pub struct ViewerApp {
     job_locate: Option<Job<bool>>,
     /// "Wake up" asked for this computer; the answer names who sends the signal.
     job_wake: Option<Job<(String, Vec<String>)>>,
+    /// What the left panel lists (administrators: computers or users).
+    list_tab: ListTab,
+    /// The user picked in the Users list (account id).
+    selected_user: Option<String>,
+    /// Access given / taken away: (user id, name, hours, until).
+    job_access: Option<Job<(String, String, u64, u64)>>,
+    /// A person asked for access: when.
+    job_ask: Option<Job<u64>>,
     /// Restart / shut down waiting for the administrator's yes.
     power_ask: Option<PowerAsk>,
     /// Restart / shut down sent: (computer name, what) when the helper took it.
@@ -2574,6 +2582,8 @@ pub fn sample_overview() -> Overview {
             role: "user".into(),
             install_url: "https://remote.example.com/install/sample-anna".into(),
             machines: vec!["demo-anna".into()],
+            access_until: now + 5 * 3600,
+            access_asked: 0,
         }],
         server_update: crate::server_update::UpdateStatus {
             version: crate::VERSION.into(),
@@ -2606,6 +2616,8 @@ pub fn sample_overview() -> Overview {
         ],
         admin_off: false,
         announcement: None,
+        access_until: 0,
+        access_asked: 0,
     };
     for (id, tags) in [
         ("demo-office", &["demo-tag-office", "demo-tag-wol"][..]),
@@ -2671,6 +2683,12 @@ fn sample_as_user(o: &mut Overview) {
         }
     }
     crate::server::only_for_user(o, ANNA, "Anna".into());
+    if std::env::var_os("FARLINK_SHOT_NO_ACCESS").is_some() {
+        // Not let in right now: an empty list and "Ask for access".
+        o.machines.clear();
+    } else {
+        o.access_until = o.now + 5 * 3600;
+    }
 }
 
 impl ViewerApp {
@@ -2722,6 +2740,10 @@ impl ViewerApp {
             job_update: None,
             job_locate: None,
             job_wake: None,
+            list_tab: ListTab::Computers,
+            selected_user: None,
+            job_access: None,
+            job_ask: None,
             power_ask: None,
             job_power: None,
             uninstall_ask: None,
@@ -2825,6 +2847,22 @@ impl ViewerApp {
                 }
                 if std::env::var_os("FARLINK_SHOT_TAGS").is_some() {
                     app.tags_edit = Some(TagsEdit::new(Some("demo-anna".into())));
+                }
+                // The Users tab, Olga asking for access.
+                if std::env::var_os("FARLINK_SHOT_USERS").is_some()
+                    && let Some(o) = app.overview.as_mut()
+                {
+                    o.users.push(UserView {
+                        id: "demo-user-olga".into(),
+                        name: "Olga".into(),
+                        login: "olga".into(),
+                        role: "user".into(),
+                        install_url: String::new(),
+                        machines: vec!["demo-front".into(), "demo-office".into()],
+                        access_until: 0,
+                        access_asked: o.now - 7 * 60,
+                    });
+                    app.list_tab = ListTab::Users;
                 }
                 if std::env::var_os("FARLINK_SHOT_TAG_FILTER").is_some() {
                     app.tag_filter
@@ -2979,6 +3017,10 @@ impl ViewerApp {
         self.preview = None;
         self.preview_memory.clear();
         self.selected = None;
+        self.list_tab = ListTab::Computers;
+        self.selected_user = None;
+        self.job_access = None;
+        self.job_ask = None;
         self.tag_filter.clear();
         self.state_filter = StateFilter::default();
         self.located_until.clear();
@@ -3074,6 +3116,206 @@ impl ViewerApp {
         }
         let Some(api) = self.api() else { return };
         self.job_locate = Some(spawn_job(ctx, move || api.set_locate(on).map(|()| on)));
+    }
+
+    /// An administrator lets a person use their computers for `hours`, or
+    /// takes it away (0). Sample computers: only shown.
+    fn start_user_access(&mut self, ctx: &egui::Context, user_id: &str, hours: u64) {
+        let Some(o) = self.overview.as_mut() else { return };
+        let Some(u) = o.users.iter_mut().find(|u| u.id == user_id) else {
+            return;
+        };
+        let name = u.name.clone();
+        if self.demo {
+            u.access_until = if hours == 0 { 0 } else { o.now + hours * 3600 };
+            u.access_asked = 0;
+            let until = u.access_until;
+            self.toast(if hours > 0 {
+                format!("{name} can use their computers until {} (sample)", clock_at(until))
+            } else {
+                format!("{name} has no access now (sample)")
+            });
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        let id = user_id.to_string();
+        self.job_access = Some(spawn_job(ctx, move || {
+            api.set_user_access(&id, hours).map(|until| (id, name, hours, until))
+        }));
+    }
+
+    /// A person asks the administrators for access.
+    fn start_ask_access(&mut self, ctx: &egui::Context) {
+        if self.demo {
+            if let Some(o) = self.overview.as_mut() {
+                o.access_asked = o.now;
+            }
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        self.job_ask = Some(spawn_job(ctx, move || api.ask_access()));
+    }
+
+    /// "Computers" / "Users" above the left list (administrators only).
+    fn list_tabs(&mut self, ui: &mut egui::Ui) {
+        let asking = self.overview.as_ref().map_or(0, |o| o.users.iter().filter(|u| is_asking(u)).count());
+        ui.horizontal(|ui| {
+            let users = if asking > 0 { format!("Users · {asking} asking") } else { "Users".to_string() };
+            for (tab, label, hint) in [
+                (ListTab::Computers, "Computers".to_string(), "Every computer"),
+                (ListTab::Users, users, "Users and their access: let them use their computers for the next hours"),
+            ] {
+                let mut text = RichText::new(label).size(15.0);
+                if tab == ListTab::Users && asking > 0 {
+                    text = text.color(AMBER);
+                }
+                let r = ui
+                    .add(egui::Button::selectable(self.list_tab == tab, text).min_size(Vec2::new(120.0, 30.0)))
+                    .on_hover_text(hint);
+                if r.clicked() {
+                    self.list_tab = tab;
+                }
+            }
+        });
+    }
+
+    /// The Users tab: people (role User) with their access, asking ones first.
+    fn users_list(&mut self, ui: &mut egui::Ui) {
+        let Some(ov) = &self.overview else { return };
+        let now = ov.now;
+        let people = people_in_order(&ov.users);
+        if self.selected_user.as_ref().is_none_or(|id| !people.iter().any(|u| u.id == *id)) {
+            self.selected_user = people.first().map(|u| u.id.clone());
+        }
+        let mut clicked = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if people.is_empty() {
+                ui.label(RichText::new("No users yet. Add them in the web admin, under Users.").color(MUTED));
+            }
+            for u in &people {
+                let selected = self.selected_user.as_deref() == Some(u.id.as_str());
+                let (line, color) = access_line(u, now);
+                let r = egui::Frame::new()
+                    .fill(if selected { PANEL2 } else { PANEL })
+                    .stroke(Stroke::new(1.0, if selected { ACCENT } else { LINE }))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&u.name).size(15.0).strong().color(TEXT));
+                        ui.label(RichText::new(line).color(color));
+                    })
+                    .response;
+                let r = ui
+                    .interact(r.rect, ui.scope_id().with(("user-row", &u.id)), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    clicked = Some(u.id.clone());
+                }
+                ui.add_space(4.0);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Administrators always have access.").color(MUTED));
+        });
+        if clicked.is_some() {
+            self.selected_user = clicked;
+        }
+    }
+
+    /// The picked user's card: their access and the buttons that change it.
+    fn user_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let Some(ov) = &self.overview else { return };
+        let Some(u) = ov.users.iter().find(|u| Some(&u.id) == self.selected_user.as_ref() && u.role == "user").cloned() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Choose a user on the left").color(MUTED).size(16.0));
+            });
+            return;
+        };
+        let now = ov.now;
+        let computers: Vec<String> = u
+            .machines
+            .iter()
+            .filter_map(|id| ov.machines.iter().find(|m| m.machine.id == *id))
+            .map(|m| m.machine.name.clone())
+            .collect();
+        let open = now < u.access_until;
+        let busy = self.job_access.is_some();
+        let mut set = None;
+        card(ui, 620.0, |ui| {
+            ui.label(RichText::new(&u.name).size(20.0).strong());
+            ui.label(RichText::new(format!("Sign-in: {}", u.login)).color(MUTED));
+            ui.add_space(8.0);
+            ui.label(if computers.is_empty() {
+                RichText::new("No computers given to them yet (choose them in the web admin).").color(MUTED)
+            } else {
+                RichText::new(format!("Their computers: {}", computers.join(", ")))
+            });
+            ui.add_space(8.0);
+            let (line, color) = access_line(&u, now);
+            ui.label(RichText::new(line).size(16.0).color(color));
+            ui.add_space(12.0);
+            ui.label(RichText::new(if open { "Change it to, from now:" } else { "Let them use their computers for the next:" }).color(MUTED));
+            ui.horizontal(|ui| {
+                for h in crate::grants::ACCESS_HOURS {
+                    let label = format!("{h} h");
+                    let b = if h == crate::grants::ACCESS_DEFAULT_HOURS {
+                        primary(&label)
+                    } else {
+                        egui::Button::new(RichText::new(&label).size(15.0)).min_size(Vec2::new(70.0, 34.0))
+                    };
+                    let r = ui
+                        .add_enabled(!busy, b)
+                        .on_hover_text(format!("Until {}", clock_at(now + h * 3600)));
+                    if r.clicked() {
+                        set = Some(h);
+                    }
+                }
+            });
+            if open || is_asking(&u) {
+                ui.add_space(8.0);
+                let (label, hint) = if open {
+                    ("Take access away", "Their computers disappear from their list and open connections end now")
+                } else {
+                    ("Turn the request down", "They keep having no access; they can ask again")
+                };
+                let b = egui::Button::new(RichText::new(label).color(DANGER)).min_size(Vec2::new(0.0, 30.0));
+                if ui.add_enabled(!busy, b).on_hover_text(hint).clicked() {
+                    set = Some(0);
+                }
+            }
+        });
+        if let Some(h) = set {
+            self.start_user_access(ctx, &u.id, h);
+        }
+    }
+
+    /// A person not let in right now: an empty list, why, and "Ask for access".
+    fn no_access_ui(&mut self, ui: &mut egui::Ui) {
+        let asked = self.overview.as_ref().map_or(0, |o| o.access_asked);
+        ui.add_space(16.0);
+        ui.label(RichText::new("No access right now").size(18.0).strong());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Your computers are listed only while an administrator lets you use them, for up to {} hours at a time. Ask any administrator for access for the next hours.",
+                crate::grants::ACCESS_DEFAULT_HOURS
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(12.0);
+        if asked > 0 {
+            ui.label(RichText::new(format!("You asked at {}.", clock_at(asked))).color(AMBER));
+            ui.label(RichText::new("Your computers appear here as soon as an administrator lets you in.").color(MUTED));
+        } else {
+            let busy = self.job_ask.is_some();
+            let r = ui
+                .add_enabled(!busy, primary(if busy { "Asking..." } else { "Ask for access" }))
+                .on_hover_text("Every administrator sees your request in Farlink");
+            if r.clicked() {
+                let ctx = ui.ctx().clone();
+                self.start_ask_access(&ctx);
+            }
+        }
     }
 
     /// "Wake up": the relay asks a computer in the same LAN to send the
@@ -3505,6 +3747,39 @@ impl ViewerApp {
             }
             self.refresh(ctx);
         }
+        if let Some(r) = take_job(&mut self.job_access) {
+            match r {
+                Ok((id, name, hours, until)) => {
+                    if let Some(u) = self
+                        .overview
+                        .as_mut()
+                        .and_then(|o| o.users.iter_mut().find(|u| u.id == id))
+                    {
+                        u.access_until = until;
+                        u.access_asked = 0;
+                    }
+                    self.toast(if hours > 0 {
+                        format!("{name} can use their computers until {}", clock_at(until))
+                    } else {
+                        format!("{name} has no access now")
+                    });
+                }
+                Err(e) => self.toast(format!("Can't change the access: {e}")),
+            }
+            self.refresh(ctx);
+        }
+        if let Some(r) = take_job(&mut self.job_ask) {
+            match r {
+                Ok(at) => {
+                    if let Some(o) = self.overview.as_mut() {
+                        o.access_asked = at;
+                    }
+                    self.toast("Asked. Your computers appear as soon as an administrator lets you in");
+                }
+                Err(e) => self.toast(format!("Can't ask: {e}")),
+            }
+            self.refresh(ctx);
+        }
         if let Some(r) = take_job(&mut self.job_locate) {
             match r {
                 Ok(on) => {
@@ -3600,6 +3875,8 @@ impl ViewerApp {
                     .find(|m| Some(&m.machine.id) == self.selected.as_ref())
             })
             .filter(|m| m.online && (self.signed_in() || self.demo))
+            // The Users tab shows no screens.
+            .filter(|_| self.list_tab == ListTab::Computers)
             .filter(|m| {
                 !self
                     .sessions
@@ -3916,6 +4193,21 @@ impl ViewerApp {
             .exact_size(450.0)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0, LINE)))
             .show(ui, |ui| {
+                let admin = self.overview.as_ref().is_some_and(|o| o.role == "admin");
+                if !admin {
+                    self.list_tab = ListTab::Computers;
+                } else {
+                    self.list_tabs(ui);
+                    ui.add_space(8.0);
+                    if self.list_tab == ListTab::Users {
+                        self.users_list(ui);
+                        return;
+                    }
+                }
+                if self.overview.as_ref().is_some_and(Overview::needs_access) {
+                    self.no_access_ui(ui);
+                    return;
+                }
                 // A short list needs no search box and no count.
                 let few = self.overview.as_ref().is_some_and(|o| o.machines.len() < FEW_COMPUTERS);
                 if few {
@@ -3949,6 +4241,17 @@ impl ViewerApp {
                 };
                 let q = self.search.to_lowercase();
                 let is_admin = ov.role == "admin";
+                if !is_admin && ov.access_until > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "You can use your computers until {} ({} left)",
+                            clock_at(ov.access_until),
+                            time_left(ov.access_until.saturating_sub(ov.now))
+                        ))
+                        .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                }
                 // Tag filter: click tags to show only computers with all of them,
                 // right-click to leave out computers with them.
                 let mut open_tags = false;
@@ -4689,6 +4992,22 @@ impl ViewerApp {
             .show(ui, |ui| {
                 if !self.signed_in() && !self.demo {
                     self.login_card(ui);
+                    return;
+                }
+                if self.list_tab == ListTab::Users {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.user_card(&ctx, ui));
+                    return;
+                }
+                if self.overview.as_ref().is_some_and(Overview::needs_access) {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("Ask an administrator for access (on the left)")
+                                .color(MUTED)
+                                .size(16.0),
+                        );
+                    });
                     return;
                 }
                 let machine = self.overview.as_ref().and_then(|o| {
@@ -8033,6 +8352,60 @@ fn update_located(until: &mut HashMap<String, Instant>, o: &Overview, now: Insta
     new
 }
 
+/// What the left panel lists for administrators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListTab {
+    Computers,
+    Users,
+}
+
+/// A user waiting for an administrator to let them in.
+fn is_asking(u: &UserView) -> bool {
+    u.role == "user" && u.access_asked > 0
+}
+
+/// The Users tab's people (role User): asking ones first, then by name.
+fn people_in_order(users: &[UserView]) -> Vec<UserView> {
+    let mut v: Vec<UserView> = users.iter().filter(|u| u.role == "user").cloned().collect();
+    v.sort_by_key(|u| (!is_asking(u), u.access_asked, u.name.to_lowercase()));
+    v
+}
+
+/// A user's access in words, with its colour.
+fn access_line(u: &UserView, now: u64) -> (String, Color32) {
+    if now < u.access_until {
+        (
+            format!(
+                "Can use their computers until {} · {} left",
+                clock_at(u.access_until),
+                time_left(u.access_until - now)
+            ),
+            OK,
+        )
+    } else if u.access_asked > 0 {
+        (format!("Asking for access since {}", clock_at(u.access_asked)), AMBER)
+    } else {
+        ("No access now".into(), MUTED)
+    }
+}
+
+/// "18:30" on this computer's clock.
+fn clock_at(unix: u64) -> String {
+    let local = unix as i64 + crate::activity::local_offset_minutes() as i64 * 60;
+    let day = local.rem_euclid(86_400);
+    format!("{:02}:{:02}", day / 3600, day / 60 % 60)
+}
+
+/// "3 h 20 min", "45 min" (rounded up to the minute).
+fn time_left(secs: u64) -> String {
+    let mins = secs.div_ceil(60);
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
 /// "03:12" = 3 hours 12 minutes.
 fn hh_mm(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 3600, secs / 60 % 60)
@@ -11115,6 +11488,9 @@ mod tests {
         let mut o = sample_overview();
         o.user_name = name.into();
         o.role = role.into();
+        if role == "user" {
+            o.access_until = o.now + 3600;
+        }
         o
     }
 
@@ -11368,6 +11744,204 @@ mod tests {
         let days = t.iter().filter(|(s, _)| s.contains(" 2026-")).count();
         assert_eq!(days, view.days.len(), "every day kept");
         assert!(has(&t, "Only the last month"));
+    }
+
+    /// Draws the left list and the details for a frame with `events`;
+    /// returns every text drawn.
+    fn list_and_details(app: &mut ViewerApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 1000.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.machine_list(ui);
+            app.central(ui);
+        });
+        out.textures_delta.clear();
+        drawn_texts(&out)
+    }
+
+    /// Clicks the text that `pick` finds (a few frames to settle first),
+    /// then returns the text of the frames after.
+    fn click_text(app: &mut ViewerApp, ctx: &egui::Context, pick: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut at = None;
+        for _ in 0..3 {
+            at = list_and_details(app, ctx, vec![]).into_iter().find(|(t, _)| pick(t)).map(|(_, p)| p);
+        }
+        let seen: Vec<String> = list_and_details(app, ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+        let at = at.unwrap_or_else(|| panic!("not drawn: {seen:?}")) + Vec2::new(4.0, 4.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        list_and_details(app, ctx, vec![egui::Event::PointerMoved(at)]);
+        list_and_details(app, ctx, vec![button(true)]);
+        list_and_details(app, ctx, vec![button(false)]);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen = list_and_details(app, ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+        }
+        seen
+    }
+
+    #[test]
+    fn only_administrators_get_the_computers_and_users_tabs() {
+        let ctx = egui::Context::default();
+        for role in ["admin", "user"] {
+            let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+            app.overview = Some(overview_as("Anna", role));
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                seen = list_and_details(&mut app, &ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+            }
+            let tabs = seen.iter().any(|t| t == "Computers") && seen.iter().any(|t| t.starts_with("Users"));
+            if role == "admin" {
+                assert!(tabs, "{seen:?}");
+            } else {
+                assert!(
+                    !seen.iter().any(|t| t == "Computers" || t.starts_with("Users")),
+                    "no tab at all for a person: {seen:?}"
+                );
+            }
+            // The list is the computers (a person is let in here).
+            assert!(seen.iter().any(|t| t == "Office PC"), "{role}: {seen:?}");
+        }
+        // A person never gets the Users list, even if it was left picked.
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.overview = Some(overview_as("Anna", "user"));
+        app.list_tab = ListTab::Users;
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen = list_and_details(&mut app, &ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+        }
+        assert_eq!(app.list_tab, ListTab::Computers);
+        assert!(seen.iter().any(|t| t == "Office PC"), "{seen:?}");
+    }
+
+    #[test]
+    fn administrators_let_a_user_in_from_the_users_tab() {
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.demo = true;
+        let mut o = overview_as("Administrator", "admin");
+        let now = o.now;
+        o.users.push(UserView {
+            id: "u-olga".into(),
+            name: "Olga".into(),
+            login: "olga".into(),
+            role: "user".into(),
+            install_url: String::new(),
+            machines: vec!["demo-office".into()],
+            access_until: 0,
+            access_asked: now - 300,
+        });
+        o.users.push(UserView {
+            id: "u-boss".into(),
+            name: "Boss".into(),
+            login: "boss".into(),
+            role: "admin".into(),
+            install_url: String::new(),
+            machines: vec![],
+            access_until: 0,
+            access_asked: 0,
+        });
+        app.overview = Some(o);
+
+        // The tab says someone is asking; it lists people only, the asking one first and picked.
+        let seen = click_text(&mut app, &ctx, |t| t == "Users · 1 asking");
+        assert_eq!(app.list_tab, ListTab::Users);
+        assert!(!seen.iter().any(|t| t == "Boss"), "administrators always have access: {seen:?}");
+        let olga = seen.iter().position(|t| t == "Olga").expect("Olga listed");
+        let anna = seen.iter().position(|t| t == "Anna").expect("Anna listed");
+        assert!(olga < anna, "asking first: {seen:?}");
+        assert_eq!(app.selected_user.as_deref(), Some("u-olga"));
+        assert!(seen.iter().any(|t| t.starts_with("Asking for access since")), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Their computers: Office PC"), "{seen:?}");
+        for h in ["1 h", "3 h", "6 h", "12 h", "Turn the request down"] {
+            assert!(seen.iter().any(|t| t == h), "{h}: {seen:?}");
+        }
+        assert!(!seen.iter().any(|t| t == "Take access away"), "{seen:?}");
+
+        // 12 hours (the default, green) from now.
+        let seen = click_text(&mut app, &ctx, |t| t == "12 h");
+        let u = app.overview.as_ref().unwrap().users.iter().find(|u| u.id == "u-olga").unwrap().clone();
+        assert_eq!((u.access_until, u.access_asked), (now + 12 * 3600, 0));
+        assert!(seen.iter().any(|t| t.starts_with("Can use their computers until") && t.ends_with("12 h left")), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Users"), "nobody asking now: {seen:?}");
+
+        // Taken away again.
+        click_text(&mut app, &ctx, |t| t == "Take access away");
+        let u = app.overview.as_ref().unwrap().users.iter().find(|u| u.id == "u-olga").unwrap().clone();
+        assert_eq!(u.access_until, 0);
+
+        // Another user is picked with a click; back to the computers.
+        click_text(&mut app, &ctx, |t| t == "Anna");
+        assert_eq!(app.selected_user.as_deref(), Some("demo-user-anna"));
+        let seen = click_text(&mut app, &ctx, |t| t == "Computers");
+        assert_eq!(app.list_tab, ListTab::Computers);
+        assert!(seen.iter().any(|t| t == "Office PC"), "{seen:?}");
+    }
+
+    #[test]
+    fn people_without_access_see_no_computers_and_ask_for_it() {
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.demo = true;
+        let mut o = overview_as("Anna", "user");
+        o.access_until = 0;
+        let names: Vec<String> = o.machines.iter().map(|m| m.machine.name.clone()).collect();
+        let now = o.now;
+        app.overview = Some(o);
+        let seen = click_text(&mut app, &ctx, |t| t == "Ask for access");
+        for n in &names {
+            assert!(!seen.contains(n), "{n} must not be listed: {seen:?}");
+        }
+        assert!(seen.iter().any(|t| t == "No access right now"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Ask an administrator for access (on the left)"), "{seen:?}");
+        assert_eq!(app.overview.as_ref().unwrap().access_asked, now);
+        assert!(seen.iter().any(|t| t.starts_with("You asked at")), "{seen:?}");
+        assert!(!seen.iter().any(|t| t == "Ask for access"), "asked once: {seen:?}");
+
+        // An administrator let her in: her computers, and until when.
+        let o = app.overview.as_mut().unwrap();
+        o.access_until = now + 3 * 3600;
+        o.access_asked = 0;
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen = list_and_details(&mut app, &ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+        }
+        assert!(seen.iter().any(|t| t.starts_with("You can use your computers until") && t.ends_with("(3 h left)")), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Office PC"), "{seen:?}");
+    }
+
+    #[test]
+    fn access_is_put_in_words() {
+        assert_eq!(time_left(45 * 60), "45 min");
+        assert_eq!(time_left(45 * 60 - 10), "45 min", "rounded up");
+        assert_eq!(time_left(3 * 3600), "3 h");
+        assert_eq!(time_left(3 * 3600 + 20 * 60), "3 h 20 min");
+        assert_eq!(clock_at(0).len(), 5);
+        let mut u = UserView {
+            id: "u".into(),
+            name: "U".into(),
+            login: "u".into(),
+            role: "user".into(),
+            install_url: String::new(),
+            machines: vec![],
+            access_until: 0,
+            access_asked: 0,
+        };
+        assert_eq!(access_line(&u, 100), ("No access now".to_string(), MUTED));
+        u.access_asked = 50;
+        assert_eq!(access_line(&u, 100).1, AMBER);
+        assert!(is_asking(&u));
+        u.access_until = 100 + 3600;
+        let (text, color) = access_line(&u, 100);
+        assert!(text.ends_with("1 h left") && color == OK, "{text}");
+        assert!(!access_line(&u, 100 + 3600).0.contains("until"), "over at the end");
     }
 
     #[test]
