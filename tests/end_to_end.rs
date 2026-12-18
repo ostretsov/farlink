@@ -4051,6 +4051,24 @@ async fn installation_logs_are_for_the_administrator_only() {
 /// stand-in helper (and a `sudo` that just runs the command).
 #[cfg(unix)]
 async fn run_linux_script(s: &TestServer, helper_exit: i32) -> (i32, String) {
+    run_linux_script_with(
+        s,
+        &format!(
+            "echo \"stand-in host: $*\"\necho 'something went wrong' >&2\nexit {helper_exit}\n"
+        ),
+        None,
+    )
+    .await
+}
+
+/// The real Linux install script with a stand-in host (`host` = its shell
+/// body), stopped after `limit` when given (exit code then -1).
+#[cfg(unix)]
+async fn run_linux_script_with(
+    s: &TestServer,
+    host: &str,
+    limit: Option<std::time::Duration>,
+) -> (i32, String) {
     use std::os::unix::fs::PermissionsExt;
     let dir = farlink::util::unique_temp_dir("farlink-script");
     let bin = dir.join("bin");
@@ -4061,11 +4079,7 @@ async fn run_linux_script(s: &TestServer, helper_exit: i32) -> (i32, String) {
     for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
         let rel = s.relay.cfg.releases_dir.join(target);
         std::fs::create_dir_all(&rel).unwrap();
-        std::fs::write(
-            rel.join("farlink-host"),
-            format!("#!/bin/sh\necho \"stand-in host: $*\"\necho 'something went wrong' >&2\nexit {helper_exit}\n"),
-        )
-        .unwrap();
+        std::fs::write(rel.join("farlink-host"), format!("#!/bin/sh\n{host}")).unwrap();
     }
     let token = s.relay.enroll_token();
     let base = s.url.clone();
@@ -4093,9 +4107,18 @@ async fn run_linux_script(s: &TestServer, helper_exit: i32) -> (i32, String) {
         )
         .env_remove("SUDO_USER")
         .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .unwrap();
+        .kill_on_drop(true)
+        .output();
+    let out = match limit {
+        Some(limit) => match tokio::time::timeout(limit, out).await {
+            Ok(out) => out.unwrap(),
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(dir);
+                return (-1, String::new());
+            }
+        },
+        None => out.await.unwrap(),
+    };
     let shown =
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     let _ = std::fs::remove_dir_all(dir);
@@ -4119,6 +4142,15 @@ async fn linux_install_script_sends_what_it_showed() {
     let text = install_log_text(&s, &id).await;
     assert!(text.contains("Install started on"), "{text}");
     assert!(text.contains("Downloading the Farlink host..."), "{text}");
+    // Milestones also went out live, each with the time it arrived.
+    for live in [
+        " script Downloading the Farlink host...",
+        " script Starting the host installer (its steps follow)...",
+        " script Host installer finished after ",
+    ] {
+        assert!(text.contains(live), "live line {live:?}: {text}");
+    }
+    assert!(text.contains(" MB in "), "download size and time: {text}");
     assert!(text.contains("stand-in host: install --server"), "{text}");
     assert!(
         text.contains(&format!("--install-id {id}")),
@@ -4145,6 +4177,32 @@ async fn linux_install_script_sends_what_it_showed() {
         "{text}"
     );
     assert!(!text.contains("Done."), "{text}");
+}
+
+/// The install never finishes (here the host installer hangs; on a real PC
+/// it was a hung `netsh`, then a restart): the relay's log still shows how
+/// far it got, since the script sends each milestone as it happens.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_that_never_finishes_still_shows_how_far_it_got() {
+    let s = start_server().await;
+    let (code, _) = run_linux_script_with(
+        &s,
+        "echo 'stand-in host hangs'\nsleep 20\n",
+        Some(std::time::Duration::from_secs(4)),
+    )
+    .await;
+    assert_eq!(code, -1, "stopped while hanging");
+    let logs = install_logs(&s).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["outcome"], "started", "never finished");
+    let text = install_log_text(&s, logs[0]["id"].as_str().unwrap()).await;
+    assert!(text.contains(" MB in "), "{text}");
+    assert!(
+        text.contains(" script Starting the host installer (its steps follow)..."),
+        "{text}"
+    );
+    assert!(!text.contains("Host installer finished"), "{text}");
 }
 
 /// The real `farlink-host install`, failing before it changes anything
@@ -4183,6 +4241,17 @@ async fn helper_installer_sends_its_error() {
         "{text}"
     );
     assert!(text.contains("--user no-such-user-farlink-test"), "{text}");
+    // Its lines went out live (time + source before each) and the last
+    // part only adds the result, so nothing is in the log twice.
+    assert!(
+        text.lines().any(
+            |l| l.ends_with("error: user 'no-such-user-farlink-test' not found")
+                && l.contains(" host ")
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Host installer FAILED after "), "{text}");
+    assert_eq!(text.matches("not found").count(), 1, "{text}");
     assert!(
         text.contains("error: user 'no-such-user-farlink-test' not found"),
         "{text}"

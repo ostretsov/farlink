@@ -97,8 +97,15 @@ fn outcome_word(s: &str) -> &'static str {
         "started" => "started",
         "ok" => "ok",
         "failed" => "failed",
+        "progress" => "progress",
         _ => "",
     }
+}
+
+/// `HH:MM:SS` (UTC) of `secs`.
+fn clock(secs: u64) -> String {
+    let t = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
 
 /// The text cut to at most `max` bytes without splitting a character.
@@ -196,8 +203,13 @@ impl InstallLogs {
             info.os = os;
         }
         let outcome = outcome_word(part.outcome);
-        // "started" never hides an earlier final word.
-        if !outcome.is_empty() && (outcome != "started" || info.outcome.is_empty()) {
+        let live = outcome == "progress";
+        // "started" (and a live part) never hides an earlier final word.
+        if live {
+            if info.outcome.is_empty() {
+                info.outcome = "started".to_string();
+            }
+        } else if !outcome.is_empty() && (outcome != "started" || info.outcome.is_empty()) {
             info.outcome = outcome.to_string();
         }
         let source = match field(part.source, 20) {
@@ -213,20 +225,30 @@ impl InstallLogs {
             text = text.replace(token, TOKEN_MARK);
         }
         let text = text.replace("\r\n", "\n");
-        let mut chunk = format!(
-            "=== {} UTC · {source}{} ===\n{}",
-            crate::mcp::date(now),
-            if outcome.is_empty() {
-                String::new()
-            } else {
-                format!(" · {outcome}")
-            },
-            text
-        );
-        if !chunk.ends_with('\n') {
+        let mut chunk = if live {
+            // Lines sent while installing: each marked with the time it
+            // arrived and who sent it, no part header (many small parts).
+            let time = clock(now);
+            text.lines()
+                .map(|l| format!("{time} {source:<6} {l}\n"))
+                .collect::<String>()
+        } else {
+            let mut chunk = format!(
+                "=== {} UTC · {source}{} ===\n{}",
+                crate::mcp::date(now),
+                if outcome.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {outcome}")
+                },
+                text
+            );
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
             chunk.push('\n');
-        }
-        chunk.push('\n');
+            chunk
+        };
         let room = MAX_LOG_BYTES.saturating_sub(info.size as usize);
         if chunk.len() > room {
             info.truncated = true;
@@ -613,6 +635,60 @@ mod tests {
             .append(ID, "", "", &part("script", "nonsense", "x"), 3)
             .unwrap();
         assert_eq!(info.outcome, "failed");
+    }
+
+    #[test]
+    fn live_lines_get_their_time_and_never_set_the_outcome() {
+        let l = logs();
+        // 2026-12-18 10:20:30 UTC
+        let t = 1_797_589_230;
+        let info = l
+            .append(
+                ID,
+                "",
+                "",
+                &part("host", "progress", "[1/2] run a\n    done in 0.1 s\n"),
+                t,
+            )
+            .unwrap();
+        assert_eq!(info.outcome, "started", "running");
+        l.append(
+            ID,
+            "",
+            "",
+            &part("script", "progress", "Downloading"),
+            t + 61,
+        )
+        .unwrap();
+        let info = l
+            .append(
+                ID,
+                "",
+                "",
+                &part("host", "failed", "Host installer FAILED after 9 s."),
+                t + 62,
+            )
+            .unwrap();
+        assert_eq!(info.outcome, "failed");
+        let info = l
+            .append(ID, "", "", &part("host", "progress", "late line"), t + 63)
+            .unwrap();
+        assert_eq!(
+            info.outcome, "failed",
+            "a late live line never hides the result"
+        );
+        let (_, text) = l.read(ID).unwrap();
+        assert!(
+            text.starts_with(
+                "10:20:30 host   [1/2] run a\n10:20:30 host       done in 0.1 s\n10:21:31 script Downloading\n=== "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("· host · failed ===\nHost installer FAILED after 9 s.\n\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("10:21:33 host   late line\n"), "{text}");
     }
 
     #[test]

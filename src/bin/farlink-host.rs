@@ -105,16 +105,38 @@ fn real_main(args: &Args) -> Result<i32> {
                 .unwrap_or_else(|| farlink::util::random_token(16));
             let all_args: Vec<String> = std::env::args().skip(1).collect();
             let mut log = farlink::install::install_log_header(&all_args, dry);
-            let result = install_helper(args, &server, token, &install_id, dry, &mut log);
+            // Every line goes to the relay as it happens: a step that hangs
+            // or a restart in the middle still shows how far it got.
+            let mut live =
+                (!dry).then(|| farlink::install::LiveLog::to_relay(&server, token, &install_id));
+            let mut report = |text: &str| {
+                if let Some(live) = live.as_mut() {
+                    live.update(text);
+                }
+            };
+            report(&log);
+            let result = install_helper(
+                args,
+                &server,
+                token,
+                &install_id,
+                dry,
+                &mut log,
+                &mut report,
+            );
             if let Err(e) = &result
                 && !log.contains("error: ")
             {
                 log.push_str(&format!("error: {e:#}\n"));
             }
-            if !dry {
+            if let Some(live) = live {
+                let took = live.elapsed();
+                let all_sent = live.finish(&log, std::time::Duration::from_secs(20));
                 let outcome = if result.is_ok() { "ok" } else { "failed" };
+                let text =
+                    farlink::install::final_install_part(&log, all_sent, result.is_ok(), took);
                 if let Err(e) =
-                    farlink::install::send_install_log(&server, token, &install_id, outcome, &log)
+                    farlink::install::send_install_log(&server, token, &install_id, outcome, &text)
                 {
                     println!("(The installation log could not be sent to the server: {e})");
                 }
@@ -194,6 +216,7 @@ fn install_helper(
     install_id: &str,
     dry: bool,
     log: &mut String,
+    report: &mut dyn FnMut(&str),
 ) -> Result<()> {
     #[cfg(windows)]
     let steps = {
@@ -255,7 +278,8 @@ fn install_helper(
         };
         farlink::install::host_linux_plan(server, token, Some(install_id), &here)
     };
-    let done = farlink::install::execute_logged(&steps, dry, log);
+    report(log);
+    let done = farlink::install::execute_reported(&steps, dry, log, report);
     // The copy `detach_if_inside_helper` made is not needed any more.
     #[cfg(not(windows))]
     if args.has("detached")

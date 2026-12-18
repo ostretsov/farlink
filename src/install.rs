@@ -735,14 +735,25 @@ pub fn server_linux_plan(
 
 /// Run every step. With `dry_run` only print them.
 pub fn execute(steps: &[Step], dry_run: bool) -> Result<()> {
-    run_steps(steps, dry_run, None)
+    run_steps(steps, dry_run, None, &mut |_| {})
 }
 
 /// Like [`execute`], and everything shown also goes into `log` (the
 /// installation log the relay keeps, see `install_log`): each step, the
 /// output of the programs run (captured, then shown) and the error.
 pub fn execute_logged(steps: &[Step], dry_run: bool, log: &mut String) -> Result<()> {
-    let result = run_steps(steps, dry_run, Some(log));
+    execute_reported(steps, dry_run, log, &mut |_| {})
+}
+
+/// Like [`execute_logged`], calling `report` with the whole log so far after
+/// every line, so it can go out while the install runs ([`LiveLog`]).
+pub fn execute_reported(
+    steps: &[Step],
+    dry_run: bool,
+    log: &mut String,
+    report: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let result = run_steps(steps, dry_run, Some(log), report);
     if let Err(e) = &result {
         log.push_str(&format!("error: {e:#}\n"));
     }
@@ -775,8 +786,18 @@ fn run_limited(mut cmd: std::process::Command, capture: bool, limit: Duration) -
             bytes
         })
     };
-    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -805,13 +826,19 @@ fn run_limited(mut cmd: std::process::Command, capture: bool, limit: Duration) -
     Ok(Ran { status, output })
 }
 
-fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Result<()> {
+fn run_steps(
+    steps: &[Step],
+    dry_run: bool,
+    mut log: Option<&mut String>,
+    report: &mut dyn FnMut(&str),
+) -> Result<()> {
     let capture = log.is_some();
     let mut say = |line: &str| {
         println!("{line}");
         if let Some(log) = log.as_deref_mut() {
             log.push_str(line);
             log.push('\n');
+            report(log);
         }
     };
     for (i, step) in steps.iter().enumerate() {
@@ -819,112 +846,130 @@ fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Res
         if dry_run {
             continue;
         }
-        match step {
-            Step::Mkdir(p) => {
-                std::fs::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?
-            }
-            Step::CopySelf(to) => {
-                let me = std::env::current_exe()?;
-                if me != *to {
-                    // A running copy cannot be overwritten on Windows: move it aside.
-                    if to.exists() {
-                        let _ = crate::update::replace_exe(to, &std::fs::read(&me)?);
-                    } else {
-                        std::fs::copy(&me, to)
-                            .with_context(|| format!("copying to {}", to.display()))?;
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
-                }
-            }
-            Step::CopyDir { from, to } => {
-                if from.is_dir() {
-                    copy_dir(from, to)?;
-                }
-            }
-            Step::WriteFile {
-                path,
-                contents,
-                mode,
-            } => {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(path, contents)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                #[cfg(unix)]
-                if let Some(mode) = mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))?;
-                }
-                #[cfg(not(unix))]
-                let _ = mode;
-            }
-            Step::EnsureLine { path, line } => {
-                let current = std::fs::read_to_string(path).unwrap_or_default();
-                if let Some(updated) = with_line(&current, line) {
-                    std::fs::write(path, updated)?;
-                }
-            }
-            Step::Run {
-                program,
-                args,
-                ignore_failure,
-                limit,
-            } => {
-                // Logged: the output is captured so it is in the log too.
-                let mut cmd = std::process::Command::new(program);
-                cmd.args(args);
-                let outcome = run_limited(cmd, capture, *limit);
-                if let Ok(Ran { output, .. }) = &outcome {
-                    for line in output.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
-                        say(&format!("    {line}"));
-                    }
-                }
-                let secs = limit.as_secs();
-                match outcome {
-                    Ok(Ran { status: Some(s), .. }) if s.success() => {}
-                    Ok(Ran { status: Some(s), .. }) if *ignore_failure => {
-                        say(&format!("    (failed: {s}, not needed)"))
-                    }
-                    Ok(Ran { status: None, .. }) if *ignore_failure => say(&format!(
-                        "    (still running after {secs} s: stopped, not needed)"
-                    )),
-                    Err(e) if *ignore_failure => {
-                        say(&format!("    (could not start: {e}, not needed)"))
-                    }
-                    Ok(Ran { status: Some(s), .. }) => {
-                        bail!("`{}` failed ({s})", step.describe())
-                    }
-                    Ok(Ran { status: None, .. }) => {
-                        bail!("`{}` was still running after {secs} s", step.describe())
-                    }
-                    Err(e) => bail!("`{}` could not start: {e}", step.describe()),
-                }
-            }
-            Step::SetIni {
-                path,
-                section,
-                key,
-                value,
-            } => {
-                if let Ok(current) = std::fs::read_to_string(path) {
-                    if let Some(updated) = with_ini_value(&current, section, key, value) {
-                        std::fs::write(path, updated)
-                            .with_context(|| format!("writing {}", path.display()))?;
-                    }
-                } else {
-                    say(&format!(
-                        "    ({} is not there, not needed)",
-                        path.display()
-                    ));
-                }
-            }
-            Step::Note(n) => say(&format!("    {n}")),
+        let started = std::time::Instant::now();
+        let result = run_step(step, capture, &mut say);
+        let took = format!("{:.1} s", started.elapsed().as_secs_f64());
+        match &result {
+            Ok(()) if matches!(step, Step::Note(_)) => {}
+            Ok(()) => say(&format!("    done in {took}")),
+            Err(e) => say(&format!("    FAILED after {took}: {e:#}")),
         }
+        result?;
+    }
+    Ok(())
+}
+
+/// Carry out one step; what it prints goes through `say`.
+fn run_step(step: &Step, capture: bool, say: &mut dyn FnMut(&str)) -> Result<()> {
+    match step {
+        Step::Mkdir(p) => {
+            std::fs::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?
+        }
+        Step::CopySelf(to) => {
+            let me = std::env::current_exe()?;
+            if me != *to {
+                // A running copy cannot be overwritten on Windows: move it aside.
+                if to.exists() {
+                    let _ = crate::update::replace_exe(to, &std::fs::read(&me)?);
+                } else {
+                    std::fs::copy(&me, to)
+                        .with_context(|| format!("copying to {}", to.display()))?;
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        Step::CopyDir { from, to } => {
+            if from.is_dir() {
+                copy_dir(from, to)?;
+            }
+        }
+        Step::WriteFile {
+            path,
+            contents,
+            mode,
+        } => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, contents)
+                .with_context(|| format!("writing {}", path.display()))?;
+            #[cfg(unix)]
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        }
+        Step::EnsureLine { path, line } => {
+            let current = std::fs::read_to_string(path).unwrap_or_default();
+            if let Some(updated) = with_line(&current, line) {
+                std::fs::write(path, updated)?;
+            }
+        }
+        Step::Run {
+            program,
+            args,
+            ignore_failure,
+            limit,
+        } => {
+            // Logged: the output is captured so it is in the log too.
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args);
+            let outcome = run_limited(cmd, capture, *limit);
+            if let Ok(Ran { output, .. }) = &outcome {
+                for line in output.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+                    say(&format!("    {line}"));
+                }
+            }
+            let secs = limit.as_secs();
+            match outcome {
+                Ok(Ran {
+                    status: Some(s), ..
+                }) if s.success() => {}
+                Ok(Ran {
+                    status: Some(s), ..
+                }) if *ignore_failure => say(&format!("    (failed: {s}, not needed)")),
+                Ok(Ran { status: None, .. }) if *ignore_failure => say(&format!(
+                    "    (still running after {secs} s: stopped, not needed)"
+                )),
+                Err(e) if *ignore_failure => {
+                    say(&format!("    (could not start: {e}, not needed)"))
+                }
+                Ok(Ran {
+                    status: Some(s), ..
+                }) => {
+                    bail!("`{}` failed ({s})", step.describe())
+                }
+                Ok(Ran { status: None, .. }) => {
+                    bail!("`{}` was still running after {secs} s", step.describe())
+                }
+                Err(e) => bail!("`{}` could not start: {e}", step.describe()),
+            }
+        }
+        Step::SetIni {
+            path,
+            section,
+            key,
+            value,
+        } => {
+            if let Ok(current) = std::fs::read_to_string(path) {
+                if let Some(updated) = with_ini_value(&current, section, key, value) {
+                    std::fs::write(path, updated)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                }
+            } else {
+                say(&format!(
+                    "    ({} is not there, not needed)",
+                    path.display()
+                ));
+            }
+        }
+        Step::Note(n) => say(&format!("    {n}")),
     }
     Ok(())
 }
@@ -973,6 +1018,113 @@ pub fn send_install_log(
         .send(text.as_bytes())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+/// Sends the installation log to the relay **while** the install runs, so a
+/// step that hangs, or a computer that restarts in the middle, still leaves
+/// the steps so far (each started, then done / failed with its time) in the
+/// relay's log. Sending happens on its own thread: a slow or unreachable
+/// relay never holds up the install. Lines that could not be sent are tried
+/// again with the next ones.
+pub struct LiveLog {
+    tx: Option<std::sync::mpsc::Sender<String>>,
+    /// Bytes of the log handed to the thread so far.
+    handed: usize,
+    /// The thread's last word: was everything delivered?
+    done: std::sync::mpsc::Receiver<bool>,
+    started: std::time::Instant,
+}
+
+impl LiveLog {
+    /// `send` delivers one piece of text (called on the sending thread).
+    pub fn new(mut send: impl FnMut(&str) -> Result<()> + Send + 'static) -> LiveLog {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pending = String::new();
+            while let Ok(text) = rx.recv() {
+                pending.push_str(&text);
+                while let Ok(more) = rx.try_recv() {
+                    pending.push_str(&more);
+                }
+                if send(&pending).is_ok() {
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() && send(&pending).is_ok() {
+                pending.clear();
+            }
+            let _ = done_tx.send(pending.is_empty());
+        });
+        LiveLog {
+            tx: Some(tx),
+            handed: 0,
+            done,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Live parts of `farlink-host install` (`outcome=progress`).
+    pub fn to_relay(server: &str, token: &str, install_id: &str) -> LiveLog {
+        let url = install_log_url(server, token, install_id, "host", "progress");
+        let agent = crate::dns::agent(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(10)))
+                .build(),
+        );
+        LiveLog::new(move |text| {
+            agent
+                .post(&url)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .send(text.as_bytes())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        })
+    }
+
+    /// `log` is the whole log so far; what is new in it goes out.
+    pub fn update(&mut self, log: &str) {
+        if log.len() < self.handed || !log.is_char_boundary(self.handed) {
+            self.handed = 0;
+        }
+        if log.len() > self.handed
+            && let Some(tx) = &self.tx
+        {
+            let _ = tx.send(log[self.handed..].to_string());
+            self.handed = log.len();
+        }
+    }
+
+    /// Hand over the rest of `log` and wait up to `wait` for it to go out.
+    /// True when the relay has every line.
+    pub fn finish(mut self, log: &str, wait: Duration) -> bool {
+        self.update(log);
+        self.tx = None;
+        self.done.recv_timeout(wait).unwrap_or(false)
+    }
+
+    /// Time since the install started.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// The last part `farlink-host install` sends (with the final outcome):
+/// when every line already went out live, only the result; otherwise the
+/// whole log, so nothing is missing.
+pub fn final_install_part(log: &str, all_sent: bool, ok: bool, took: Duration) -> String {
+    let result = format!(
+        "Host installer {} after {:.1} s.\n",
+        if ok { "finished" } else { "FAILED" },
+        took.as_secs_f64()
+    );
+    if all_sent {
+        result
+    } else {
+        format!(
+            "{log}(Not every line reached the server while installing: this is the whole log.)\n{result}"
+        )
+    }
 }
 
 /// The first lines of the helper's installation log: what it was asked to
@@ -1174,7 +1326,10 @@ mod tests {
             "before copying"
         );
         // The service starts before the firewall rules (they may time out).
-        let start = cmds.iter().position(|c| c == "sc.exe start FarlinkHost").unwrap();
+        let start = cmds
+            .iter()
+            .position(|c| c == "sc.exe start FarlinkHost")
+            .unwrap();
         assert!(cmds[start + 1..].iter().all(|c| c.starts_with("netsh.exe")));
         let cfg = steps
             .iter()
@@ -1604,6 +1759,88 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn each_step_reports_its_start_at_once_then_its_time_and_result() {
+        let steps = vec![
+            Step::run("sh", &["-c", "sleep 0.3"]),
+            Step::try_run("sh", &["-c", "exit 4"]),
+            Step::run("sh", &["-c", "echo broke >&2; exit 2"]),
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        let mut log = String::new();
+        assert!(
+            execute_reported(&steps, false, &mut log, &mut |l| seen.push(l.to_string())).is_err()
+        );
+        // The start went out before the slow step finished.
+        assert!(
+            seen.iter()
+                .any(|l| l.contains("[1/3]") && !l.contains("done in")),
+            "{seen:?}"
+        );
+        let first_done = log.lines().find(|l| l.contains("done in")).unwrap();
+        let secs: f64 = first_done.trim()["done in ".len()..]
+            .trim_end_matches(" s")
+            .parse()
+            .unwrap();
+        assert!(secs >= 0.3, "{first_done}");
+        assert!(
+            log.contains("not needed)\n    done in"),
+            "ignored failure goes on: {log}"
+        );
+        assert!(log.contains("    FAILED after "), "{log}");
+        assert!(log.contains("broke"), "{log}");
+        // Every report is the whole log so far (the failure line included).
+        let last = seen.last().unwrap();
+        assert!(
+            log.starts_with(last.as_str()) && last.contains("FAILED after"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn live_log_sends_in_order_and_retries_what_failed() {
+        use std::sync::{Arc, Mutex};
+        let got = Arc::new(Mutex::new(String::new()));
+        let fails = Arc::new(Mutex::new(1));
+        let (g, f) = (got.clone(), fails.clone());
+        let mut live = LiveLog::new(move |text| {
+            let mut f = f.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                anyhow::bail!("relay away");
+            }
+            g.lock().unwrap().push_str(text);
+            Ok(())
+        });
+        let mut log = String::from("one\n");
+        live.update(&log);
+        std::thread::sleep(Duration::from_millis(100));
+        log.push_str("two\n");
+        live.update(&log);
+        live.update(&log);
+        log.push_str("three\n");
+        assert!(live.finish(&log, Duration::from_secs(5)));
+        assert_eq!(
+            *got.lock().unwrap(),
+            "one\ntwo\nthree\n",
+            "first failure resent, nothing twice"
+        );
+
+        // The relay never answers: finish says so (the last part then has it all).
+        let live = LiveLog::new(|_| anyhow::bail!("down"));
+        assert!(!live.finish("x\n", Duration::from_secs(5)));
+        let all = final_install_part("[1/2] a\n", false, false, Duration::from_millis(1500));
+        assert!(
+            all.starts_with("[1/2] a\n") && all.ends_with("Host installer FAILED after 1.5 s.\n"),
+            "{all}"
+        );
+        assert_eq!(
+            final_install_part("[1/2] a\n", true, true, Duration::from_secs(42)),
+            "Host installer finished after 42.0 s.\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_hung_program_is_stopped_at_its_time_limit() {
         let started = std::time::Instant::now();
         let steps = vec![
@@ -1632,7 +1869,10 @@ mod tests {
             &[],
         );
         let cmds = runs(&steps);
-        let start = cmds.iter().position(|c| c == "sc.exe start FarlinkHost").unwrap();
+        let start = cmds
+            .iter()
+            .position(|c| c == "sc.exe start FarlinkHost")
+            .unwrap();
         for (i, step) in steps.iter().enumerate() {
             let Step::Run {
                 program,

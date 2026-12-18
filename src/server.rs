@@ -1825,20 +1825,32 @@ report() {{
   curl -fsS -m 15 -o /dev/null -H 'Content-Type: text/plain; charset=utf-8' --data-binary @"$2" \
     "$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=$1&host=$HOST" 2>/dev/null || true
 }}
+# Shown here and sent at once (live), so the log shows how far it got even
+# when something hangs or the computer restarts in the middle.
+progress() {{
+  echo "$*"
+  printf '%s\n' "$*" | curl -fsS -m 5 -o /dev/null -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- \
+    "$SERVER/install/$TOKEN/log?id=$ID&source=script&outcome=progress&host=$HOST" 2>/dev/null || true
+}}
 fail() {{ echo "Install failed: $*" >&2; exit 1; }}
 main() {{
   echo "Farlink install $ID on $(uname -n) ($(uname -sm)), run by $(id -un)"
   TARGET=x86_64-unknown-linux-gnu
   case "$(uname -m)" in aarch64|arm64) TARGET=aarch64-unknown-linux-gnu;; esac
   TMP=$(mktemp -d) || fail "could not make a temporary folder"
-  echo "Downloading the Farlink host..."
-  curl -fsSL "$SERVER/download/$TARGET/farlink-host" -o "$TMP/farlink-host" || fail "could not download the host from $SERVER"
+  progress "Downloading the Farlink host..."
+  T=$(date +%s)
+  curl -fsSL "$SERVER/download/$TARGET/farlink-host" -o "$TMP/farlink-host" || fail "could not download the host from $SERVER after $(( $(date +%s) - T )) s"
+  progress "  downloaded $(( $(wc -c < "$TMP/farlink-host") / 1048576 )) MB in $(( $(date +%s) - T )) s"
   chmod +x "$TMP/farlink-host" || fail "could not make the host runnable"
   USER_NAME="${{SUDO_USER:-$(id -un)}}"
   echo "Desktop user: $USER_NAME"
   if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; else SUDO=; fi
+  progress "Starting the host installer (its steps follow)..."
+  T=$(date +%s)
   $SUDO "$TMP/farlink-host" install --server "$SERVER" --token "$TOKEN" --user "$USER_NAME" --install-id "$ID" \
-    || fail "the host installer stopped with an error (see above)"
+    || fail "the host installer stopped with an error after $(( $(date +%s) - T )) s (see above)"
+  progress "Host installer finished after $(( $(date +%s) - T )) s."
   rm -rf "$TMP"
   echo "Done."
 }}
@@ -1897,11 +1909,20 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 }}
 $id = [guid]::NewGuid().ToString()
 $log = Join-Path $env:TEMP "farlink-install-$id.log"
-function Send-Log($outcome, $text) {{
+function Send-Log($outcome, $text, $timeout = 15) {{
   try {{
     $url = "$server/install/$token/log?id=$id&source=script&outcome=$outcome&host=" + [uri]::EscapeDataString($env:COMPUTERNAME)
-    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -TimeoutSec 15 -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes([string]$text)) | Out-Null
+    Invoke-WebRequest -UseBasicParsing -Method Post -Uri $url -TimeoutSec $timeout -ContentType 'text/plain; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes([string]$text)) | Out-Null
   }} catch {{ }}
+}}
+# Shown here and sent at once (live), so the log shows how far it got even
+# when something hangs or the computer restarts in the middle.
+function Progress($text) {{
+  Write-Host $text
+  Send-Log 'progress' $text 5
+}}
+function Took($since) {{
+  "$([math]::Round(((Get-Date) - $since).TotalSeconds, 1)) s"
 }}
 function Report($outcome) {{
   try {{ Stop-Transcript | Out-Null }} catch {{ }}
@@ -1926,24 +1947,33 @@ Write-Host "Farlink install $id on $env:COMPUTERNAME ($([Environment]::OSVersion
 # the Farlink folders (and a private download folder) before downloading.
 $dl = Join-Path $env:TEMP 'farlink-setup'
 $allowed = @("$env:ProgramFiles\Farlink", "$env:ProgramData\Farlink", $dl)
-try {{ Add-MpPreference -ExclusionPath $allowed -ErrorAction Stop }} catch {{ Write-Host "Note: could not add Windows Defender exclusions ($($_.Exception.Message))." }}
+Progress 'Adding Windows Defender exclusions...'
+$t = Get-Date
+try {{
+  Add-MpPreference -ExclusionPath $allowed -ErrorAction Stop
+  Progress "  done in $(Took $t)"
+}} catch {{ Progress "  Note: could not add Windows Defender exclusions after $(Took $t) ($($_.Exception.Message))." }}
 New-Item -ItemType Directory -Force $dl | Out-Null
 $tmp = Join-Path $dl 'farlink-host-setup.exe'
-Write-Host 'Downloading the Farlink host...'
+Progress 'Downloading the Farlink host...'
+$t = Get-Date
 try {{
   Invoke-WebRequest -UseBasicParsing -Uri "$server/download/x86_64-pc-windows-gnu/farlink-host.exe" -OutFile $tmp
 }} catch {{
-  Fail "Could not download the Farlink host from $server : $($_.Exception.Message)"
+  Fail "Could not download the Farlink host from $server after $(Took $t): $($_.Exception.Message)"
 }}
+Progress "  downloaded $([math]::Round((Get-Item $tmp).Length / 1MB, 1)) MB in $(Took $t)"
 Start-Sleep -Seconds 2
 if (-not (Test-Path $tmp)) {{
   Fail ("The downloaded host disappeared - most likely your antivirus (Windows Defender) removed it.`n" +
         "Open Windows Security > Virus & threat protection > Protection history, allow 'farlink-host', then run this install link again.")
 }}
 # The host sends its own steps and output to the same log (--install-id).
+Progress 'Starting the host installer (its steps follow)...'
+$t = Get-Date
 & $tmp install --server $server --token $token --install-id $id
 $code = $LASTEXITCODE
-Write-Host "Host installer finished (exit code $code)."
+Progress "Host installer finished (exit code $code) after $(Took $t)."
 Remove-Item $tmp -ErrorAction SilentlyContinue
 try {{ Remove-MpPreference -ExclusionPath $dl -ErrorAction Stop }} catch {{ }}
 if ($code -ne 0) {{
@@ -5305,6 +5335,25 @@ console.log('ok');
         );
         assert!(ps.find("Done.").unwrap() > ps.find("Get-Service FarlinkHost").unwrap());
         assert!(windows_cmd("https://x.y", "t").contains("https://x.y/install/t/windows.ps1"));
+    }
+
+    #[test]
+    fn install_scripts_send_their_milestones_live() {
+        let ps = windows_script("https://rd.example.com", "abc");
+        assert!(ps.contains("outcome=$outcome"), "{ps}");
+        for step in [
+            "Progress 'Adding Windows Defender exclusions...'",
+            "Progress 'Downloading the Farlink host...'",
+            "Progress 'Starting the host installer (its steps follow)...'",
+            "Progress \"Host installer finished (exit code $code) after $(Took $t).\"",
+        ] {
+            assert!(ps.contains(step), "{step}");
+        }
+        // Live sends wait less than the final report.
+        assert!(ps.contains("Send-Log 'progress' $text 5"));
+        let sh = linux_script("https://rd.example.com", "abc");
+        assert!(sh.contains("outcome=progress"));
+        assert!(sh.contains("progress \"Starting the host installer (its steps follow)...\""));
     }
 
     #[test]
