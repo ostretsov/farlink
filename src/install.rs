@@ -3,11 +3,19 @@
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const WIN_SERVICE: &str = "FarlinkHost";
 pub const WIN_SERVICE_DISPLAY: &str = "Farlink Remote Host";
 pub const FIREWALL_RULE: &str = "Farlink Remote Host";
 pub const SERVER_PORT: u16 = 8470;
+/// Longest any program of an install may run before it is stopped
+/// (`systemctl stop` may legitimately wait 90 s for an old service).
+pub const RUN_LIMIT: Duration = Duration::from_secs(180);
+/// Firewall and Defender changes: usually under a second, but another
+/// antivirus in front of them (seen with AVG) can make them hang for good.
+/// The host only dials out, so it works without them: give up and go on.
+pub const SECURITY_LIMIT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -33,6 +41,9 @@ pub enum Step {
         program: String,
         args: Vec<String>,
         ignore_failure: bool,
+        /// Killed when it takes longer (a hung program must never stop the
+        /// install for good: e.g. `netsh` behind another antivirus' firewall).
+        limit: Duration,
     },
     /// Set `key=value` in `[section]` of an INI-style file that exists
     /// (nothing happens when the file is not there).
@@ -51,6 +62,7 @@ impl Step {
             program: program.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
             ignore_failure: false,
+            limit: RUN_LIMIT,
         }
     }
     fn try_run(program: &str, args: &[&str]) -> Step {
@@ -58,7 +70,15 @@ impl Step {
             program: program.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
             ignore_failure: true,
+            limit: RUN_LIMIT,
         }
+    }
+    /// The same step with a shorter time limit.
+    fn within(mut self, secs: u64) -> Step {
+        if let Step::Run { limit, .. } = &mut self {
+            *limit = Duration::from_secs(secs);
+        }
+        self
     }
 
     pub fn describe(&self) -> String {
@@ -74,6 +94,7 @@ impl Step {
                 program,
                 args,
                 ignore_failure,
+                ..
             } => {
                 format!(
                     "run {program} {}{}",
@@ -152,47 +173,6 @@ pub fn host_windows_plan(
                 "*S-1-5-32-544:(OI)(CI)F",
             ],
         ),
-        // Firewall: allow the program in both directions (idempotent).
-        Step::try_run(
-            "netsh.exe",
-            &[
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                &format!("name={FIREWALL_RULE}"),
-            ],
-        ),
-        Step::run(
-            "netsh.exe",
-            &[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={FIREWALL_RULE}"),
-                "dir=out",
-                "action=allow",
-                &format!("program={exe_s}"),
-                "enable=yes",
-                "profile=any",
-            ],
-        ),
-        Step::run(
-            "netsh.exe",
-            &[
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                &format!("name={FIREWALL_RULE}"),
-                "dir=in",
-                "action=allow",
-                &format!("program={exe_s}"),
-                "enable=yes",
-                "profile=any",
-            ],
-        ),
         // Allow a service to send Ctrl+Alt+Del (SendSAS).
         Step::run(
             "reg.exe",
@@ -254,6 +234,52 @@ pub fn host_windows_plan(
         ),
         Step::try_run("sc.exe", &["failureflag", WIN_SERVICE, "1"]),
         Step::run("sc.exe", &["start", WIN_SERVICE]),
+        // Firewall: allow the program in both directions (idempotent). Last,
+        // and allowed to fail or time out: the host already runs and only
+        // dials out; the rules just help the direct path.
+        Step::try_run(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={FIREWALL_RULE}"),
+            ],
+        )
+        .within(SECURITY_LIMIT_SECS),
+        Step::try_run(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={FIREWALL_RULE}"),
+                "dir=out",
+                "action=allow",
+                &format!("program={exe_s}"),
+                "enable=yes",
+                "profile=any",
+            ],
+        )
+        .within(SECURITY_LIMIT_SECS),
+        Step::try_run(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={FIREWALL_RULE}"),
+                "dir=in",
+                "action=allow",
+                &format!("program={exe_s}"),
+                "enable=yes",
+                "profile=any",
+            ],
+        )
+        .within(SECURITY_LIMIT_SECS),
         Step::Note(if keeps {
             "Installed. This computer keeps its place in Farlink (same computer, same name).".into()
         } else {
@@ -270,6 +296,7 @@ fn defender_exclusion(cmdlet: &str, dir: &Path, data: &Path) -> Step {
         "powershell.exe",
         &["-NoProfile", "-NonInteractive", "-Command", &cmd],
     )
+    .within(SECURITY_LIMIT_SECS)
 }
 
 pub fn host_windows_uninstall_plan(program_files: &Path, program_data: &Path) -> Vec<Step> {
@@ -722,6 +749,62 @@ pub fn execute_logged(steps: &[Step], dry_run: bool, log: &mut String) -> Result
     result
 }
 
+/// What [`run_limited`] saw: `status` is `None` when the program was still
+/// running at the time limit (then it was killed).
+struct Ran {
+    status: Option<std::process::ExitStatus>,
+    output: String,
+}
+
+/// Run `cmd`, killing it after `limit`. With `capture` its output is
+/// collected (stdout, then stderr) instead of shown as it comes.
+fn run_limited(mut cmd: std::process::Command, capture: bool, limit: Duration) -> Result<Ran> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null());
+    if capture {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A killed program's own children may still hold its pipes open: wait
+    // a moment for what it printed, never for them.
+    let grace = std::time::Instant::now() + Duration::from_secs(1);
+    let mut output = String::new();
+    for reader in [out, err] {
+        while status.is_none() && !reader.is_finished() && std::time::Instant::now() < grace {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if status.is_some() || reader.is_finished() {
+            output.push_str(&String::from_utf8_lossy(&reader.join().unwrap_or_default()));
+            output.push('\n');
+        }
+    }
+    Ok(Ran { status, output })
+}
+
 fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Result<()> {
     let capture = log.is_some();
     let mut say = |line: &str| {
@@ -790,32 +873,35 @@ fn run_steps(steps: &[Step], dry_run: bool, mut log: Option<&mut String>) -> Res
                 program,
                 args,
                 ignore_failure,
+                limit,
             } => {
                 // Logged: the output is captured so it is in the log too.
                 let mut cmd = std::process::Command::new(program);
                 cmd.args(args);
-                let status = if capture {
-                    cmd.output().map(|out| {
-                        for line in String::from_utf8_lossy(&out.stdout)
-                            .lines()
-                            .chain(String::from_utf8_lossy(&out.stderr).lines())
-                            .map(str::trim_end)
-                            .filter(|l| !l.is_empty())
-                        {
-                            say(&format!("    {line}"));
-                        }
-                        out.status
-                    })
-                } else {
-                    cmd.status()
-                };
-                match status {
-                    Ok(s) if s.success() => {}
-                    Ok(s) if *ignore_failure => say(&format!("    (failed: {s}, not needed)")),
+                let outcome = run_limited(cmd, capture, *limit);
+                if let Ok(Ran { output, .. }) = &outcome {
+                    for line in output.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+                        say(&format!("    {line}"));
+                    }
+                }
+                let secs = limit.as_secs();
+                match outcome {
+                    Ok(Ran { status: Some(s), .. }) if s.success() => {}
+                    Ok(Ran { status: Some(s), .. }) if *ignore_failure => {
+                        say(&format!("    (failed: {s}, not needed)"))
+                    }
+                    Ok(Ran { status: None, .. }) if *ignore_failure => say(&format!(
+                        "    (still running after {secs} s: stopped, not needed)"
+                    )),
                     Err(e) if *ignore_failure => {
                         say(&format!("    (could not start: {e}, not needed)"))
                     }
-                    Ok(s) => bail!("`{}` failed ({s})", step.describe()),
+                    Ok(Ran { status: Some(s), .. }) => {
+                        bail!("`{}` failed ({s})", step.describe())
+                    }
+                    Ok(Ran { status: None, .. }) => {
+                        bail!("`{}` was still running after {secs} s", step.describe())
+                    }
                     Err(e) => bail!("`{}` could not start: {e}", step.describe()),
                 }
             }
@@ -1087,7 +1173,9 @@ mod tests {
                 < copy,
             "before copying"
         );
-        assert_eq!(cmds.last().unwrap(), "sc.exe start FarlinkHost");
+        // The service starts before the firewall rules (they may time out).
+        let start = cmds.iter().position(|c| c == "sc.exe start FarlinkHost").unwrap();
+        assert!(cmds[start + 1..].iter().all(|c| c.starts_with("netsh.exe")));
         let cfg = steps
             .iter()
             .find_map(|s| match s {
@@ -1512,6 +1600,58 @@ mod tests {
         let failing = vec![Step::run("this-program-does-not-exist", &[])];
         assert!(execute(&failing, false).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_program_is_stopped_at_its_time_limit() {
+        let started = std::time::Instant::now();
+        let steps = vec![
+            Step::try_run("sh", &["-c", "echo before; exec sleep 30"]).within(1),
+            Step::Note("went on".into()),
+        ];
+        let mut log = String::new();
+        execute_logged(&steps, false, &mut log).unwrap();
+        assert!(log.contains("    before\n"), "output so far kept: {log}");
+        assert!(log.contains("still running after 1 s"), "{log}");
+        assert!(log.contains("went on"), "{log}");
+        let needed = vec![Step::run("sh", &["-c", "sleep 30"]).within(1)];
+        let err = execute(&needed, false).unwrap_err().to_string();
+        assert!(err.contains("still running after 1 s"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn windows_firewall_and_defender_steps_never_hold_up_the_install() {
+        let steps = host_windows_plan(
+            "https://rd.example.com/",
+            "tok123",
+            None,
+            Path::new(r"C:\Program Files"),
+            Path::new(r"C:\ProgramData"),
+            &[],
+        );
+        let cmds = runs(&steps);
+        let start = cmds.iter().position(|c| c == "sc.exe start FarlinkHost").unwrap();
+        for (i, step) in steps.iter().enumerate() {
+            let Step::Run {
+                program,
+                ignore_failure,
+                limit,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            if program == "netsh.exe" || program == "powershell.exe" {
+                assert!(*ignore_failure, "{}", step.describe());
+                assert_eq!(*limit, Duration::from_secs(SECURITY_LIMIT_SECS));
+            }
+            if program == "netsh.exe" {
+                let at = runs(&steps[..=i]).len() - 1;
+                assert!(at > start, "firewall after the service runs");
+            }
+        }
     }
 
     #[cfg(unix)]
