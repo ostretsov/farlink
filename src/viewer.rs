@@ -3179,13 +3179,24 @@ impl ViewerApp {
         });
     }
 
-    /// The Users tab: people (role User) with their access, asking ones first.
+    /// The Users tab: people (role User) with their access, asking ones
+    /// first, in rows drawn like the computer list's (`user_row`).
     fn users_list(&mut self, ui: &mut egui::Ui) {
         let Some(ov) = &self.overview else { return };
         let now = ov.now;
         let people = people_in_order(&ov.users);
         if self.selected_user.as_ref().is_none_or(|id| !people.iter().any(|u| u.id == *id)) {
             self.selected_user = people.first().map(|u| u.id.clone());
+        }
+        let let_in = people.iter().filter(|u| now < u.access_until).count();
+        let asking = people.iter().filter(|u| is_asking(u)).count();
+        if !people.is_empty() {
+            let mut count = format!("{let_in} WITH ACCESS OF {}", people.len());
+            if asking > 0 {
+                count.push_str(&format!(" · {asking} ASKING"));
+            }
+            ui.label(RichText::new(count).size(11.0).color(MUTED));
+            ui.add_space(2.0);
         }
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -3194,25 +3205,10 @@ impl ViewerApp {
             }
             for u in &people {
                 let selected = self.selected_user.as_deref() == Some(u.id.as_str());
-                let (line, color) = access_line(u, now);
-                let r = egui::Frame::new()
-                    .fill(if selected { PANEL2 } else { PANEL })
-                    .stroke(Stroke::new(1.0, if selected { ACCENT } else { LINE }))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&u.name).size(15.0).strong().color(TEXT));
-                        ui.label(RichText::new(line).color(color));
-                    })
-                    .response;
-                let r = ui
-                    .interact(r.rect, ui.scope_id().with(("user-row", &u.id)), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if r.clicked() {
+                let names: Vec<&str> = user_machines(ov, u).iter().map(|m| m.machine.name.as_str()).collect();
+                if user_row(ui, u, &names, selected, now).clicked() {
                     clicked = Some(u.id.clone());
                 }
-                ui.add_space(4.0);
             }
             ui.add_space(6.0);
             ui.label(RichText::new("Administrators always have access.").color(MUTED));
@@ -3222,7 +3218,8 @@ impl ViewerApp {
         }
     }
 
-    /// The picked user's card: their access and the buttons that change it.
+    /// The picked user's details, laid out like a computer's: icon, name and
+    /// state on top, the access buttons, then a card with their computers.
     fn user_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let Some(ov) = &self.overview else { return };
         let Some(u) = ov.users.iter().find(|u| Some(&u.id) == self.selected_user.as_ref() && u.role == "user").cloned() else {
@@ -3232,60 +3229,113 @@ impl ViewerApp {
             return;
         };
         let now = ov.now;
-        let computers: Vec<String> = u
-            .machines
-            .iter()
-            .filter_map(|id| ov.machines.iter().find(|m| m.machine.id == *id))
-            .map(|m| m.machine.name.clone())
-            .collect();
+        let computers: Vec<MachineView> = user_machines(ov, &u).into_iter().cloned().collect();
         let open = now < u.access_until;
         let busy = self.job_access.is_some();
         let mut set = None;
-        card(ui, 620.0, |ui| {
-            ui.label(RichText::new(&u.name).size(20.0).strong());
-            ui.label(RichText::new(format!("Sign-in: {}", u.login)).color(MUTED));
-            ui.add_space(8.0);
-            ui.label(if computers.is_empty() {
-                RichText::new("No computers given to them yet (choose them in the web admin).").color(MUTED)
-            } else {
-                RichText::new(format!("Their computers: {}", computers.join(", ")))
+        let mut show_machine = None;
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+            paint_user_glyph(ui.painter(), r, user_fill(&u, now));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&u.name).size(24.0).strong());
+                    let (c, t) = user_state(&u, now);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.5, c);
+                    resp.on_hover_text(t);
+                });
+                let n = computers.len();
+                ui.label(
+                    RichText::new(format!(
+                        "Sign-in: {} · user · {n} computer{}",
+                        u.login,
+                        if n == 1 { "" } else { "s" }
+                    ))
+                    .color(MUTED),
+                );
+                let (line, color) = access_line(&u, now);
+                ui.label(RichText::new(line).color(color));
             });
-            ui.add_space(8.0);
-            let (line, color) = access_line(&u, now);
-            ui.label(RichText::new(line).size(16.0).color(color));
-            ui.add_space(12.0);
-            ui.label(RichText::new(if open { "Change it to, from now:" } else { "Let them use their computers for the next:" }).color(MUTED));
-            ui.horizontal(|ui| {
-                for h in crate::grants::ACCESS_HOURS {
-                    let label = format!("{h} h");
-                    let b = if h == crate::grants::ACCESS_DEFAULT_HOURS {
-                        primary(&label)
-                    } else {
-                        egui::Button::new(RichText::new(&label).size(15.0)).min_size(Vec2::new(70.0, 34.0))
-                    };
-                    let r = ui
-                        .add_enabled(!busy, b)
-                        .on_hover_text(format!("Until {}", clock_at(now + h * 3600)));
-                    if r.clicked() {
-                        set = Some(h);
-                    }
+        });
+        ui.add_space(12.0);
+        ui.label(RichText::new(if open { "Change it to, from now:" } else { "Let them use their computers for the next:" }).color(MUTED));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().interact_size.y = 34.0;
+            for h in crate::grants::ACCESS_HOURS {
+                let label = format!("{h} h");
+                let b = if h == crate::grants::ACCESS_DEFAULT_HOURS {
+                    primary(&label).min_size(Vec2::new(90.0, 34.0))
+                } else {
+                    egui::Button::new(RichText::new(&label).size(15.0)).min_size(Vec2::new(90.0, 34.0))
+                };
+                let r = ui
+                    .add_enabled(!busy, b)
+                    .on_hover_text(format!("Until {}", clock_at(now + h * 3600)));
+                if r.clicked() {
+                    set = Some(h);
                 }
-            });
+            }
             if open || is_asking(&u) {
-                ui.add_space(8.0);
                 let (label, hint) = if open {
                     ("Take access away", "Their computers disappear from their list and open connections end now")
                 } else {
                     ("Turn the request down", "They keep having no access; they can ask again")
                 };
-                let b = egui::Button::new(RichText::new(label).color(DANGER)).min_size(Vec2::new(0.0, 30.0));
+                let b = egui::Button::new(RichText::new(label).size(15.0).color(DANGER)).min_size(Vec2::new(160.0, 34.0));
                 if ui.add_enabled(!busy, b).on_hover_text(hint).clicked() {
                     set = Some(0);
+                }
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        ui.add_space(14.0);
+        card(ui, f32::INFINITY, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Their computers").size(16.0).strong());
+                ui.label(RichText::new("chosen in the web admin").color(MUTED));
+            });
+            ui.add_space(6.0);
+            if computers.is_empty() {
+                ui.label(RichText::new("No computers given to them yet.").color(MUTED));
+            }
+            for m in &computers {
+                let r = ui
+                    .horizontal(|ui| {
+                        let g = os_glyph(ui, &m.machine.os, 26.0, activity_fill(m));
+                        ui.add_space(4.0);
+                        let color = if m.online { TEXT } else { MUTED };
+                        ui.label(RichText::new(&m.machine.name).size(15.0).color(color));
+                        let state = if m.online {
+                            "online".to_string()
+                        } else {
+                            format!("offline · {} ago", human_duration(now.saturating_sub(m.machine.last_seen)))
+                        };
+                        ui.label(RichText::new(state).color(MUTED));
+                        g
+                    })
+                    .response;
+                let r = ui
+                    .interact(r.rect, ui.scope_id().with(("user-pc", &m.machine.id)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Show this computer");
+                if r.clicked() {
+                    show_machine = Some(m.machine.id.clone());
                 }
             }
         });
         if let Some(h) = set {
             self.start_user_access(ctx, &u.id, h);
+        }
+        if let Some(id) = show_machine {
+            self.list_tab = ListTab::Computers;
+            self.selected = Some(id.clone());
+            self.scroll_to = Some(id);
         }
     }
 
@@ -8112,13 +8162,28 @@ fn paint_gradient_rect(p: &egui::Painter, r: Rect, radius: f32, top: Color32, bo
 /// purpose: brand colours (blue panes, an orange disc) fought the black → red
 /// tiles.
 fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str, fill: Option<Color32>) {
+    paint_glyph(p, r, Some(os), fill);
+}
+
+/// The Users tab's icon: the same tile as a computer's system icon with a
+/// person on it; `fill` = their access (`user_fill`), else neutral.
+fn paint_user_glyph(p: &egui::Painter, r: Rect, fill: Option<Color32>) {
+    paint_glyph(p, r, None, fill);
+}
+
+/// A glossy tile with a white mark: the system `os`, or a person (`None`).
+fn paint_glyph(p: &egui::Painter, r: Rect, os: Option<&str>, fill: Option<Color32>) {
     let size = r.width();
-    let o = os.to_lowercase();
+    let o = os.map(str::to_lowercase);
     let radius = size * 0.26;
     let round = CornerRadius::same(radius as u8);
     let base = fill.unwrap_or(PANEL2);
-    // 0 = black (idle) … 1 = red (busy), from the activity colour's red.
-    let heat = fill.map_or(0.0, |c| ((c.r() as f32 - 14.0) / 226.0).clamp(0.0, 1.0));
+    // 0 = black (idle) … 1 = red (busy), from the activity colour's red
+    // (computers only: a user's tile colour is their access).
+    let heat = match o {
+        Some(_) => fill.map_or(0.0, |c| ((c.r() as f32 - 14.0) / 226.0).clamp(0.0, 1.0)),
+        None => 0.0,
+    };
 
     // A soft red halo around busy computers.
     if heat > 0.05 {
@@ -8180,6 +8245,14 @@ fn paint_os_glyph(p: &egui::Painter, r: Rect, os: &str, fill: Option<Color32>) {
     // Draws the mark once as its shadow, then in white.
     let mark = |off: Vec2, color: Color32, cut: Color32| {
         let c = c + off;
+        let Some(o) = &o else {
+            // A person: head and shoulders.
+            p.circle_filled(c + Vec2::new(0.0, -w * 0.2), w * 0.23, color);
+            let r = (w * 0.4) as u8;
+            let body = Rect::from_center_size(c + Vec2::new(0.0, w * 0.36), Vec2::new(w * 0.92, w * 0.42));
+            p.rect_filled(body, CornerRadius { nw: r, ne: r, sw: 2, se: 2 }, color);
+            return;
+        };
         if o.contains("windows") {
             // Four panes in perspective-free flat style; Server = outlined panes.
             let server = o.contains("server");
@@ -8387,6 +8460,86 @@ fn access_line(u: &UserView, now: u64) -> (String, Color32) {
     } else {
         ("No access now".into(), MUTED)
     }
+}
+
+/// The computers given to `u`, in the overview's order.
+fn user_machines<'a>(ov: &'a Overview, u: &UserView) -> Vec<&'a MachineView> {
+    ov.machines.iter().filter(|m| u.machines.contains(&m.machine.id)).collect()
+}
+
+/// A user's state as the dot beside their name: colour and words.
+fn user_state(u: &UserView, now: u64) -> (Color32, &'static str) {
+    if now < u.access_until {
+        (OK, "Has access now")
+    } else if is_asking(u) {
+        (AMBER, "Asking for access")
+    } else {
+        (Color32::from_rgb(89, 97, 109), "No access now")
+    }
+}
+
+/// The colour of a user's icon tile: green with access, amber while asking,
+/// neutral otherwise.
+fn user_fill(u: &UserView, now: u64) -> Option<Color32> {
+    if now < u.access_until {
+        Some(Color32::from_rgb(30, 110, 72))
+    } else if is_asking(u) {
+        Some(Color32::from_rgb(150, 100, 20))
+    } else {
+        None
+    }
+}
+
+/// One user in the Users tab, drawn like `machine_row`: icon, name + sign-in,
+/// their computers below, the access as a pill and the state dot on the right.
+fn user_row(ui: &mut egui::Ui, u: &UserView, computers: &[&str], selected: bool, now: u64) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+    let p = ui.painter();
+    let fill = if selected {
+        Color32::from_rgb(31, 50, 52)
+    } else if resp.hovered() {
+        PANEL2
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    if selected {
+        let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
+        p.rect_filled(bar, CornerRadius::same(2), ACCENT);
+    }
+    let icon = Rect::from_min_size(rect.min + Vec2::new(10.0, 11.0), Vec2::splat(32.0));
+    paint_user_glyph(p, icon, user_fill(u, now));
+    let x = rect.min.x + 52.0;
+    // Name and sign-in as two texts (the name stays findable on its own).
+    let name = p.layout_no_wrap(u.name.clone(), FontId::proportional(14.5), TEXT);
+    let name_w = name.size().x;
+    p.galley(Pos2::new(x, rect.min.y + 18.0 - name.size().y / 2.0), name, TEXT);
+    let login_x = x + name_w + 8.0;
+    one_line(p, Pos2::new(login_x, rect.min.y + 18.5), &u.login, 12.0, MUTED, rect.max.x - 40.0 - login_x);
+    // The access as a pill at the right of the second line.
+    let mut sub_right = rect.max.x - 10.0;
+    let pill = if now < u.access_until {
+        Some((format!("until {} · {} left", clock_at(u.access_until), time_left(u.access_until - now)), OK))
+    } else if is_asking(u) {
+        Some((format!("asking since {}", clock_at(u.access_asked)), AMBER))
+    } else {
+        None
+    };
+    if let Some((text, color)) = pill {
+        let galley = p.layout_no_wrap(text, FontId::proportional(11.5), color);
+        let size = galley.size() + Vec2::new(14.0, 4.0);
+        let r = Rect::from_min_size(Pos2::new(rect.max.x - 24.0 - size.x, rect.min.y + 37.0 - size.y / 2.0), size);
+        p.rect_filled(r, CornerRadius::same(255), color.gamma_multiply(0.16));
+        p.rect_stroke(r, CornerRadius::same(255), Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        p.galley(r.center() - galley.size() / 2.0, galley, color);
+        sub_right = r.min.x - 8.0;
+    }
+    let sub = if computers.is_empty() { "no computers yet".to_string() } else { computers.join(", ") };
+    one_line(p, Pos2::new(x, rect.min.y + 37.0), &sub, 12.0, MUTED, sub_right - x);
+    let (dot, state) = user_state(u, now);
+    p.circle_filled(Pos2::new(rect.max.x - 14.0, rect.min.y + 27.0), 4.5, dot);
+    let (line, _) = access_line(u, now);
+    resp.on_hover_text(format!("{state}\n{line}")).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// "18:30" on this computer's clock.
@@ -11859,7 +12012,8 @@ mod tests {
         assert!(olga < anna, "asking first: {seen:?}");
         assert_eq!(app.selected_user.as_deref(), Some("u-olga"));
         assert!(seen.iter().any(|t| t.starts_with("Asking for access since")), "{seen:?}");
-        assert!(seen.iter().any(|t| t == "Their computers: Office PC"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Their computers"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Office PC"), "{seen:?}");
         for h in ["1 h", "3 h", "6 h", "12 h", "Turn the request down"] {
             assert!(seen.iter().any(|t| t == h), "{h}: {seen:?}");
         }
