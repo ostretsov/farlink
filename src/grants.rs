@@ -6,8 +6,8 @@ use crate::util::{constant_time_eq, random_code, random_token, sha256_hex};
 
 /// Length of the code in install links (`/install/<code>`).
 pub const INSTALL_CODE_LEN: usize = 8;
-use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -355,8 +355,28 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+/// How expensive one password guess is: Argon2id, 64 MiB of memory, 3 passes
+/// (RFC 9106's choice for servers without 2 GiB to spare, one lane). A hash
+/// carries its own settings, so older, cheaper ones still work; they are
+/// replaced at the next sign-in ([`weak_hash`], [`Store::upgrade_hash`]).
+const ARGON2_MEMORY_KIB: u32 = 64 * 1024;
+const ARGON2_PASSES: u32 = 3;
+
+fn argon2() -> Argon2<'static> {
+    let params = Params::new(ARGON2_MEMORY_KIB, ARGON2_PASSES, 1, None).expect("valid settings");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
+
+/// Made with cheaper settings than [`hash_password`] uses now?
+pub fn weak_hash(hash: &str) -> bool {
+    PasswordHash::new(hash)
+        .ok()
+        .and_then(|h| Params::try_from(&h).ok())
+        .is_some_and(|p| p.m_cost() < ARGON2_MEMORY_KIB || p.t_cost() < ARGON2_PASSES)
+}
+
 pub fn hash_password(pw: &str) -> String {
-    Argon2::default()
+    argon2()
         .hash_password(pw.as_bytes())
         .map(|h| h.to_string())
         .unwrap_or_default()
@@ -803,6 +823,19 @@ impl Store {
         }
     }
 
+    /// Replace `old`, the hash the password was just checked against, by `new`
+    /// (same password, stronger settings). Nothing happens when the password
+    /// was changed in the meantime.
+    pub fn upgrade_hash(&mut self, who: &Who, old: &str, new: String) {
+        let hash = match who.account() {
+            None => Some(&mut self.admin_hash),
+            Some(id) => self.users.get_mut(id).map(|u| &mut u.password_hash),
+        };
+        if let Some(h) = hash.filter(|h| !new.is_empty() && h.as_str() == old) {
+            *h = new;
+        }
+    }
+
     /// Open a sign-in session after the password was checked. `None` when
     /// the person was removed in the meantime.
     pub fn start_session(&mut self, who: &Who, now: u64) -> Option<String> {
@@ -1182,6 +1215,30 @@ mod tests {
             target: "x86_64-pc-windows-gnu".into(),
             monitors: vec![],
         }
+    }
+
+    #[test]
+    fn old_password_hashes_work_and_are_made_stronger() {
+        // As made before the settings were raised (argon2's own defaults).
+        let old = Argon2::default()
+            .hash_password(b"long-enough-1")
+            .unwrap()
+            .to_string();
+        assert!(old.contains("m=19456,t=2,p=1"), "{old}");
+        assert!(weak_hash(&old) && verify_password("long-enough-1", &old));
+        let new = hash_password("long-enough-1");
+        assert!(new.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"), "{new}");
+        assert!(!weak_hash(&new) && verify_password("long-enough-1", &new));
+        assert!(!verify_password("long-enough-2", &new));
+
+        let mut s = Store::new("admin-pass-1", 1);
+        s.admin_hash = old.clone();
+        s.upgrade_hash(&Who::BUILT_IN, "changed meanwhile", new.clone());
+        assert_eq!(s.admin_hash, old, "not the hash that was checked");
+        s.upgrade_hash(&Who::BUILT_IN, &old, String::new());
+        assert_eq!(s.admin_hash, old, "never an empty hash");
+        s.upgrade_hash(&Who::BUILT_IN, &old, new.clone());
+        assert_eq!(s.admin_hash, new);
     }
 
     #[test]

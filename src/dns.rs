@@ -393,6 +393,7 @@ pub fn agent(config: ureq::config::Config) -> ureq::Agent {
 }
 
 pub fn agent_with(config: ureq::config::Config, lookup: Lookup) -> ureq::Agent {
+    crate::crypto::init();
     ureq::Agent::with_parts(
         config,
         ureq::unversioned::transport::DefaultConnector::default(),
@@ -438,6 +439,7 @@ pub async fn ws_connect_with(
     use tokio_tungstenite::tungstenite::{
         Error as WsError, client::IntoClientRequest, error::UrlError,
     };
+    crate::crypto::init();
     let request = url.into_client_request()?;
     let uri = request.uri();
     let host = uri

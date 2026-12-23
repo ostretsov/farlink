@@ -6,6 +6,7 @@
 //! [`TlsListener`].
 
 use crate::config::{ServerConfig, Tls};
+use crate::crypto::provider;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use rustls::ServerConfig as RustlsConfig;
@@ -68,10 +69,6 @@ impl axum::serve::Listener for PlainListener {
     }
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
 /// HTTP/1.1 only: browsers and the programs open WebSockets with an HTTP/1.1
 /// upgrade, and the server does not speak HTTP/2.
 fn finish(mut cfg: RustlsConfig) -> Arc<RustlsConfig> {
@@ -117,6 +114,7 @@ pub fn listen(listener: TcpListener, tls: &Tls, data_dir: &Path) -> Result<TlsLi
             email,
             staging,
         } => {
+            crate::crypto::init(); // the connection to Let's Encrypt
             let mut acme = rustls_acme::AcmeConfig::new([domain.as_str()])
                 .cache(rustls_acme::caches::DirCache::new(data_dir.join("acme")))
                 .directory_lets_encrypt(!*staging);

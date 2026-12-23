@@ -16,6 +16,7 @@
 //! ([`LinkTx::send`] / [`LinkRx::recv`]); see `host::run_session` and
 //! `net::network_task` for switching between the two paths.
 
+use crate::crypto::provider;
 use crate::proto::SessionMsg;
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::DigitallySignedStruct;
@@ -107,10 +108,6 @@ pub fn is_lan(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
-}
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn transport() -> Arc<quinn::TransportConfig> {

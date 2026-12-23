@@ -19,6 +19,7 @@ pub mod claude_desktop;
 pub mod clipboard;
 pub mod codec;
 pub mod config;
+pub mod crypto;
 pub mod desktop;
 pub mod direct;
 pub mod disk_health;

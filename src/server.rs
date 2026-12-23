@@ -3015,33 +3015,54 @@ async fn api_login(
     Json(req): Json<LoginReq>,
 ) -> Response {
     let addr = client_key(&ext, &headers);
-    if let Some(wait) = r
-        .login_guard
-        .lock()
-        .unwrap()
-        .blocked(&addr, &req.username, now_secs())
-    {
+    let blocked = || {
+        r.login_guard
+            .lock()
+            .unwrap()
+            .blocked(&addr, &req.username, now_secs())
+    };
+    let refuse = |wait: u64| {
         log::warn!("sign-in from {addr} refused: too many wrong passwords");
         let mins = wait.div_ceil(60).max(1);
         let msg = format!(
             "Too many wrong passwords. Try again in {mins} minute{}.",
             if mins == 1 { "" } else { "s" }
         );
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": msg}))).into_response();
+        (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": msg}))).into_response()
+    };
+    if let Some(wait) = blocked() {
+        return refuse(wait);
+    }
+    // The slow password check runs outside the state lock and on a blocking
+    // thread, a few at a time. The slot is kept until a wrong password is
+    // counted, and the count is looked at again once it is our turn:
+    // otherwise a burst of guesses would all get in before the first counts.
+    let Ok(slot) = r.login_slots.acquire().await else {
+        return unauthorized();
+    };
+    if let Some(wait) = blocked() {
+        return refuse(wait);
     }
     let ok = if req.username.len() > MAX_CREDENTIAL || req.password.len() > MAX_CREDENTIAL {
         None
     } else {
-        // The slow password check runs outside the state lock and on a
-        // blocking thread, a few at a time.
-        let Ok(_slot) = r.login_slots.acquire().await else {
-            return unauthorized();
-        };
         let (hash, who, name) = r.read_store(|s| s.credentials(&req.username));
         let pw = req.password.clone();
-        let right = tokio::task::spawn_blocking(move || crate::grants::verify_password(&pw, &hash))
-            .await
-            .unwrap_or(false);
+        let old = hash.clone();
+        let (right, stronger) = tokio::task::spawn_blocking(move || {
+            let right = crate::grants::verify_password(&pw, &hash);
+            // A hash from before the settings were raised is made anew. For a
+            // wrong password too (then thrown away): checking an old hash
+            // alone is faster, which would show that the name exists.
+            let stronger =
+                crate::grants::weak_hash(&hash).then(|| crate::grants::hash_password(&pw));
+            (right, stronger)
+        })
+        .await
+        .unwrap_or_default();
+        if let (true, Some(who), Some(new)) = (right, &who, stronger) {
+            r.with_store(|s| s.upgrade_hash(who, &old, new));
+        }
         match who {
             // Right password, but a person through `farlink mcp`: no sign-in.
             Some(Who::User(_)) if right && client_kind(&headers) == "mcp" => {
@@ -3066,6 +3087,7 @@ async fn api_login(
                 .lock()
                 .unwrap()
                 .failed(&addr, &req.username, now_secs());
+            drop(slot);
             log::info!("wrong password from {addr}");
             let name: String = req.username.chars().take(80).collect();
             r.audit.record(

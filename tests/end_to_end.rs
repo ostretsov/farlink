@@ -1928,11 +1928,11 @@ async fn https_with_certificate_files() {
     roots.add(cert.cert.der().clone()).unwrap();
     let client = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth(),
     );
 
@@ -1957,6 +1957,29 @@ async fn https_with_certificate_files() {
         "{}",
         &page[..page.len().min(200)]
     );
+    let group = tls_stream.get_ref().1.negotiated_key_exchange_group();
+    assert_eq!(
+        group.map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "post-quantum key exchange"
+    );
+
+    // A program from before the post-quantum key exchange still gets in.
+    let mut before = rustls::crypto::aws_lc_rs::default_provider();
+    before.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let old_client = rustls::ClientConfig::builder_with_provider(Arc::new(before))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let old_stream = tokio_rustls::TlsConnector::from(Arc::new(old_client))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    let group = old_stream.get_ref().1.negotiated_key_exchange_group();
+    assert_eq!(group.map(|g| g.name()), Some(rustls::NamedGroup::X25519));
 
     // A WebSocket (what hosts and viewers use) over TLS.
     let (ws, resp) = tokio_tungstenite::connect_async_tls_with_config(
@@ -2494,6 +2517,31 @@ fn login_status(base: &str, username: &str, password: &str) -> u16 {
         .send_json(serde_json::json!({"username": username, "password": password}))
         .map(|r| r.status().as_u16())
         .unwrap_or(0)
+}
+
+/// Guesses sent all at once wait for their turn at the password check; those
+/// that were already waiting when the limit was reached must not be checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_guesses_gets_no_more_tries_than_the_limit() {
+    let s = start_server().await;
+    let guesses: Vec<_> = (0..farlink::guard::PER_ADDRESS * 4)
+        .map(|i| {
+            let base = s.url.clone();
+            // `blocking` starts only when awaited: a task of its own each.
+            tokio::spawn(blocking(move || {
+                login_status(&base, "", &format!("guess-{i}"))
+            }))
+        })
+        .collect();
+    let mut checked = 0;
+    for g in guesses {
+        checked += usize::from(g.await.unwrap() == 401);
+    }
+    // One more may be under way in the other slot when the limit is reached.
+    assert!(
+        checked <= farlink::guard::PER_ADDRESS + 1,
+        "{checked} guesses were checked"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
