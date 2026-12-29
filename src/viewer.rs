@@ -2282,6 +2282,8 @@ pub struct ViewerApp {
     hide_pending: bool,
     /// Last time anyone used the main window (for restarting into an update).
     last_input: Instant,
+    /// Gives memory back once connections closed or the window is hidden.
+    memory: crate::memory::Releaser,
 }
 
 /// Sample computers for the demo mode and screenshots.
@@ -2779,6 +2781,7 @@ impl ViewerApp {
             tray: None,
             hidden: false,
             last_input: Instant::now(),
+            memory: Default::default(),
             hide_pending: false,
             opts,
             app_lock: None,
@@ -7466,6 +7469,11 @@ fn draw_remote_pointer(
 }
 
 impl eframe::App for ViewerApp {
+    /// Before every `ui`, and alone while the window is covered or minimised.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.release_memory(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         remember_display(frame);
@@ -7537,6 +7545,18 @@ impl eframe::App for ViewerApp {
 }
 
 impl ViewerApp {
+    /// Memory of closed connections goes back to the system
+    /// ([`crate::memory`]), on its own thread.
+    fn release_memory(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.memory.step(self.sessions.len(), self.hidden, now) {
+            std::thread::spawn(crate::memory::release);
+        }
+        if let Some(wait) = self.memory.wait(now) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     /// Users rarely restart an app that lives in the tray: start an
     /// installed update by itself once Farlink is not in use, the same way
     /// it was (hidden in the tray or shown).

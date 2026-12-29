@@ -945,6 +945,8 @@ impl McpProcess {
             .env_remove("FARLINK_TOKEN")
             .env_remove("FARLINK_USER")
             .env("FARLINK_VIEWER_DIR", viewer_dir)
+            // Not this user's: the program removes a per-user copy it finds outdated.
+            .env("XDG_DATA_HOME", viewer_dir.join("data"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
         for (k, v) in env {
@@ -1047,6 +1049,8 @@ async fn farlink_mcp_speaks_json_rpc_on_stdio() {
             .args(["mcp", "--server", &url, "--read-only"])
             .env("FARLINK_PASSWORD", &password)
             .env("FARLINK_VIEWER_DIR", &empty)
+            // Not this user's: the program removes a per-user copy it finds outdated.
+            .env("XDG_DATA_HOME", empty.join("data"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()

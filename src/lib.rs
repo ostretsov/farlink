@@ -37,6 +37,7 @@ pub mod layout;
 pub mod linux_service;
 pub mod locate;
 pub mod mcp;
+pub mod memory;
 pub mod net;
 pub mod notice;
 pub mod palette;
