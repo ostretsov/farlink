@@ -174,6 +174,73 @@ fn style(ctx: &egui::Context) {
 
 // ------------------------------------------------------------------ background jobs
 
+// ------------------------------------------------------------------ in the background
+
+/// While nobody uses the app (no window focused, see [`note_in_use`]), remote
+/// pictures are drawn at most this often: still fine to keep an eye on.
+const BACKGROUND_FRAME: Duration = Duration::from_millis(100);
+/// Between two pictures of an animation (only while the app is in use).
+const ANIMATION_FRAME: Duration = Duration::from_millis(33);
+/// The mouse used over a remote picture counts as use for this long, also in
+/// a window without focus.
+const MOUSE_USE: Duration = Duration::from_secs(2);
+
+fn in_use_id() -> egui::Id {
+    egui::Id::unique("farlink-in-use")
+}
+
+/// Does any window of the app have the focus? (Unknown counts as yes.) Only
+/// the main window's frame knows about all windows: see [`note_in_use`].
+fn any_window_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.raw
+            .viewports
+            .values()
+            .any(|v| v.focused.unwrap_or(true))
+    })
+}
+
+/// Remembers, once per frame, whether someone uses the app now.
+fn note_in_use(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(in_use_id(), on));
+}
+
+/// Does someone use the app now? Otherwise animations rest, and nothing is
+/// drawn or fetched more often than needed.
+fn app_in_use(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(in_use_id())).unwrap_or(true)
+}
+
+/// Draw again soon for an animation: not at all in the background.
+fn animate(ctx: &egui::Context, every: Duration) {
+    if app_in_use(ctx) {
+        ctx.request_repaint_after(every);
+    }
+}
+
+/// Something new came from a remote computer (called on its network thread):
+/// draw it now, or within [`BACKGROUND_FRAME`] while the app is not in use.
+fn repaint_for_session(ctx: &egui::Context) {
+    if app_in_use(ctx) {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after_for(BACKGROUND_FRAME, ViewportId::ROOT);
+    }
+}
+
+/// egui's spinner redraws the window all the time: in the background a still
+/// ring of the same size stands in for it.
+fn spinner(ui: &mut egui::Ui) {
+    if app_in_use(ui.ctx()) {
+        ui.spinner();
+        return;
+    }
+    let size = ui.style().spacing.interact_size.y;
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    ui.painter()
+        .circle_stroke(r.center(), size / 2.0 - 2.0, Stroke::new(3.0, MUTED));
+}
+
 type Job<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 fn spawn_job<T: Send + 'static>(
@@ -264,6 +331,8 @@ struct OpenSession {
     /// Screen windows that had the keyboard last frame (the local clipboard
     /// is shared when one gets it).
     focused: HashSet<u8>,
+    /// When the mouse was last used over one of the pictures.
+    mouse_used: Option<Instant>,
     /// Remote pointer shapes as textures (with their pictures, for size and hot spot).
     pointer_textures: HashMap<u32, (egui::TextureHandle, [u32; 4])>,
     /// Remote pointer position (virtual-desktop pixels) and shape id.
@@ -1271,6 +1340,7 @@ impl OpenSession {
             files: None,
             mute_toggled: false,
             focused: HashSet::new(),
+            mouse_used: None,
             pointer_textures: HashMap::new(),
             remote_pointer: None,
             files_only: false,
@@ -3294,7 +3364,7 @@ impl ViewerApp {
                 }
             }
             if busy {
-                ui.spinner();
+                spinner(ui);
             }
         });
         ui.add_space(14.0);
@@ -3526,7 +3596,7 @@ impl ViewerApp {
             target,
             quality,
             view_only,
-            Arc::new(move || c.request_repaint()),
+            Arc::new(move || repaint_for_session(&c)),
         );
         let session = OpenSession::new(
             self.next_session,
@@ -3956,7 +4026,7 @@ impl ViewerApp {
         let p = self.preview.as_ref().unwrap();
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let due = p.fetched.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY);
-        if self.job_preview.is_none() && due && !minimized && !self.hidden {
+        if self.job_preview.is_none() && due && !minimized && !self.hidden && app_in_use(ctx) {
             if self.demo {
                 let tick = (now_secs() / 5) as u32;
                 self.job_preview = Some(spawn_job(ctx, move || {
@@ -3970,7 +4040,10 @@ impl ViewerApp {
                 }));
             }
         }
-        if let Some(t) = p.fetched {
+        // Not in the background: the focus coming back draws a frame anyway.
+        if let Some(t) = p.fetched
+            && app_in_use(ctx)
+        {
             ctx.request_repaint_after(
                 PREVIEW_EVERY
                     .saturating_sub(t.elapsed())
@@ -4578,7 +4651,7 @@ impl ViewerApp {
                 }
                 if any_located {
                     // The highlight pulses, and goes when its time is up.
-                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    animate(ui.ctx(), Duration::from_millis(50));
                 }
             });
     }
@@ -5372,7 +5445,7 @@ impl ViewerApp {
                     });
                 }
                 if busy {
-                    ui.spinner();
+                    spinner(ui);
                 }
             }
         });
@@ -5388,7 +5461,7 @@ impl ViewerApp {
                         self.start_wake(ctx, &m.id, &m.name);
                     }
                     if mv.waking || self.job_wake.is_some() {
-                        ui.spinner();
+                        spinner(ui);
                         ui.label(RichText::new("Waking up: the wake signal was sent, waiting for it to come online...").color(ACCENT));
                     } else if mv.asleep {
                         ui.label(RichText::new("Asleep: it said it was going to sleep.").color(MUTED));
@@ -5480,7 +5553,7 @@ impl ViewerApp {
                         });
                     }
                     if self.job_uninstall.is_some() {
-                        ui.spinner();
+                        spinner(ui);
                     } else {
                         ui.label(
                             RichText::new("Removes Farlink from this computer for good")
@@ -5821,7 +5894,12 @@ impl ViewerApp {
                 .preview
                 .as_ref()
                 .is_some_and(|p| p.machine_id == m.id && p.error.is_some());
-            let loading = online && (session_idx.is_some() || !preview_failed);
+            // A Files-only connection never brings pictures.
+            let loading = online
+                && match session_idx {
+                    Some(i) => !self.sessions[i].files_only,
+                    None => !preview_failed,
+                };
             let (area, _) =
                 ui.allocate_exact_size(Vec2::new(avail_w, vh as f32 * scale + 8.0), Sense::hover());
             let key = m.id.clone();
@@ -5870,7 +5948,7 @@ impl ViewerApp {
                             inner,
                             ui.input(|i| i.time) as f32,
                         );
-                        ui.ctx().request_repaint();
+                        animate(ui.ctx(), ANIMATION_FRAME);
                     }
                 }
                 let border = Stroke::new(1.5, if mon.primary { ACCENT } else { LINE });
@@ -7285,6 +7363,20 @@ fn screen_picture(
         ctx.set_cursor_icon(egui::CursorIcon::None);
     }
     draw_remote_pointer(ui, s, mon, rect, visible, local);
+    if hovering
+        && ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            })
+        })
+    {
+        s.mouse_used = Some(Instant::now());
+    }
     if view_only {
         return;
     }
@@ -7471,6 +7563,7 @@ fn draw_remote_pointer(
 impl eframe::App for ViewerApp {
     /// Before every `ui`, and alone while the window is covered or minimised.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_in_use(ctx);
         self.release_memory(ctx);
     }
 
@@ -7545,6 +7638,20 @@ impl eframe::App for ViewerApp {
 }
 
 impl ViewerApp {
+    /// Notes for this frame whether someone uses the app: a window has the
+    /// focus, or the mouse just moved over a remote picture.
+    fn update_in_use(&self, ctx: &egui::Context) {
+        // Holding the keyboard for a remote computer can take the focus away
+        // for a moment: still in use.
+        let used = any_window_focused(ctx)
+            || self.sessions.iter().any(|s| {
+                s.hold.is_some()
+                    || s.alt_grab.is_some()
+                    || s.mouse_used.is_some_and(|t| t.elapsed() < MOUSE_USE)
+            });
+        note_in_use(ctx, used);
+    }
+
     /// Memory of closed connections goes back to the system
     /// ([`crate::memory`]), on its own thread.
     fn release_memory(&mut self, ctx: &egui::Context) {
@@ -7904,7 +8011,7 @@ fn history_card_ui(
                 Some(e) => ui.label(RichText::new(e).color(MUTED)),
                 None => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        spinner(ui);
                         ui.label(RichText::new("Loading...").color(MUTED));
                     })
                     .response
@@ -8885,8 +8992,7 @@ fn paint_battery(ui: &egui::Ui, r: Rect, u: &crate::ups::UpsView) {
     if u.ups.on_battery {
         let t = ui.input(|i| i.time) as f32;
         color = color.gamma_multiply(0.55 + 0.45 * (t * std::f32::consts::TAU / 1.4).sin().abs());
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(60));
+        animate(ui.ctx(), Duration::from_millis(60));
     }
     let body = Rect::from_min_max(r.min, Pos2::new(r.max.x - 2.0, r.max.y));
     p.rect_stroke(
@@ -9079,7 +9185,7 @@ fn ups_card(
                     clicked = true;
                 }
                 if test.busy || x.test == Some(crate::ups::TestResult::InProgress) {
-                    ui.spinner();
+                    spinner(ui);
                 }
                 let (word, color) = test_text(x.test);
                 ui.label(RichText::new("Self-test:").color(MUTED));
@@ -10458,6 +10564,161 @@ mod tests {
             .is_empty()
         );
         assert!(!meta);
+    }
+
+    /// How soon egui wants the next frame after one that drew `f` with
+    /// the main window (not) focused.
+    fn next_frame(focused: bool, mut f: impl FnMut(&mut egui::Ui)) -> Duration {
+        let ctx = egui::Context::default();
+        let mut next = Duration::ZERO;
+        // The first frames settle (fonts, sizes) and ask for more by themselves.
+        for n in 0..6 {
+            let mut raw = egui::RawInput {
+                time: Some(n as f64),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .focused = Some(focused);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let used = any_window_focused(ui.ctx());
+                note_in_use(ui.ctx(), used);
+                f(ui);
+            });
+            out.textures_delta.clear();
+            next = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        }
+        next
+    }
+
+    #[test]
+    fn nothing_is_animated_in_the_background() {
+        assert_eq!(next_frame(true, spinner), Duration::ZERO);
+        assert_eq!(next_frame(false, spinner), Duration::MAX);
+        let animated = |ui: &mut egui::Ui| animate(ui.ctx(), ANIMATION_FRAME);
+        assert!(next_frame(true, animated) <= ANIMATION_FRAME);
+        assert_eq!(next_frame(false, animated), Duration::MAX);
+    }
+
+    #[test]
+    fn remote_pictures_are_drawn_at_once_only_while_the_app_is_in_use() {
+        let news = |ui: &mut egui::Ui| repaint_for_session(ui.ctx());
+        assert_eq!(next_frame(true, news), Duration::ZERO);
+        let slow = next_frame(false, news);
+        assert!(slow > BACKGROUND_FRAME / 2 && slow <= BACKGROUND_FRAME, "{slow:?}");
+    }
+
+    /// A demo app with nothing open, and its first online computer.
+    fn idle_app(ctx: &egui::Context) -> (ViewerApp, MachineSummary) {
+        let opts = ViewerOptions {
+            screenshot: Some(PathBuf::from("unused.png")),
+            demo: true,
+            ..Default::default()
+        };
+        let mut app = ViewerApp::new(ctx, opts);
+        app.sessions.clear();
+        app.preview = None;
+        app.job_preview = None;
+        let mv = app.overview.as_ref().unwrap().machines.iter();
+        let m = mv.clone().find(|m| m.online && !m.machine.monitors.is_empty());
+        let m = m.unwrap().machine.clone();
+        app.selected = Some(m.id.clone());
+        (app, m)
+    }
+
+    /// One frame of the main window, (not) focused, as eframe runs it.
+    fn main_frame(
+        ctx: &egui::Context,
+        app: &mut ViewerApp,
+        focused: bool,
+        mut f: impl FnMut(&mut ViewerApp, &mut egui::Ui),
+    ) -> Duration {
+        let mut raw = egui::RawInput::default();
+        raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(focused);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.update_in_use(ui.ctx());
+            f(app, ui);
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn previews_are_fetched_only_while_the_app_is_in_use() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = idle_app(&ctx);
+        let step = |app: &mut ViewerApp, ui: &mut egui::Ui| app.preview_step(ui.ctx());
+        main_frame(&ctx, &mut app, false, step);
+        assert!(app.job_preview.is_none(), "nothing is asked in the background");
+        main_frame(&ctx, &mut app, true, step);
+        assert!(app.job_preview.is_some(), "asked as soon as the focus is back");
+    }
+
+    #[test]
+    fn the_loading_animation_runs_only_while_a_picture_can_come() {
+        let ctx = egui::Context::default();
+        let (mut app, m) = idle_app(&ctx);
+        let settled = |app: &mut ViewerApp, focused: bool| {
+            let draw = |app: &mut ViewerApp, ui: &mut egui::Ui| {
+                app.screens_card(ui, &m, true);
+            };
+            (0..6).map(|_| main_frame(&ctx, app, focused, draw)).last().unwrap()
+        };
+        assert!(settled(&mut app, true) <= ANIMATION_FRAME, "waiting for a preview");
+        assert_eq!(settled(&mut app, false), Duration::MAX, "still in the background");
+        // Files only: no picture will ever come, so nothing to wait for.
+        let mut s = demo_session(1, Some(&m.id), &ViewerConfig::default());
+        s.files_only = true;
+        app.sessions.push(s);
+        assert_eq!(settled(&mut app, true), Duration::MAX, "files only");
+        app.sessions[0].files_only = false;
+        assert!(settled(&mut app, true) <= ANIMATION_FRAME, "screens on their way");
+    }
+
+    #[test]
+    fn the_mouse_over_a_remote_picture_counts_as_use_for_a_moment() {
+        let ctx = egui::Context::default();
+        let (mut app, m) = idle_app(&ctx);
+        app.sessions
+            .push(demo_session(1, Some(&m.id), &ViewerConfig::default()));
+        let used = |app: &mut ViewerApp, focused: bool| {
+            main_frame(&ctx, app, focused, |_, _| ());
+            app_in_use(&ctx)
+        };
+        assert!(used(&mut app, true));
+        assert!(!used(&mut app, false));
+        // The mouse moves over the picture of a window without focus.
+        let s = &mut app.sessions[0];
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Screen 1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let window = egui::Context::default();
+        let picture = |s: &mut OpenSession, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 540.0));
+            let mut out = window.run_ui(raw, |ui| {
+                screen_picture(ui, s, &mon, egui::TextureId::default(), r, r, true, true)
+            });
+            out.textures_delta.clear();
+        };
+        picture(s, vec![]);
+        assert!(s.mouse_used.is_none(), "a resting mouse is no use");
+        picture(s, vec![egui::Event::PointerMoved(Pos2::new(100.0, 100.0))]);
+        assert!(s.mouse_used.is_some());
+        assert!(used(&mut app, false));
+        // Over: back to the background.
+        app.sessions[0].mouse_used = Instant::now().checked_sub(MOUSE_USE);
+        assert!(!used(&mut app, false));
     }
 
     #[test]
