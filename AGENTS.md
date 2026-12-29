@@ -151,7 +151,8 @@ cargo run --bin farlink-host -- run --demo --verbose --server http://127.0.0.1:8
 * Windows programs are built with mingw and must need **only Windows' own DLLs**: `.cargo/config.toml`
   (`CXXSTDLIB_x86_64_pc_windows_gnu = ""`) stops the `cc` builds (OpenH264 is C++) from linking
   `libstdc++-6.dll`; `build.rs` links `libstdc++.a` statically at the end of the link instead. CI checks
-  the DLLs (`build-windows`) and starts both programs on a clean Windows `PATH` (`try-windows`) before
+  the DLLs and the relocations (`build-windows`; `.github/check-windows-relocations.py`: Rust 1.101+ with GNU ld before 2.44
+  makes programs that crash at start, so that job is pinned to Rust 1.100.1 until the runner has a newer ld) and starts both programs on a clean Windows `PATH` (`try-windows`) before
   any release.
 * The Linux helper runs as **root** under `linux_service` (older installs: as the desktop user's service,
   `~/.config/farlink/host.json`; they keep working and move over when the install command runs again).

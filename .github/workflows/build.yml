@@ -148,8 +148,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Not stable: Rust 1.101+ needs GNU ld 2.44+ for Windows programs, Ubuntu 24.04
+      # has 2.41 and they crash at start (v0.1.96, .github/check-windows-relocations.py).
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
         with:
@@ -176,6 +179,8 @@ jobs:
             fi
           done
           exit $bad
+      - name: Programs have no relocations that crash them at start
+        run: python3 .github/check-windows-relocations.py target/x86_64-pc-windows-gnu/release/farlink.exe target/x86_64-pc-windows-gnu/release/farlink-host.exe
       - uses: actions/upload-artifact@v4
         with:
           name: x86_64-pc-windows-gnu
