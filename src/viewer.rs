@@ -157,6 +157,9 @@ fn style(ctx: &egui::Context) {
     // theme by default, and `set_visuals` alone styles only the theme active
     // at that moment, so buttons and headings came out light on Windows.
     ctx.set_theme(egui::ThemePreference::Dark);
+    // Ctrl + / Ctrl - / Ctrl 0 never resize the app (egui's default): they
+    // are pressed for the remote computer.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.all_styles_mut(|s| s.visuals = v.clone());
     // All text 20% bigger: scaling the fonts themselves also covers every
     // hard-coded `.size(..)` / `FontId`, and leaves the remote picture alone.
@@ -10305,6 +10308,28 @@ mod tests {
                 Some((true, PANEL, Some(TEXT), PANEL2, Vec2::new(8.0, 7.0))),
                 "system theme {system:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ctrl_plus_and_minus_do_not_resize_the_app() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        for key in [egui::Key::Plus, egui::Key::Equals, egui::Key::Minus] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+            // A new zoom takes effect from the next frame.
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            assert_eq!(ctx.zoom_factor(), 1.0, "{key:?}");
         }
     }
 
