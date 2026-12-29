@@ -333,8 +333,8 @@ in a session `/mcp` shows its tools.
 
 ### Claude Desktop
 
-Easiest: in the Farlink app, click **Connect to Claude Desktop** in the bottom bar (administrators only: shown while you are signed in,
-Claude Desktop is installed and Farlink isn't in its settings yet), then quit and start Claude Desktop again.
+Easiest: in the Farlink app, open the **Settings** tab (next to Users, administrators only) and click **Connect to Claude Desktop**,
+then quit and start Claude Desktop again.
 It adds `farlink mcp` with no server or password, so Claude uses the account signed in in the app.
 
 By hand: Settings → Developer → *Edit Config* opens `claude_desktop_config.json`. Add:

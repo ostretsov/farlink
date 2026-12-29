@@ -2288,7 +2288,7 @@ pub struct ViewerApp {
     job_locate: Option<Job<bool>>,
     /// "Wake up" asked for this computer; the answer names who sends the signal.
     job_wake: Option<Job<(String, Vec<String>)>>,
-    /// What the left panel lists (administrators: computers or users).
+    /// What the left panel lists (administrators: computers, users or settings).
     list_tab: ListTab,
     /// The user picked in the Users list (account id).
     selected_user: Option<String>,
@@ -2340,6 +2340,8 @@ pub struct ViewerApp {
     /// Claude Desktop on this computer and whether `farlink mcp` is in its
     /// settings ([`crate::claude_desktop`]), looked at again every 10 s.
     claude: Option<(crate::claude_desktop::State, Instant)>,
+    /// Claude Desktop's settings folders, set by tests; `None` = this computer's.
+    claude_folders: Option<Vec<PathBuf>>,
     frames: u64,
     shot_requested: bool,
     shot_done: Arc<AtomicBool>,
@@ -2844,6 +2846,7 @@ impl ViewerApp {
             toast: None,
             updater: Updater::default(),
             claude: None,
+            claude_folders: None,
             frames: 0,
             shot_requested: false,
             shot_done: Arc::new(AtomicBool::new(false)),
@@ -2920,6 +2923,9 @@ impl ViewerApp {
                 }
                 if std::env::var_os("FARLINK_SHOT_TAGS").is_some() {
                     app.tags_edit = Some(TagsEdit::new(Some("demo-anna".into())));
+                }
+                if std::env::var_os("FARLINK_SHOT_SETTINGS").is_some() {
+                    app.list_tab = ListTab::Settings;
                 }
                 // The Users tab, Olga asking for access.
                 if std::env::var_os("FARLINK_SHOT_USERS").is_some()
@@ -3229,7 +3235,7 @@ impl ViewerApp {
         self.job_ask = Some(spawn_job(ctx, move || api.ask_access()));
     }
 
-    /// "Computers" / "Users" above the left list (administrators only).
+    /// "Computers" / "Users" / "Settings" above the left list (administrators only).
     fn list_tabs(&mut self, ui: &mut egui::Ui) {
         let asking = self.overview.as_ref().map_or(0, |o| o.users.iter().filter(|u| is_asking(u)).count());
         ui.horizontal(|ui| {
@@ -3237,6 +3243,7 @@ impl ViewerApp {
             for (tab, label, hint) in [
                 (ListTab::Computers, "Computers".to_string(), "Every computer"),
                 (ListTab::Users, users, "Users and their access: let them use their computers for the next hours"),
+                (ListTab::Settings, "Settings".to_string(), "Settings of Farlink on this computer"),
             ] {
                 let mut text = RichText::new(label).size(15.0);
                 if tab == ListTab::Users && asking > 0 {
@@ -3998,7 +4005,7 @@ impl ViewerApp {
                     .find(|m| Some(&m.machine.id) == self.selected.as_ref())
             })
             .filter(|m| m.online && (self.signed_in() || self.demo))
-            // The Users tab shows no screens.
+            // The Users and Settings tabs show no screens.
             .filter(|_| self.list_tab == ListTab::Computers)
             .filter(|m| {
                 !self
@@ -4177,10 +4184,10 @@ impl ViewerApp {
     }
 
     /// "Farlink x.y.z · up to date · Check for updates" in the bottom bar.
-    /// The app's own update state, first in the status bar. Returns whether it showed anything.
-    fn update_status(&mut self, ui: &mut egui::Ui) -> bool {
+    /// The app's own update state, first in the status bar.
+    fn update_status(&mut self, ui: &mut egui::Ui) {
         if !self.updater.started() {
-            return false;
+            return;
         }
         // Only the first piece goes without the "·" in front.
         let mut first = true;
@@ -4223,51 +4230,85 @@ impl ViewerApp {
                 self.updater.check_now();
             }
         }
-        true
     }
 
-    /// "Connect to Claude Desktop" in the status bar: only for administrators,
-    /// Claude Desktop is installed here and `farlink mcp` isn't in its
-    /// settings yet (`claude_desktop`). `after` = something is to its left.
-    fn claude_desktop_link(&mut self, ui: &mut egui::Ui, after: bool) {
+    // -------------------------------------------------------------- settings
+
+    /// The Settings tab: its sections (one so far, always the open one).
+    fn settings_list(&mut self, ui: &mut egui::Ui) {
+        settings_row(ui, "Claude Desktop", "Let Claude use your computers");
+    }
+
+    /// Claude Desktop on this computer. The sample computers never look at
+    /// (or change) the real one's settings.
+    fn claude_state(&mut self) -> crate::claude_desktop::State {
         use crate::claude_desktop::{self as cd, State};
-        // Administrators only; until the overview says who this is, nothing.
-        let admin = self.overview.as_ref().is_some_and(|o| o.role == "admin");
-        if self.demo || self.opts.screenshot.is_some() || !self.signed_in() || !admin {
-            return;
+        if self.demo && self.claude_folders.is_none() {
+            return State::NotConnected;
         }
-        let state = match self.claude {
+        match self.claude {
             Some((s, at)) if at.elapsed() < Duration::from_secs(10) => s,
             _ => {
-                let s = cd::state(&cd::folders());
+                let s = cd::state(&self.claude_folders.clone().unwrap_or_else(cd::folders));
                 self.claude = Some((s, Instant::now()));
                 s
             }
-        };
-        if state != State::NotConnected {
+        }
+    }
+
+    /// Settings → Claude Desktop: where it stands on this computer, and the
+    /// button that adds `farlink mcp` to its settings (`claude_desktop`).
+    fn claude_desktop_card(&mut self, ui: &mut egui::Ui) {
+        use crate::claude_desktop::State;
+        let state = self.claude_state();
+        let mut connect = false;
+        ui.label(RichText::new("Claude Desktop").size(24.0).strong());
+        ui.add_space(12.0);
+        card(ui, f32::INFINITY, |ui| {
+            ui.label(
+                "Let Claude Desktop use your computers through Farlink, as the account \
+                 signed in here: list them, look at screens, click and type, move files.",
+            );
+            ui.add_space(10.0);
+            match state {
+                State::NotInstalled => {
+                    ui.label(RichText::new("Claude Desktop isn't installed on this computer.").color(AMBER));
+                    ui.add_space(4.0);
+                    ui.hyperlink_to("Get Claude Desktop", CLAUDE_DOWNLOAD);
+                }
+                State::NotConnected => {
+                    connect = primary_button(ui, "Connect to Claude Desktop").clicked();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Adds Farlink to Claude Desktop's settings; restart Claude Desktop afterwards.")
+                            .color(MUTED),
+                    );
+                }
+                State::Connected => {
+                    ui.label(RichText::new("Connected").color(OK).strong());
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Farlink's tools missing in Claude? Quit and start Claude Desktop again.")
+                            .color(MUTED),
+                    );
+                }
+            }
+        });
+        if connect {
+            self.connect_claude_desktop();
+        }
+    }
+
+    fn connect_claude_desktop(&mut self) {
+        use crate::claude_desktop as cd;
+        if self.demo && self.claude_folders.is_none() {
+            self.toast("Sample computers: Claude Desktop is left as it is");
             return;
         }
-        if after {
-            bar_text(ui, " · ", MUTED, false, Sense::hover());
-        }
-        let tip = "Let Claude Desktop use your computers through Farlink, as the account \
-                   signed in here: list them, look at screens, click and type, move files.\n\
-                   Adds Farlink to Claude Desktop's settings; restart Claude Desktop afterwards.";
-        if !bar_text(
-            ui,
-            "Connect to Claude Desktop",
-            ACCENT,
-            false,
-            Sense::click(),
-        )
-        .on_hover_text(tip)
-        .clicked()
-        {
-            return;
-        }
+        let folders = self.claude_folders.clone().unwrap_or_else(cd::folders);
         let result = app_exe()
             .map_err(anyhow::Error::from)
-            .and_then(|exe| cd::connect(&cd::folders(), &exe));
+            .and_then(|exe| cd::connect(&folders, &exe));
         self.claude = None;
         match result {
             Ok(_) => self.toast(
@@ -4292,8 +4333,7 @@ impl ViewerApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let shown = self.update_status(ui);
-                    self.claude_desktop_link(ui, shown);
+                    self.update_status(ui);
                     if self
                         .toast
                         .as_ref()
@@ -4327,6 +4367,10 @@ impl ViewerApp {
                     ui.add_space(8.0);
                     if self.list_tab == ListTab::Users {
                         self.users_list(ui);
+                        return;
+                    }
+                    if self.list_tab == ListTab::Settings {
+                        self.settings_list(ui);
                         return;
                     }
                 }
@@ -5124,6 +5168,12 @@ impl ViewerApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.user_card(&ctx, ui));
+                    return;
+                }
+                if self.list_tab == ListTab::Settings {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.claude_desktop_card(ui));
                     return;
                 }
                 if self.overview.as_ref().is_some_and(Overview::needs_access) {
@@ -8557,6 +8607,7 @@ fn update_located(until: &mut HashMap<String, Instant>, o: &Overview, now: Insta
 enum ListTab {
     Computers,
     Users,
+    Settings,
 }
 
 /// A user waiting for an administrator to let them in.
@@ -8615,6 +8666,22 @@ fn user_fill(u: &UserView, now: u64) -> Option<Color32> {
     } else {
         None
     }
+}
+
+/// Where Claude Desktop is downloaded.
+const CLAUDE_DOWNLOAD: &str = "https://claude.ai/download";
+
+/// The open section in the Settings tab, drawn like a picked `user_row`.
+fn settings_row(ui: &mut egui::Ui, name: &str, about: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(31, 50, 52));
+    let bar = Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, rect.height() - 20.0));
+    p.rect_filled(bar, CornerRadius::same(2), ACCENT);
+    let x = rect.min.x + 14.0;
+    let width = rect.max.x - 10.0 - x;
+    one_line(p, Pos2::new(x, rect.min.y + 18.0), name, 14.5, TEXT, width);
+    one_line(p, Pos2::new(x, rect.min.y + 37.0), about, 12.0, MUTED, width);
 }
 
 /// One user in the Users tab, drawn like `machine_row`: icon, name + sign-in,
@@ -12253,6 +12320,65 @@ mod tests {
         }
         assert_eq!(app.list_tab, ListTab::Computers);
         assert!(seen.iter().any(|t| t == "Office PC"), "{seen:?}");
+    }
+
+    #[test]
+    fn claude_desktop_is_connected_from_the_settings_tab() {
+        let dir = std::env::temp_dir().join(format!("farlink-settings-{}", crate::util::random_token(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(crate::claude_desktop::CONFIG_FILE);
+        let ctx = egui::Context::default();
+        let mut app = signed_in_app(&ctx, "http://127.0.0.1:9");
+        app.overview = Some(overview_as("Administrator", "admin"));
+        app.claude_folders = Some(vec![]);
+        let has = |seen: &[String], t: &str| seen.iter().any(|s| s == t);
+
+        // Not installed: where to get it, nothing to connect.
+        let seen = click_text(&mut app, &ctx, |t| t == "Settings");
+        assert_eq!(app.list_tab, ListTab::Settings);
+        assert!(has(&seen, "Claude Desktop") && has(&seen, "Get Claude Desktop"), "{seen:?}");
+        assert!(!has(&seen, "Connect to Claude Desktop"), "{seen:?}");
+        assert!(!has(&seen, "Office PC"), "no computers here: {seen:?}");
+
+        // Installed: the button writes Farlink into its settings.
+        app.claude_folders = Some(vec![dir.clone()]);
+        app.claude = None;
+        assert!(!file.exists());
+        click_text(&mut app, &ctx, |t| t == "Connect to Claude Desktop");
+        let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(cfg["mcpServers"]["farlink"]["args"], serde_json::json!(["mcp"]));
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t.starts_with("Farlink added")));
+
+        // Connected (the test program isn't called "farlink", so name it): no button.
+        std::fs::write(&file, r#"{"mcpServers":{"farlink":{"command":"farlink","args":["mcp"]}}}"#).unwrap();
+        app.claude = None;
+        let seen: Vec<String> = list_and_details(&mut app, &ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+        assert!(has(&seen, "Connected") && !has(&seen, "Connect to Claude Desktop"), "{seen:?}");
+
+        // A broken file is reported and left alone.
+        std::fs::write(&file, "{ not json").unwrap();
+        app.claude = None;
+        click_text(&mut app, &ctx, |t| t == "Connect to Claude Desktop");
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t.starts_with("Couldn't connect")));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The status bar has no such link any more.
+        std::fs::create_dir_all(&dir).unwrap();
+        app.claude = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| app.bottom_bar(ui));
+        out.textures_delta.clear();
+        assert!(!drawn_texts(&out).iter().any(|(t, _)| t.contains("Connect to Claude")));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A person has no Settings tab, even if it was left picked.
+        app.overview = Some(overview_as("Anna", "user"));
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen = list_and_details(&mut app, &ctx, vec![]).into_iter().map(|(t, _)| t).collect();
+        }
+        assert_eq!(app.list_tab, ListTab::Computers);
+        assert!(!has(&seen, "Settings") && !has(&seen, "Claude Desktop"), "{seen:?}");
     }
 
     #[test]

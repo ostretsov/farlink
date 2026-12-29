@@ -1,4 +1,4 @@
-//! "Connect to Claude Desktop" in the app: adds `farlink mcp` (see `mcp.rs`)
+//! "Connect to Claude Desktop" in the app (Settings tab): adds `farlink mcp` (see `mcp.rs`)
 //! to Claude Desktop's `claude_desktop_config.json`, so Claude Desktop starts
 //! it by itself and works on the computers of the account in use in the app.
 //!
@@ -10,7 +10,8 @@
 //! `%APPDATA%\Claude`, macOS `~/Library/Application Support/Claude`, Linux
 //! builds `~/.config/Claude`), and for the Windows Store (MSIX) install
 //! `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`. Only folders
-//! that exist count: no folder = Claude Desktop isn't installed = no button.
+//! that exist count: no folder = Claude Desktop isn't installed = a
+//! download link instead of the button.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -41,7 +42,7 @@ pub fn folders() -> Vec<PathBuf> {
     found
 }
 
-/// What the app shows: nothing (not installed, or connected), or the button.
+/// What the app's Settings tab shows: a download link, the button, or "Connected".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     NotInstalled,
